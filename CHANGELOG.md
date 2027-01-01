@@ -68,8 +68,124 @@ Nothing has been published to npm yet.
   nothing but the two entry points can be imported, and that validation cannot
   be skipped through the Postgres entry point either.
 
+- History gaps. `Options.onHistoryGap: 'deny' | 'report'` (default `'deny'`),
+  `Outcome.gap` and `Outcome.gapError`, `engine.gaps()`, `engine.gap(key)`,
+  `engine.acknowledgeGap(key)` and `engine.keyOf(event)` on both engines
+  (asynchronous on `PostgresEngine`), the `HistoryGap` type, and optional
+  `openGap`, `acknowledgeGap`, `gaps`, `gap` and `prune` on `HistoryStore`.
+- `Options.onRefused(event, reason, outcome)`: called for every event that
+  did not enter history.
+- Limits, each with a default: `Options.maxEventBytes` (1 MiB),
+  `Options.maxWindowBytes` (64 MiB), `Options.maxPendingPerKey` (1,000),
+  `Options.maxPending` (10,000), `new MemoryStore({ maxEvents, maxBytes })`
+  (1,000,000 events, 1 GiB), and the reference's bounds on one event (100,000
+  values, 16 Mi string characters, 128 levels of nesting). Exported:
+  `DEFAULT_HISTORY_LIMIT`, `DEFAULT_MAX_EVENT_BYTES`,
+  `DEFAULT_MAX_WINDOW_BYTES`, `estimateBytes`.
+- `engine.prune(now, { dropEmptyKeys? })` for the in-memory store.
+- `Decision.code`: a machine-readable reason when the engine itself denied:
+  `'step-budget'`, `'hierarchy-budget'`, `'history-gap'`, `'queue-full'`,
+  `'stale-replay'`. `EngineLimitError` and `CedarEvaluationError` are
+  exported.
+- Postgres: `PostgresOptions.maxReplayAgeSeconds` (default 300),
+  `clockSkewToleranceSeconds` (default 60) and `onClockSkew`;
+  `PostgresOutcome.clockAheadSeconds`; `DEFAULT_MAX_REPLAY_AGE_SECONDS`.
+- `test/hardening.test.ts`, `test/postgres/hardening.pgtest.ts` and
+  `node test/security/replay-findings.ts`: a regression test and a replayed
+  reproducer for each engine, store and package finding of the security
+  review.
+
+### Security
+
+Fixes for the engine, store and package findings of the independent security
+review (`docs/security-review.md`). Each changes what is decided for some
+input; none changes a verdict of the reference corpora under the reference's
+own behaviour (`onHistoryGap: 'report'`).
+
+- **A refused history-only event now locks its partition key** (G-04). Before,
+  it was only `recorded: false` in a return value, and later decisions were
+  made over history that lacked it: a `forbid` that depended on the lost event
+  did not fire. By default every decision on that key is now denied
+  (`code: 'history-gap'`) until the key's clock passes the gap by
+  `max_horizon` or `acknowledgeGap` is called. Requests that were allowed
+  after a refused history event are now denied; three reference corpus cases
+  are among them (README, "Deliberate differences"). `onHistoryGap: 'report'`
+  restores the previous behaviour.
+- **Time is per partition key** (G-04). One key stamped ahead no longer makes
+  other keys' events "go backwards": events that were refused for another
+  key's clock are now recorded, and the decisions that depend on them change
+  accordingly.
+- **`onPolicyError: 'skip'` skips only Cedar evaluation errors** (G-03). An
+  exhausted step budget, a hierarchy too large to walk, an internal error and
+  three kinds of provider failure under `evaluation: 'reached'` used to be
+  skipped along with the `forbid` they stopped, and the request allowed. They
+  now deny. The walk of an entity hierarchy is iterative and bounded
+  (1,000,000 steps) and no longer overflows the stack.
+- **The event is read once** (G-02, G-11). Both engines copy the caller's
+  event at the call and use only the copy. `PostgresEngine.process` used to
+  check the object at the call and store and decide whatever it held later;
+  the in-memory engine read `ts` more than once, and an accessor could make
+  it evict all history. Accessors, non-plain objects and non-integer
+  timestamps are refused.
+- **Values are checked by payload** (G-10). `{ k: 'long', v: 5 }`, a numeric
+  entity id and similar are refused with a reason. They used to pass the
+  conformance check and then compare unequal to everything, so a `forbid`
+  comparing against them did not fire. `long()` throws unless given a bigint
+  in the 64-bit range.
+- **Idempotent replays are bound to the policies and to an age** (G-06). A
+  stored allow is returned again only under the same policies, schemas and
+  verdict-changing options, within `maxReplayAgeSeconds`, and on a key with
+  no open gap; otherwise the replay is a deny (`code: 'stale-replay'`).
+  Before, it was returned for as long as the event was kept, after any
+  policy change.
+- **One principal can no longer fill the in-memory store for everyone**
+  (G-07). `historyLimit` is per partition key in both stores, and the
+  in-memory store has separate caps over all keys.
+- **Events and windows are bounded in bytes** (G-08), in both stores; in
+  Postgres the window query stops at the bound in the database.
+- **`processAsync` bounds its queue** and waiting decisions share one window
+  (G-12).
+- **Macro expansion is bounded before the work is done** (G-13), by the
+  reference's budget of 1,000,000 nodes, charged as the reference charges it:
+  a policy set the reference refuses for size is refused here, at once.
+- **Options are own properties, read once** (G-14). Nothing on
+  `Object.prototype` is taken for an option, a test switch, an idempotency
+  key or a field of an event.
+- **The published package has no test-only switches** (G-15). The modules
+  that let this repository's tests skip validation and replace the Postgres
+  store's clock, hash and lock are replaced in `dist/` by inert stubs;
+  `npm run pack:check` proves it from the installed tarball by importing
+  every shipped file by path.
+- **Postgres: the store's binding is read with the key lock held** (G-16). A
+  call that waited for its key while the store was re-bound to another
+  definition is now refused; it used to write, and delete, under the old one.
+- **Postgres: a key stamped ahead of the database clock is reported** (G-17):
+  `clockAheadSeconds` on every outcome and `onClockSkew` past a tolerance.
+  The clamp is unchanged.
+- `process` and `processAsync` no longer throw on something that is not an
+  event, and `PostgresEngine.process` no longer rejects when a failure throws
+  a value that cannot be converted to text (G-24). A confirmed COMMIT stays
+  confirmed if the pool throws when the connection is given back (G-25).
+
 ### Changed
 
+- **The trace reader reads what the reference reads** (G-09). `parseTrace`
+  and `parseTraceLine` are a port of the reference's trace reader: of the 59
+  spellings the review's probe holds, 29 were read differently before and 2 are now (timestamps
+  beyond 2^53, refused by design). Some lines that were parse errors are now
+  events, and the reverse. Text that is not a decimal or extension value
+  Cedar accepts is kept, as in the reference: in a logged field the event is
+  refused; in the request context or in entity data the request is recorded
+  and denied.
+- In the in-memory store, `max_horizon` eviction happens when a key is
+  written. Keys that go quiet keep their last events until `engine.prune(now)`
+  is called; run it on a timer.
+- `MemoryStore.lastTimestamp` is the timestamp of the event recorded most
+  recently, under any key; the order check is per key (`lastTimestampOf(key)`).
+- Postgres schema version 1 gains `keys.bytes`, `keys.gap_at`,
+  `keys.gap_count`, `keys.gap_cause`, an index on open gaps, and
+  `events.policy`. Nothing has been released; a store created by an earlier
+  development build must be recreated.
 - `Engine.processAsync` appends its event before it returns, so history has
   the order of the calls whichever of `process` and `processAsync` made them.
   Decisions are reached one at a time per partition key instead of one at a

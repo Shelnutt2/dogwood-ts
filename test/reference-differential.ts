@@ -15,7 +15,7 @@
  * it entered history: a `forbid` that fires only if it did.
  *
  * Two more groups: `time:` (events out of order in time, within a key and
- * across keys) and `trace:` (58 spellings of one trace line, to hold the
+ * across keys) and `trace:` (59 spellings of one trace line, to hold the
  * trace reader to the reference's).
  */
 import { execFileSync } from 'node:child_process';

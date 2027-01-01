@@ -581,7 +581,7 @@ test('G-13: macro expansion is charged for what it would build, as the reference
   const policies = (k: number) => `def cedar dbl(?x) { ?x && ?x };\npermit (principal, action, resource) when { ${nest(k)} };`;
   assert.equal(MAX_EXPANSION_NODES, 1_000_000);
   // The reference loads 17 levels (786,443 nodes charged) and refuses 18 (1,572,876); recorded from its CLI.
-  assert.doesNotThrow(() => parse(policies(17)));
+  assert.doesNotThrow(() => new Engine({ policies: policies(17), schema: s }));
   const started = performance.now();
   for (const k of [18, 19, 30, 60]) assert.throws(() => new Engine({ policies: policies(k), schema: s }), /macro expansion exceeds the node budget of 1000000/, `${k} levels`);
   assert.ok(performance.now() - started < 2000, 'refused before the tree is built');

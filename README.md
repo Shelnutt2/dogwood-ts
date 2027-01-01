@@ -58,9 +58,13 @@ the TypeScript sources directly. The published JavaScript does not.
 ```ts
 import { Engine, parseTraceLine } from 'dogwood-ts';
 
-const engine = new Engine({ policies, schema, eventSchema }); // throws if anything is invalid
+const engine = new Engine({
+  policies, schema, eventSchema,                         // throws if anything is invalid
+  onRefused: (event, reason, outcome) => alert(reason),  // every event that did not enter history
+});
 
 const outcome = engine.process(event);       // events in the order you observe them
+if (!outcome.recorded) log(outcome.reason);  // the event is NOT in history; see below
 if (outcome.decision?.allowed === true) runTheTool();
 ```
 
@@ -68,6 +72,90 @@ if (outcome.decision?.allowed === true) runTheTool();
 returns a verdict. Feed it the `response` and `error` events too: they are the
 history later requests are judged against. `test/engine.test.ts` has a worked
 example (separation of duty plus an hourly spending cap).
+
+**Check `recorded`.** `process` does not throw for an event it refuses; it
+returns `recorded: false` with a `reason`, and calls `onRefused` if you gave
+one. What that means depends on the kind of event:
+
+- A refused **request** is denied (`decision.allowed` is false). It is also
+  not in history: a later policy that counts or forbids on past attempts does
+  not see this one.
+- A refused **response** or **error** has no decision to deny. It is a fact
+  that later decisions will not see, so a `forbid` that depends on it would
+  not fire. By default the engine therefore opens a **history gap** on the
+  event's partition key (`outcome.gap`) and denies every decision on that key,
+  with `decision.code === 'history-gap'`, until the gap can no longer matter
+  or you acknowledge it. See [History gaps](#history-gaps).
+
+An event is refused when it is not well-formed data, does not conform to the
+event schema, is stamped earlier than the last event of its partition key, or
+would exceed a limit (below), and when the store fails.
+
+### History gaps
+
+`onHistoryGap: 'deny'` is the default. A history-only event that is refused,
+for any reason, and that names its partition key in well-formed, conforming
+data (every pinned field logged and equal to the request side, as for an
+event that is recorded) opens a gap on that key. While the gap is open:
+
+- every decision on that key is denied without evaluating a policy or asking
+  a provider: `allowed: false`, `rules: []`, `code: 'history-gap'`, and an
+  error that names the cause, when the gap opened and when it clears. The
+  denied request is still recorded, as any denied request is;
+- other partition keys are not affected;
+- `onPolicyError: 'skip'` does not skip it.
+
+A gap clears by itself once the lost event could no longer be inside any
+policy's window: when the key's clock reaches the gap's time plus
+`max_horizon` plus one second (`gap.clearsAt`; at exactly gap time plus
+`max_horizon` an event is still inside a window, and the key is still
+denied). Without `max_horizon` in the event schema a gap never clears by
+itself. The other way out is yours:
+
+```ts
+engine.gaps();                            // every open gap: { key, cause, at, clearsAt?, count }
+engine.gap(engine.keyOf(event));          // one key's gap, or null
+engine.acknowledgeGap(key);               // clears it and returns what was cleared, or null
+```
+
+Several refusals on one key are one gap, with the latest time and cause and a
+count.
+
+**The availability cost is real.** Anything that gets a history event refused
+for a key locks that key: a tool whose output does not match the schema, a
+response delivered out of order, a full key. The key stays locked until the
+gap ages out or someone acknowledges it. If you would sooner carry on with
+history that is known to be incomplete, set `onHistoryGap: 'report'`: the
+engine then only reports (`recorded: false`, `reason`, `onRefused`), which is
+what the reference does.
+
+An event that cannot be attributed opens no gap under either setting: an
+unknown kind or action, a pinned field that is missing, of the wrong type, or
+different from the request side. Such an event does not say whose history it
+belongs to, and believing what it claims would let anyone lock anyone else's
+key. It is reported, and only reported. A refused request never opens a gap:
+it is already denied.
+
+### Limits
+
+Each limit refuses the event it stops (for a request: a deny, with a reason);
+none of them drops history to make room.
+
+| Option | Default | What it bounds |
+|---|---|---|
+| `historyLimit` | 100,000 | Events kept for one partition key. A full key refuses its own events; other keys are not affected. |
+| `maxEventBytes` | 1 MiB | One event. (One event also holds at most 100,000 values, 16 Mi string characters and 128 levels of nesting, whatever this is set to: the reference's bounds.) |
+| `maxWindowBytes` | 64 MiB | The events of one partition key, which is what a decision on it reads. |
+| `new MemoryStore({ maxEvents, maxBytes })` | 1,000,000 events, 1 GiB | The in-memory store over all keys. |
+| `stepBudget` | 5,000,000 | Temporal evaluation steps of one decision. Exhausted: a deny with `code: 'step-budget'`. |
+| `maxPendingPerKey`, `maxPending` | 1,000 and 10,000 | `processAsync` decisions waiting for a provider, per key and in all. Over: recorded and denied at once, `code: 'queue-full'`. |
+
+Declare `max_horizon` in the event schema: it is what lets old events be
+dropped safely. In memory, a key's expired events are dropped when that key is
+next written; call `engine.prune(now)` on a timer to drop them for keys that
+have gone quiet (`engine.prune(now, { dropEmptyKeys: true })` also forgets
+keys with nothing left). [docs/stores.md](docs/stores.md) has the details for
+both stores.
 
 ## Information providers
 
@@ -89,10 +177,18 @@ how the provider corpora are checked.
 
 ## Deliberate differences from the reference
 
+Most of these deny where the reference would allow. Not all of them: the
+entries on time, limits and refused requests say where an event that the
+reference keeps is not in history here, and what follows from that.
+
 - **A policy that errors denies the request.** Cedar skips an erroring policy,
   which can silently drop a `forbid`. The type checker rules out type errors,
   but not every error a request can cause (an integer overflow, a missing
-  entity). Set `onPolicyError: 'skip'` for Cedar's behaviour.
+  entity). Set `onPolicyError: 'skip'` for Cedar's behaviour. `'skip'` skips
+  a Cedar evaluation error and nothing else: a limit of the engine (the step
+  budget, the bound on walking an entity hierarchy), an internal error, a
+  provider failure and an open history gap deny under both settings. The
+  reference has no `'skip'`: it denies on every one of these.
 - **Validation always runs.** The reference lets you authorize against an
   unvalidated policy set; here the constructor refuses, and no option turns
   that off. 18 corpus cases are policy sets the reference's own validator
@@ -108,17 +204,73 @@ how the provider corpora are checked.
   not conform to the event schema, which is not recorded; a request that does
   not conform to the action schema, and supplied entities that do not conform
   to the Cedar schema, which are recorded). `test/reference-differential.ts`
-  compares each with recorded reference output. Two texts differ: the sentence
-  after `nonconforming decision event:` is this implementation's own, and an
-  extension value is named by its type (`an ipaddr`) where the reference quotes
-  its source text.
+  compares each with recorded reference output. Three texts differ: the
+  sentence after `nonconforming decision event:` is this implementation's own;
+  an extension value is named by its type (`an ipaddr`) where the reference
+  quotes its source text; and where supplied entity data holds text that is
+  not a value of an extension type, the reference ends the error with Cedar's
+  account of why (`too many digits after the decimal in ...`) and this ends it
+  by quoting the text.
 - **Cedar schemas.** Only the Cedar schema syntax is read (not the JSON
   format), and `external` declarations are refused by name.
 - **Nesting.** The reference refuses a condition nested more than 32 levels
   deep. That limit is not applied here; expressions are bounded only for
   stack safety (128 levels in the type checker).
-- **Timestamps may not go backwards**, history is capped (`historyLimit`), and
-  evaluation has a step budget. Each one fails closed and is reported.
+- **A refused history event locks its key.** When the reference refuses a
+  history-only event it reports that and carries on: later decisions are made
+  over history that lacks the event, so a `forbid` that depends on it does not
+  fire. Here the key is denied until the gap clears or is acknowledged
+  ([History gaps](#history-gaps)), because a fail-closed authorizer should
+  not allow on history it knows to be incomplete. `onHistoryGap: 'report'`
+  gives the reference's behaviour. Three corpus cases are allowed by the
+  reference and denied here by default (`test/fixtures/history-gap-differences.json`;
+  `npm run conformance` replays every case both ways and fails if the list
+  changes). Their event schema has no pins, so all history is one key:
+  - `temporal_only/0236_null_required_field_temporal_join`: a `Login` response
+    whose required `input.user` is null is refused. The reference then allows
+    bob's `Read` on bob's own login, which the lost response does not bear on;
+    the engine cannot know which fact was lost, only that one was.
+  - `temporal_only/0237_null_field_one_permit_errors`: the same refused
+    response, after which the reference allows alice's `Read` through a second
+    permit. Denied here for the same reason.
+  - `temporal_only/0238_null_field_forbid_errors_permit_fires`: a `Suspend`
+    response whose required `input.user` is null is refused, and the reference
+    then allows alice's `Read`: the `forbid` on a suspension has nothing to
+    match. This is the case the default exists for.
+- **Time is per partition key, and never runs backwards on a key.** An event
+  stamped earlier than the last event of its own key is refused. (A key does
+  not see other keys' events, so one key's clock cannot refuse another's.) The
+  reference's live authorizer has one clock for all keys and refuses the same
+  way; its `replay` does not check order at all and takes such an event into
+  history. What follows here: a refused request is denied and is not in
+  history; a refused response or error opens a gap on its key, so the next
+  decision on it is denied where the reference's `replay` would decide over
+  the out-of-order event. Under `onHistoryGap: 'report'` the event is simply
+  missing, and a `forbid` that depends on it does not fire: that combination
+  allows where the reference's `replay` denies. `monotonicTime: false` turns
+  the check off (and eviction with it) for replaying recorded traces.
+- **A refused request is denied, and is not in history.** The reference
+  records some requests that are refused here: one stamped behind its key's
+  clock (in `replay`), and one with a timestamp beyond 2^53. A later policy
+  that counts or forbids on past attempts sees them in the reference and not
+  here. The request itself is denied in every case.
+- **Limits.** One partition key holds at most `historyLimit` events and
+  `maxWindowBytes` bytes, one event at most `maxEventBytes`, and a decision
+  takes at most `stepBudget` temporal steps. The reference has none of the
+  first three (it bounds one event's values, string length and nesting, which
+  are applied here too) and bounds evaluation differently. A request stopped
+  by a limit is denied with the reason; a history-only event stopped by one is
+  refused and opens a gap. Nothing is ever dropped to make room.
+- **Timestamps are exact to 2^53 - 1 seconds.** The reference keeps a
+  timestamp as a 64-bit integer. Here it is a JavaScript number, and an event
+  stamped beyond 2^53 - 1 is refused.
+- **Traces.** `parseTrace` reads what the reference's trace reader reads and
+  refuses what it refuses (`test/reference-differential.ts` holds 59
+  spellings with recorded reference output); the timestamps above are the
+  exception. Text that claims to be a decimal or an extension value but is not
+  one Cedar accepts (`1.50000`, `ip("999.0.0.1")`) is kept as the reference
+  keeps it: in a logged field the event is refused; in the request context or
+  in entity data the request is recorded and denied.
 
 ### Information providers
 
@@ -159,6 +311,10 @@ of these in full, under the same numbers.
   denies, but a `forbid` gated on the past does not fire. Either replay your
   stored events through `process` before serving requests, or use the Postgres
   store.
+- In memory, history gaps and each key's clock are gone after a restart too,
+  and a key's expired events are dropped when the key is next written:
+  run `engine.prune(now)` on a timer, or keys that go quiet keep their last
+  events until the store's caps (`maxEvents`, `maxBytes`) refuse new ones.
 - `dogwood-ts/postgres` keeps history in PostgreSQL, so replicas share one
   history and a restart loses nothing: each `process` call records the event
   and decides in one transaction, decisions on one partition key are
@@ -173,7 +329,12 @@ of these in full, under the same numbers.
   budget. Set `providers.timeoutMs` and `lockTimeoutMs` with that in mind.
 - If a commit's outcome is unknown (the connection died with COMMIT in
   flight) the caller is told no and `commitUnknown`. A retry records the event
-  a second time unless you pass the same `idempotencyKey` both times.
+  a second time unless you pass the same `idempotencyKey` both times. An
+  idempotency key must be chosen by your own trusted code (a request id your
+  gateway assigns), never by the party being authorized: whoever can present
+  a key is given that request's stored verdict again. A stored allow is
+  repeated only under the same policies, for `maxReplayAgeSeconds` (300 by
+  default), and on a key with no open gap; otherwise the retry is denied.
 - A decision reads only its own partition key's events, but it still rescans
   that key's window on every request. Fine for thousands of events per key;
   not yet built for millions. Declare `max_horizon` in the event schema so old
