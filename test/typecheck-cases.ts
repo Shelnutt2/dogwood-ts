@@ -168,7 +168,7 @@ action a appliesTo { principal: [U], resource: [U] };`, 'permit (principal, acti
     ['context hoisted name', APP, 'permit (principal, action == App::Action::"view", resource) when { context has a__temporal_0 };', 'the rule reads the request context attribute `a__temporal_0`, a name reserved for the value of a temporal or provider leaf'],
     ['context hoisted-like name', APP, 'permit (principal, action == App::Action::"view", resource) when { context.__temporal_x == 1 };', null],
     ['temporal only', HISTORY, 'permit (principal, action == App::Action::"view", resource) when temporal { formerly within 1h App::Action::"view"::request{ input.document: "a" } };', null],
-    ['context whole no temporal', HISTORY, 'permit (principal, action == App::Action::"view", resource) when { context == context };', null],
+    ['context whole no temporal, history schema', HISTORY, 'permit (principal, action == App::Action::"view", resource) when { context == context };', null],
     ['context whole with temporal', HISTORY, 'permit (principal, action == App::Action::"view", resource) when { context == context } when temporal { formerly within 1h App::Action::"view"::request{ input.document: "a" } };', 'the rule reads the request context whole, not through one of its attributes, in a policy set with temporal or provider leaves'],
     ['context whole in other policy with temporal', HISTORY, `permit (principal, action == App::Action::"view", resource) when { context == context };
 permit (principal, action == App::Action::"view", resource) when temporal { formerly within 1h App::Action::"view"::request{ input.document: "a" } };`, 'the rule reads the request context whole, not through one of its attributes, in a policy set with temporal or provider leaves'],
