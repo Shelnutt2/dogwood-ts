@@ -4,8 +4,8 @@
 // not import anything except `dogwood-ts` and `dogwood-ts/postgres`.
 import { parseTraceLine } from 'dogwood-ts';
 import type { Decision, Event, Options } from 'dogwood-ts';
-import { CommitOutcomeUnknownError, KeyedQueue, MIN_SERVER_VERSION, PostgresEngine, PostgresStore, SCHEMA_VERSION } from 'dogwood-ts/postgres';
-import type { MigrateOptions, PgClient, PgPool, PgResult, PostgresEngineOptions, PostgresOptions, PostgresOutcome, ProcessOptions, PruneResult, StoredEvent } from 'dogwood-ts/postgres';
+import { CommitOutcomeUnknownError, DEFAULT_MAX_REPLAY_AGE_SECONDS, KeyedQueue, MIN_SERVER_VERSION, PostgresEngine, PostgresStore, SCHEMA_VERSION } from 'dogwood-ts/postgres';
+import type { ClockSkew, HistoryGap, KeyedQueueLimits, MigrateOptions, PgClient, PgPool, PgResult, PostgresEngineOptions, PostgresOptions, PostgresOutcome, ProcessOptions, PruneResult, StoredEvent } from 'dogwood-ts/postgres';
 
 // A pool described structurally: what a caller without the driver's types would write.
 const client: PgClient = {
@@ -34,6 +34,27 @@ const versions: number[] = [SCHEMA_VERSION, MIN_SERVER_VERSION];
 const unknown: Error = new CommitOutcomeUnknownError('x');
 const queued: Promise<number> = new KeyedQueue().run('key', async () => 1, 100);
 
+// Replay bounds, byte bounds, the clock signal and history gaps.
+const skews: ClockSkew[] = [];
+const careful: PostgresOptions = {
+  pool, maxReplayAgeSeconds: DEFAULT_MAX_REPLAY_AGE_SECONDS, clockSkewToleranceSeconds: 60,
+  onClockSkew: (skew: ClockSkew): void => { skews.push(skew); },
+};
+const bounded: PostgresEngineOptions = {
+  policies: '', schema: '', maxEventBytes: 1024 * 1024, maxWindowBytes: 64 * 1024 * 1024, maxPendingPerKey: 1000, maxPending: 10_000,
+  onHistoryGap: 'deny', onRefused: (_refused: Event, _reason: string, result: PostgresOutcome): void => { void result.gap; },
+};
+const guarded: PostgresEngine = new PostgresEngine(bounded, careful);
+const ahead: number | undefined = outcome.clockAheadSeconds;
+const stale: boolean = outcome.replayed === true && decision?.code === 'stale-replay';
+const opened: HistoryGap | undefined = outcome.gap;
+const unrecorded: { key: string; cause: string; error: string } | undefined = outcome.gapError;
+const open: HistoryGap[] = await guarded.gaps({ limit: 100 });
+const gap: HistoryGap | null = await guarded.gap(guarded.keyOf(event) ?? '');
+const cleared: HistoryGap | null = await guarded.acknowledgeGap(guarded.keyOf(event) ?? '');
+const limits: KeyedQueueLimits = { maxPerKey: 10, maxTotal: 100 };
+const waiting: number = new KeyedQueue(limits).pending;
+
 // @ts-expect-error -- the store is Postgres: `store` is not an option of this engine.
 const withStore: PostgresEngineOptions = { policies: '', schema: '', store: undefined as unknown as Options['store'] };
 // @ts-expect-error -- nor is `monotonicTime`: the database stamps events.
@@ -53,6 +74,6 @@ const unchecked: PostgresEngineOptions = { policies: '', schema: '', unsafeSkipV
 // @ts-expect-error -- nor does a symbol of the consumer's own making.
 const lookAlike = (pool: PostgresOptions['pool']) => new PostgresEngine({ policies: '', schema: '' }, { pool }, Symbol('dogwood-ts unvalidated load'));
 
-export { UNVALIDATED, act, fingerprint, history, lookAlike, migrated, noPool, pruned, queued, replayed, stamp, unchecked, unknown, versions, withClock, withStore };
+export { UNVALIDATED, act, ahead, cleared, fingerprint, gap, history, lookAlike, migrated, noPool, open, opened, pruned, queued, replayed, stale, stamp, unchecked, unknown, unrecorded, versions, waiting, withClock, withStore };
 export type { EngineCore, TestHooks };
 export { unsafeSetTestHooks };

@@ -225,7 +225,8 @@ export class Engine {
     if (!(timeoutMs > 0)) throw new DogwoodError('providers.timeoutMs must be a positive number');
     const mode = oneOf(providerOptions?.evaluation, ['all', 'reached'], 'all', 'providers.evaluation');
     this.providers = { decls: declared, names, sites: resolved.sites, implementations: loadImplementations(providerOptions, declared), timeoutMs, mode };
-    // Validation is skipped only inside this package's own conformance tests; see `internal/unvalidated.ts`.
+    // Validation is skipped only inside this repository's own conformance tests (`internal/unvalidated.ts`).
+    // In the published build that module is an inert stub and this is always true.
     if (!validationIsOff()) {
       this.warnings = validateProviders(this.policies, this.providers, this.schema);
       assertWellTypedWithProviders(this.policies, this.schema.cedar, this.providers);

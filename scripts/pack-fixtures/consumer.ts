@@ -1,8 +1,8 @@
 // Copied into an empty project by scripts/pack-check.mjs and type-checked with
 // `tsc --strict` against the declarations shipped in the tarball. It is never
 // run. It must not import anything except `dogwood-ts`.
-import { DEFAULT_EVENT_SCHEMA, DogwoodError, Engine, decimal, entity, long, parseTrace, parseTraceLine } from 'dogwood-ts';
-import type { Decision, EntityUid, Event, Options, Outcome, Value } from 'dogwood-ts';
+import { CedarEvaluationError, DEFAULT_EVENT_SCHEMA, DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, DogwoodError, Engine, EngineLimitError, MemoryStore, decimal, entity, estimateBytes, long, parseTrace, parseTraceLine } from 'dogwood-ts';
+import type { Decision, EntityUid, Event, HistoryGap, LimitCode, MemoryPruneOptions, MemoryStoreOptions, Options, Outcome, PruneResult, Value } from 'dogwood-ts';
 import type { ProviderCallInfo, ProviderData, ProviderDecimal, ProviderFunction, ProviderImplementation, ProviderMethod, ProviderOptions } from 'dogwood-ts';
 
 const options: Options = { policies: '', schema: '', eventSchema: DEFAULT_EVENT_SCHEMA };
@@ -31,7 +31,38 @@ const warnings: readonly string[] = engine.warnings;
 // @ts-expect-error -- a provider cannot return a Date: only plain data crosses the boundary.
 const wrong: ProviderFunction = () => new Date();
 
+// Limits, refusals and history gaps.
+const caps: MemoryStoreOptions = { maxEvents: 1_000_000, maxBytes: 2 ** 30 };
+const refusals: string[] = [];
+const bounded: Options = {
+  ...options,
+  store: new MemoryStore(caps),
+  historyLimit: DEFAULT_HISTORY_LIMIT, maxEventBytes: DEFAULT_MAX_EVENT_BYTES, maxWindowBytes: DEFAULT_MAX_WINDOW_BYTES,
+  maxPendingPerKey: 1000, maxPending: 10_000,
+  onHistoryGap: 'deny',
+  onRefused: (refused: Event, reason: string, result: Outcome): void => { refusals.push(`${refused.kind}: ${reason}${result.gap ? ` (gap on ${result.gap.key})` : ''}`); },
+};
+const guarded: Engine = new Engine(bounded);
+const code: LimitCode | undefined = decision?.code;
+const gapDenied: boolean = code === 'history-gap';
+const opened: HistoryGap | undefined = outcome.gap;
+const unrecorded: { key: string; cause: string; error: string } | undefined = outcome.gapError;
+const key: string | undefined = guarded.keyOf(event);
+const open: HistoryGap[] = guarded.gaps();
+const one: HistoryGap | null = guarded.gap(key ?? '');
+const cleared: HistoryGap | null = guarded.acknowledgeGap(key ?? '');
+const clearsAt: number | undefined = cleared?.clearsAt;
+const sweep: MemoryPruneOptions = { dropEmptyKeys: true };
+const pruned: PruneResult = guarded.prune(0, sweep);
+const size: number = estimateBytes(event);
+const limit: Error = new EngineLimitError('step-budget', 'x');
+const skippable: Error = new CedarEvaluationError('x');
+// @ts-expect-error -- a gap is denied or reported; there is no third setting.
+const ignoring: Options = { ...options, onHistoryGap: 'ignore' };
+// @ts-expect-error -- a Long is built from a bigint.
+const narrow: Value = long(1);
+
 // @ts-expect-error -- `policies` must be a string; the declarations are strict enough to say so.
 const bad: Options = { policies: 1, schema: '' };
 
-export { allowed, bad, error, events, later, principal, values, warnings, wrong };
+export { allowed, bad, clearsAt, error, events, gapDenied, ignoring, later, limit, narrow, one, open, opened, principal, pruned, size, skippable, unrecorded, values, warnings, wrong };

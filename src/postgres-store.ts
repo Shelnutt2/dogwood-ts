@@ -319,8 +319,9 @@ export class PostgresStore implements AsyncHistoryStore {
   }
   /**
    * The clock as SQL, and the parameter it needs. Always the database's own
-   * clock, read when the statement runs. (The tests can put a client value
-   * there: `internal/test-hooks.ts`, which a published build does not have.)
+   * clock, read when the statement runs. (The repository's tests can put a
+   * client value there through `internal/test-hooks.ts`. The published
+   * build has an inert stub in that module's place: no hook can be set.)
    */
   private clock(parameter: number): { sql: string; values: string[] } {
     const now = testHooks(this).now;
