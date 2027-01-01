@@ -48,7 +48,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json && tsc -p tsconfig.scripts.json",
     "build": "node scripts/build.mjs",
     "test": "node --test \"test/**/*.test.ts\"",
     "conformance": "node test/conformance.ts \"$DOGWOOD_REPO\" && node test/cedar-corpus.ts \"$DOGWOOD_REPO\"",

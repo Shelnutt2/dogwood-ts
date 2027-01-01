@@ -41,6 +41,7 @@ rmSync(dist, { recursive: true, force: true });
 const compiled = spawnSync(process.execPath, [tsc, '-p', join(root, 'tsconfig.build.json')], { stdio: 'inherit' });
 if (compiled.status !== 0) process.exit(compiled.status ?? 1);
 
+/** @type {string[]} */
 const problems = [];
 let rewritten = 0;
 const files = walk(dist);
@@ -56,7 +57,8 @@ for (const file of files) {
     if (next !== text) writeFileSync(file, next);
     text = next;
   }
-  for (const [, , , specifier] of text.matchAll(SPECIFIER)) {
+  for (const match of text.matchAll(SPECIFIER)) {
+    const specifier = match[3] ?? '';
     const where = relative(root, file);
     if (!specifier.endsWith('.js')) problems.push(`${where}: specifier ${specifier} does not end in .js`);
     else if (!existsSync(join(dirname(file), specifier))) problems.push(`${where}: specifier ${specifier} points at a file that was not emitted`);

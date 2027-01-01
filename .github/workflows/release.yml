@@ -190,7 +190,10 @@ jobs:
       - name: Publish with provenance
         run: |
           set -euo pipefail
-          file="release-artifact/dogwood-ts-${GITHUB_REF_NAME#v}.tgz"
+          # The leading ./ matters: npm reads a bare "dir/name.tgz" as a GitHub
+          # "owner/repo" shorthand and would try to fetch it with git.
+          file="./release-artifact/dogwood-ts-${GITHUB_REF_NAME#v}.tgz"
+          [ -f "$file" ] || { echo "::error::expected $file"; exit 1; }
           case "$GITHUB_REF_NAME" in
             *-*) dist_tag=next ;;
             *) dist_tag=latest ;;

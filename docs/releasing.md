@@ -27,6 +27,15 @@ and read the run's logs as it goes.
 There is no npm token and no signing key, in the repository, in Actions
 secrets, or anywhere else. Do not create one.
 
+One limit to keep in mind. GitHub runs the copy of `release.yml` that is in
+the tagged commit, so the checks in step 2 catch a mistake (the wrong commit
+tagged, a version that does not match) but cannot stop someone who is able to
+push a `v*` tag on a commit with an altered workflow. What stops that is
+outside the workflow: only an admin can create a `v*` tag, the publish job
+cannot start without your approval, and npm accepts the identity only from
+`release.yml` running in the `npm-publish` environment of this repository.
+When you approve, you are the check that the commit is the one you meant.
+
 ## What npm requires
 
 From npm's documentation, read on 2027-01-01:

@@ -29,7 +29,7 @@ run anything from them.
 
 | Command | What it proves |
 |---|---|
-| `npm run typecheck` | `src/` compiles with no ambient types; `src/` and `test/` compile with Node's types. |
+| `npm run typecheck` | `src/` compiles with no ambient types; `src/` and `test/` compile with Node's types; the build and check scripts in `scripts/` type-check too. |
 | `npm test` | Every `test/**/*.test.ts` file, with Node's built-in test runner. |
 | `npm run build` | `dist/` is rebuilt from scratch: ESM and declarations. |
 | `DOGWOOD_REPO=../dogwood npm run conformance` | Every reference corpus is replayed. The wrong-verdict count must be 0. |

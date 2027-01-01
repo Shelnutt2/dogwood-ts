@@ -99,7 +99,7 @@ example (separation of duty plus an hourly spending cap).
 ## Build and test
 
     npm ci --ignore-scripts
-    npm run typecheck        # src/ alone, then src/ and test/ with Node's types
+    npm run typecheck        # src/ alone, then src/ and test/ with Node's types, then scripts/
     npm test                 # every test/**/*.test.ts, with node --test
     npm run build            # compiled ESM and .d.ts files in dist/
     DOGWOOD_REPO=/path/to/dogwood npm run conformance

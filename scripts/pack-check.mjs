@@ -37,25 +37,30 @@ const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall', 'prepublish', '
 const REPOSITORY_URL = 'git+https://github.com/Shelnutt2/dogwood-ts.git';
 const SPECIFIER = /(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"])(\.{1,2}\/[^'"\n]*)\2/g;
 
+/** @type {string[]} */
 const failures = [];
+/** @param {string} message */
 const fail = (message) => { failures.push(message); };
 /** Progress is printed only while nothing has failed, so a later failure is never preceded by a claim of success. */
-const step = (message) => { if (failures.length === 0) console.log(`pack-check: ${message}`); };
+const step = (/** @type {string} */ message) => { if (failures.length === 0) console.log(`pack-check: ${message}`); };
 
 /** Children must not inherit the `npm_*` variables `npm run` sets for this package. */
 const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^npm_/i.test(key)));
 
+/** @param {string} command @param {string[]} args @param {string} cwd */
 function run(command, args, cwd) {
   const result = spawnSync(command, args, { cwd, env: childEnv, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: false });
   if (result.error) throw result.error;
   return result;
 }
+/** @param {string[]} args @param {string} cwd */
 function npm(args, cwd) {
   const cli = process.env['npm_execpath'];
   if (cli && /npm-cli\.js$/.test(cli)) return run(process.execPath, [cli, ...args], cwd);
   if (process.platform === 'win32') throw new Error('run this through `npm run pack:check` on Windows');
   return run('npm', args, cwd);
 }
+/** @param {ReturnType<typeof run>} result @param {string} what */
 function must(result, what) {
   if (result.status !== 0) {
     throw new Error(`${what} failed (exit ${result.status})\n${result.stdout ?? ''}${result.stderr ?? ''}`);
@@ -63,11 +68,14 @@ function must(result, what) {
   return result;
 }
 
-/** Lists a .tgz: `{ path, type, data }` per entry. Fails on anything it does not understand. */
+/**
+ * Lists a .tgz: `{ path, type, data }` per entry. Fails on anything it does not understand.
+ * @param {string} file
+ */
 function readTarball(file) {
   const tar = gunzipSync(readFileSync(file));
   const entries = [];
-  const text = (start, length) => {
+  const text = (/** @type {number} */ start, /** @type {number} */ length) => {
     const slice = tar.subarray(start, start + length);
     const end = slice.indexOf(0);
     return slice.subarray(0, end === -1 ? length : end).toString('utf8');
@@ -88,6 +96,7 @@ function readTarball(file) {
   return entries;
 }
 
+/** @param {string} dir @returns {string[]} */
 function walk(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
@@ -95,6 +104,7 @@ function walk(dir) {
   });
 }
 
+/** @param {unknown} value @param {string} where @param {Set<string>} paths */
 function checkTargets(value, where, paths) {
   if (typeof value === 'string') {
     if (!value.startsWith('./')) fail(`package.json ${where}: ${JSON.stringify(value)} must start with ./`);
@@ -110,7 +120,8 @@ function main() {
   const args = process.argv.slice(2);
   let out;
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--out' && args[i + 1]) out = resolve(args[++i]);
+    const next = args[i + 1];
+    if (args[i] === '--out' && next) { out = resolve(next); i++; }
     else throw new Error(`unknown argument ${JSON.stringify(args[i])}; usage: pack-check.mjs [--out <dir>]`);
   }
   if (!existsSync(join(root, 'dist', 'index.js'))) throw new Error('dist/ is missing; run `npm run build` first');
@@ -150,7 +161,7 @@ function main() {
     for (const required of [...ROOT_FILES, 'dist/index.js', 'dist/index.d.ts']) {
       if (!paths.has(required)) fail(`missing from the tarball: ${required}`);
     }
-    const reported = new Set(summary.files.map((file) => file.path));
+    const reported = new Set(summary.files.map((/** @type {{ path: string }} */ file) => file.path));
     for (const path of paths) if (!reported.has(path)) fail(`in the tarball but not in npm's file list: ${path}`);
     for (const path of reported) if (!paths.has(path)) fail(`in npm's file list but not in the tarball: ${path}`);
 
@@ -168,7 +179,8 @@ function main() {
       if (!path.startsWith('dist/')) continue;
       const text = data.toString('utf8');
       if (/sourceMappingURL/.test(text)) fail(`${path} refers to a source map, and none are shipped`);
-      for (const [, , , specifier] of text.matchAll(SPECIFIER)) {
+      for (const match of text.matchAll(SPECIFIER)) {
+        const specifier = match[3] ?? '';
         const target = posix.normalize(posix.join(posix.dirname(path), specifier));
         if (!specifier.endsWith('.js')) fail(`${path} imports ${specifier}; relative imports must end in .js`);
         else if (!paths.has(target)) fail(`${path} imports ${specifier}, which is not in the tarball`);
