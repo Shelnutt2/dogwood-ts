@@ -1,0 +1,160 @@
+/** Evaluator for the Cedar expression language. Type errors throw. */
+import type { Expr } from './ast.ts';
+import { DogwoodError } from './lexer.ts';
+import type { EntityData, Event } from './trace.ts';
+import { entity, equals, extension, ipInRange, kindOf, long, uid, type Value } from './values.ts';
+
+export interface Ctx {
+  event: Event;
+  entities: Map<string, EntityData>;
+  /** Parent uids of an entity or action. */
+  parents: (id: string) => string[];
+  temporal: (c: Extract<Expr, { t: 'temporal' }>) => boolean;
+}
+const fail = (m: string): never => { throw new DogwoodError(m); };
+type Obj = Extract<Value, object>;
+
+type Scalar = 'long' | 'decimal' | 'datetime' | 'duration';
+/** The payload of a numeric-like value of exactly kind `k`. */
+function num(v: Value, k: Scalar): bigint {
+  if (typeof v !== 'object' || v.k !== k) return fail(`expected ${k}, got ${kindOf(v)}`);
+  return v.v;
+}
+function as<K extends 'entity' | 'set' | 'record' | 'ip'>(v: Value, k: K): Extract<Obj, { k: K }> {
+  if (typeof v !== 'object' || v.k !== k) return fail(`expected ${k}, got ${kindOf(v)}`);
+  return v as Extract<Obj, { k: K }>;
+}
+const bool = (v: Value): boolean => (typeof v === 'boolean' ? v : fail(`expected a boolean, got ${kindOf(v)}`));
+const text = (v: Value): string => (typeof v === 'string' ? v : fail(`expected a string, got ${kindOf(v)}`));
+const i64 = (n: bigint): bigint => (n >= -(2n ** 63n) && n < 2n ** 63n ? n : fail('overflow'));
+const checked = (n: bigint): Value => (n >= -(2n ** 63n) && n < 2n ** 63n ? long(n) : fail('integer overflow'));
+
+/** Is `child` equal to, or a descendant of, `ancestor`? */
+export function isIn(child: string, ancestor: string, parents: (id: string) => string[]): boolean {
+  const seen = new Set<string>();
+  const todo = [child];
+  while (todo.length) {
+    const x = todo.pop()!;
+    if (x === ancestor) return true;
+    if (seen.has(x)) continue;
+    seen.add(x);
+    todo.push(...parents(x));
+  }
+  return false;
+}
+
+export function evaluate(e: Expr, cx: Ctx): Value {
+  const go = (x: Expr) => evaluate(x, cx);
+  const parents = cx.parents;
+  switch (e.t) {
+    case 'lit': return e.v;
+    case 'var': {
+      if (e.name === 'context') return { k: 'record', fields: cx.event.context };
+      if (e.name === 'action') return entity(cx.event.ns, cx.event.action);
+      const v = cx.event[e.name];
+      return v ? entity(v.type, v.id) : fail(`the request has no ${e.name}`);
+    }
+    case 'or': return bool(go(e.l)) || bool(go(e.r));
+    case 'and': return bool(go(e.l)) && bool(go(e.r));
+    case 'not': return !bool(go(e.e));
+    case 'neg': return checked(-num(go(e.e), 'long'));
+    case 'if': return bool(go(e.c)) ? go(e.a) : go(e.b);
+    case 'temporal': return cx.temporal(e);
+    case 'set': return { k: 'set', items: e.items.map(go) };
+    case 'record': return { k: 'record', fields: new Map(e.fields.map(([k, v]) => [k, go(v)])) };
+    case 'like': return e.matches(text(go(e.e)));
+    case 'attr': {
+      const o = go(e.e);
+      const fields = typeof o === 'object' && o.k === 'entity' ? cx.entities.get(uid(o))?.attrs : as(o, 'record').fields;
+      return fields?.get(e.name) ?? fail(`no attribute '${e.name}'`);
+    }
+    case 'has': {
+      let o: Value = go(e.e);
+      for (const name of e.path) {
+        const fields: Map<string, Value> | undefined =
+          typeof o === 'object' && o.k === 'entity' ? cx.entities.get(uid(o))?.attrs : as(o, 'record').fields;
+        const next = fields?.get(name);
+        if (next === undefined) return false;
+        o = next;
+      }
+      return true;
+    }
+    case 'is': {
+      const o = as(go(e.e), 'entity');
+      if (o.type !== e.type) return false;
+      return e.in ? inValue(o, go(e.in), parents) : true;
+    }
+    case 'bin': {
+      const l = go(e.l), r = go(e.r);
+      if (e.op === '==') return equals(l, r);
+      if (e.op === '!=') return !equals(l, r);
+      if (e.op === 'in') return inValue(as(l, 'entity'), r, parents);
+      if (e.op === '+' || e.op === '-' || e.op === '*') {
+        const a = num(l, 'long'), b = num(r, 'long');
+        return checked(e.op === '+' ? a + b : e.op === '-' ? a - b : a * b);
+      }
+      // Ordering: two longs, two datetimes or two durations.
+      const kind = kindOf(l);
+      if ((kind !== 'long' && kind !== 'datetime' && kind !== 'duration') || kind !== kindOf(r)) fail(`cannot order ${kind} and ${kindOf(r)}`);
+      return order(e.op, (l as { v: bigint }).v, (r as { v: bigint }).v);
+    }
+    case 'method': {
+      if (e.name === 'hasTag' || e.name === 'getTag') {
+        const tags = cx.entities.get(uid(as(go(e.e), 'entity')))?.tags;
+        if (e.args.length !== 1) fail(`${e.name} takes 1 argument`);
+        const key = text(go(e.args[0]!));
+        return e.name === 'hasTag' ? Boolean(tags?.has(key)) : tags?.get(key) ?? fail(`no tag '${key}'`);
+      }
+      return method(go(e.e), e.name, e.args.map(go));
+    }
+    case 'ext': {
+      if (e.args.length !== 1) fail(`${e.name}() takes 1 argument`);
+      return extension(e.name, text(go(e.args[0]!)));
+    }
+    case 'slot':
+    case 'call': return fail('unexpanded expression');
+  }
+}
+const order = (op: string, a: bigint, b: bigint): boolean => (op === '<' ? a < b : op === '<=' ? a <= b : op === '>' ? a > b : a >= b);
+
+function inValue(l: Extract<Obj, { k: 'entity' }>, r: Value, parents: (id: string) => string[]): boolean {
+  const targets = typeof r === 'object' && r.k === 'set' ? r.items : [r];
+  return targets.map((t) => uid(as(t, 'entity'))).some((t) => isIn(uid(l), t, parents));
+}
+
+function method(o: Value, name: string, args: Value[]): Value {
+  const arity = (n: number) => { if (args.length !== n) fail(`${name} takes ${n} argument(s)`); };
+  const a = () => { arity(1); return args[0]!; };
+  const has = (set: Value, x: Value) => as(set, 'set').items.some((y) => equals(x, y));
+  const DAY = 86_400_000n;
+  switch (name) {
+    case 'contains': return has(o, a());
+    case 'containsAll': return as(a(), 'set').items.every((x) => has(o, x));
+    case 'containsAny': return as(a(), 'set').items.some((x) => has(o, x));
+    case 'isEmpty': arity(0); return as(o, 'set').items.length === 0;
+    case 'lessThan': return num(o, 'decimal') < num(a(), 'decimal');
+    case 'lessThanOrEqual': return num(o, 'decimal') <= num(a(), 'decimal');
+    case 'greaterThan': return num(o, 'decimal') > num(a(), 'decimal');
+    case 'greaterThanOrEqual': return num(o, 'decimal') >= num(a(), 'decimal');
+    case 'offset': return { k: 'datetime', v: i64(num(o, 'datetime') + num(a(), 'duration')) };
+    case 'durationSince': return { k: 'duration', v: i64(num(o, 'datetime') - num(a(), 'datetime')) };
+    case 'toDate': { arity(0); const v = num(o, 'datetime'); return { k: 'datetime', v: v - (((v % DAY) + DAY) % DAY) }; }
+    case 'toTime': { arity(0); const v = num(o, 'datetime'); return { k: 'duration', v: ((v % DAY) + DAY) % DAY }; }
+    case 'toMilliseconds': arity(0); return long(num(o, 'duration'));
+    case 'toSeconds': arity(0); return long(num(o, 'duration') / 1000n);
+    case 'toMinutes': arity(0); return long(num(o, 'duration') / 60_000n);
+    case 'toHours': arity(0); return long(num(o, 'duration') / 3_600_000n);
+    case 'toDays': arity(0); return long(num(o, 'duration') / DAY);
+    case 'isIpv4': arity(0); return as(o, 'ip').bits === 32;
+    case 'isIpv6': arity(0); return as(o, 'ip').bits === 128;
+    case 'isLoopback': case 'isMulticast': {
+      arity(0);
+      const v4 = as(o, 'ip').bits === 32;
+      const net = name === 'isLoopback' ? (v4 ? '127.0.0.0/8' : '::1/128') : v4 ? '224.0.0.0/4' : 'ff00::/8';
+      return ipInRange(o, ipLit(net));
+    }
+    case 'isInRange': return ipInRange(o, a());
+    default: return fail(`unknown method '${name}' (information providers are not supported)`);
+  }
+}
+const ipLit = (s: string) => extension('ip', s);

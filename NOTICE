@@ -1,0 +1,13 @@
+dogwood-ts
+
+An independent TypeScript implementation of the Dogwood policy language.
+It is not affiliated with or endorsed by Amazon Web Services.
+
+The language design, its semantics, and the default macro library in
+src/default-macros.ts come from Dogwood
+(https://github.com/dogwood-policy/dogwood), Copyright Amazon.com, Inc. or its
+affiliates, licensed under the Apache License 2.0. Evaluation logic follows
+Dogwood's reference interpreter.
+
+The test scripts read Dogwood's conformance corpora from a separate checkout;
+none of those files are included here.

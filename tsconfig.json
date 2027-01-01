@@ -1,0 +1,1 @@
+{ "compilerOptions": { "target": "ES2023", "module": "NodeNext", "moduleResolution": "NodeNext", "strict": true, "noUncheckedIndexedAccess": true, "noImplicitOverride": true, "exactOptionalPropertyTypes": false, "allowImportingTsExtensions": true, "erasableSyntaxOnly": true, "noEmit": true, "skipLibCheck": true, "types": [] }, "include": ["src"] }

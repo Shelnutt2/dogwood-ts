@@ -1,0 +1,269 @@
+/** The authorizer: load policies once, then `process` events in the order observed. */
+import type { Cond, Expr, Macro, NamedArg, Policy, Term } from './ast.ts';
+import { evaluate, isIn, type Ctx } from './cedar.ts';
+import { DEFAULT_MACROS } from './default-macros.ts';
+import { DogwoodError } from './lexer.ts';
+import { expandPolicies } from './macros.ts';
+import { parse } from './parser.ts';
+import { DEFAULT_EVENT_SCHEMA, conforms, parseEventSchema, parseSchema, recordConforms, resolve, type ActionDecl, type EventDecl, type EventSchema, type FieldSpec, type Pin, type Schema, type Type } from './schema.ts';
+import { Monitor, field, requestEnv } from './temporal.ts';
+import type { EntityData, Event } from './trace.ts';
+import { validate, type ValidateOptions } from './validate.ts';
+import { entity, equals, uid, type Value } from './values.ts';
+
+export interface Options extends ValidateOptions {
+  policies: string;
+  schema: string;
+  eventSchema?: string;
+  /** A macro library replacing the built-in one. */
+  macros?: string;
+  /**
+   * `deny` (default): any evaluation error denies the request.
+   * `skip`: Cedar's behaviour, where an erroring policy is ignored. That can
+   * drop a `forbid`, and this port has no Cedar type checker to rule it out.
+   */
+  onPolicyError?: 'deny' | 'skip';
+  /** Reject events whose timestamp goes backwards. Default true. */
+  monotonicTime?: boolean;
+  /**
+   * Load policies without static validation. For conformance testing only:
+   * validation is what rejects policies that can silently never match.
+   */
+  unsafeSkipValidation?: boolean;
+  /**
+   * Most events kept. When full, new events are refused (and requests denied)
+   * rather than silently forgetting history. Default 100000. Declare
+   * `max_horizon` in the event schema so old events can be dropped safely.
+   */
+  historyLimit?: number;
+  /** Upper bound on temporal evaluation steps per request. */
+  stepBudget?: number;
+}
+
+export interface Decision {
+  allowed: boolean;
+  /** Indexes of the policies that determined the outcome. */
+  rules: number[];
+  errors: string[];
+}
+
+export interface Outcome {
+  /** Whether the event entered history. */
+  recorded: boolean;
+  /** Why it did not. */
+  reason?: string;
+  /** Present for decision kinds (and unknown kinds, as a deny). Act only on `decision.allowed === true`. */
+  decision?: Decision;
+}
+
+/** A pin whose request-side value is the principal, the resource, or a context attribute. */
+const symmetric = (p: Pin) => p.ref.root === 'context' || p.ref.path.length === 0;
+
+export class Engine {
+  private policies: Policy[];
+  private schema: Schema;
+  private events: EventSchema;
+  /** Pins shared by every event kind; history is partitioned by them. */
+  private partition: Pin[];
+  private history: Event[] = [];
+  private options: Options;
+
+  /** Throws if anything fails to parse or validate. Do not serve requests without an Engine. */
+  constructor(options: Options) {
+    this.options = options;
+    this.schema = parseSchema(options.schema);
+    this.events = parseEventSchema(options.eventSchema ?? DEFAULT_EVENT_SCHEMA);
+    const file = parse(options.policies);
+    const macros = new Map<string, Macro>();
+    const library = parse(options.macros ?? DEFAULT_MACROS);
+    for (const m of library.macros) macros.set(`${m.dialect}:${m.name}`, m);
+    const local = new Set<string>();
+    for (const m of file.macros) {
+      const key = `${m.dialect}:${m.name}`;
+      if (local.has(key)) throw new DogwoodError(`duplicate macro ${m.name}`);
+      local.add(key);
+      macros.set(key, m);
+    }
+    this.policies = expandPolicies(file.policies, macros);
+    if (!options.unsafeSkipValidation) validate(this.policies, this.schema, this.events, options);
+
+    const decls = [...this.events.kinds.values()];
+    const same = (a: Pin, b: Pin) => JSON.stringify(a) === JSON.stringify(b);
+    this.partition = (decls[0]?.pins ?? []).filter((p) => symmetric(p) && decls.every((d) => d.pins.some((q) => same(p, q))));
+    // Conjoin each kind's pins onto every predicate over that kind.
+    this.policies = this.policies.map((p) => ({ ...p, conditions: p.conditions.map((c) => ({ ...c, expr: this.pin(c.expr) })) }));
+  }
+
+  private pin<T>(node: T): T {
+    if (Array.isArray(node)) return node.map((x) => this.pin(x)) as T;
+    if (!node || typeof node !== 'object' || Object.getPrototypeOf(node) !== Object.prototype) return node;
+    const out = Object.fromEntries(Object.entries(node).map(([k, v]) => [k, this.pin(v)])) as Record<string, unknown>;
+    if (out['c'] === 'pred') {
+      const p = out as unknown as Extract<Cond, { c: 'pred' }>;
+      const extra: NamedArg[] = (this.events.kinds.get(p.kind)?.pins ?? []).map((pin) => ({
+        path: pin.path,
+        value: (pin.ref.root === 'context' ? { t: 'context', path: pin.ref.path } : { t: 'scope', root: pin.ref.root, path: pin.ref.path }) as Term,
+      }));
+      p.args = [...p.args, ...extra];
+    }
+    return out as T;
+  }
+
+  /** The declared leaf fields of one event signature. */
+  private leaves(action: ActionDecl, specs: FieldSpec[], prefix: string[] = []): { path: string[]; type: Type; required: boolean }[] {
+    const out: { path: string[]; type: Type; required: boolean }[] = [];
+    const walk = (t: Type, path: string[], required: boolean) => {
+      const r = resolve(this.schema, t);
+      if (r.k !== 'record') { out.push({ path, type: r, required }); return; }
+      for (const [k, a] of r.attrs) walk(a.type, [...path, k], required && !a.optional);
+    };
+    const context = action.context && resolve(this.schema, action.context);
+    for (const f of specs) {
+      if (f.f === 'spread') {
+        const name = f.of === 'inputs' ? 'input' : 'output';
+        const a = context?.k === 'record' ? context.attrs.get(name) : undefined;
+        if (a) walk(a.type, [name], !a.optional);
+      } else if (f.type === 'principal' || f.type === 'resource') {
+        out.push({ path: [...prefix, f.name], type: { k: 'ref', name: '*' + f.type, ns: '' }, required: false });
+      } else if ('fields' in f.type) out.push(...this.leaves(action, f.type.fields, [...prefix, f.name]));
+      else out.push({ path: [...prefix, f.name], type: f.type, required: false });
+    }
+    return out;
+  }
+
+  /** Why an event may not enter history, or null. Follows the reference's `Event.Conforms`. */
+  private nonconformance(ev: Event, decl: EventDecl): string | null {
+    const action = this.schema.actions.get(uid({ type: ev.ns, id: ev.action }));
+    if (!action) return `unknown action ${ev.ns}::"${ev.action}"`;
+    if (!Number.isSafeInteger(ev.ts)) return 'timestamp is not an integer';
+    const last = this.history.at(-1);
+    if (this.options.monotonicTime !== false && last && ev.ts < last.ts) return 'timestamp went backwards';
+
+    for (const leaf of this.leaves(action, decl.fields)) {
+      const v = field(ev, leaf.path);
+      const name = leaf.path.join('.');
+      if (v === undefined) {
+        if (leaf.required) return `required field ${name} is not logged`;
+        continue;
+      }
+      const t = leaf.type;
+      const ok = t.k === 'ref' && t.name.startsWith('*')
+        ? typeof v === 'object' && v.k === 'entity' && (t.name === '*principal' ? action.principals : action.resources).includes(v.type)
+        : conforms(this.schema, t, v);
+      if (!ok) return `field ${name} has the wrong type`;
+    }
+
+    // Pinned fields must be logged, and fields that mirror the request must hold its value,
+    // or an event could be filed under someone else's history.
+    const mirrors: { path: string[]; want: Value | undefined }[] = [];
+    const side = (ref: Pin['ref']): Value | undefined => {
+      if (ref.root === 'context') return field({ ...ev, logged: ev.context }, ref.path);
+      const e = ev[ref.root];
+      return e && entity(e.type, e.id);
+    };
+    for (const pin of decl.pins) {
+      if (field(ev, pin.path) === undefined) return `pinned field ${pin.path.join('.')} is not logged`;
+      if (symmetric(pin)) mirrors.push({ path: pin.path, want: side(pin.ref) });
+    }
+    for (const [name, root] of [['callerPrincipal', 'principal'], ['callerResource', 'resource']] as const) {
+      const declared = decl.fields.some((f) => f.f === 'field' && f.name === name);
+      if (declared && !decl.pins.some((p) => p.path.join('.') === name)) mirrors.push({ path: [name], want: side({ root, path: [] }) });
+    }
+    for (const m of mirrors) {
+      const got = field(ev, m.path);
+      const name = m.path.join('.');
+      if (m.want === undefined ? got !== undefined : got === undefined || !equals(got, m.want)) return `field ${name} does not match the request`;
+    }
+
+    if (decl.decision) {
+      if (!ev.principal || !action.principals.includes(ev.principal.type)) return 'principal is missing or not allowed for this action';
+      if (!ev.resource || !action.resources.includes(ev.resource.type)) return 'resource is missing or not allowed for this action';
+      for (const e of [ev.principal, ev.resource]) {
+        const ids = this.schema.enums.get(e.type);
+        if (ids && !ids.includes(e.id)) return `${uid(e)} is not a valid entity`;
+      }
+      if (!action.context || !recordConforms(this.schema, resolve(this.schema, action.context), ev.context)) return 'request context does not match the schema';
+    }
+    return null;
+  }
+
+  /**
+   * Observe one event, in the order observed. Decision kinds get a verdict.
+   *
+   * A denied request is still recorded: history records attempts. An event
+   * that does not conform is not recorded and `reason` says why; for a
+   * history-only event that is the caller's signal that a fact was lost.
+   * Synchronous, so decisions and appends cannot interleave in one process.
+   */
+  process(ev: Event): Outcome {
+    const decl = this.events.kinds.get(ev.kind);
+    const reject = (reason: string): Outcome =>
+      !decl || decl.decision ? { recorded: false, reason, decision: { allowed: false, rules: [], errors: [reason] } } : { recorded: false, reason };
+    if (!decl) return reject(`unknown event kind '${ev.kind}'`);
+    let why: string | null;
+    try { why = this.nonconformance(ev, decl); } catch (e) { why = e instanceof Error ? e.message : String(e); }
+    if (why) return reject(why);
+    // No policy the schema accepts can look further back than max_horizon.
+    const horizon = this.events.maxHorizon;
+    if (horizon && this.options.monotonicTime !== false) {
+      let drop = 0;
+      while (drop < this.history.length && this.history[drop]!.ts < ev.ts - horizon) drop++;
+      if (drop) this.history.splice(0, drop);
+    }
+    if (this.history.length >= (this.options.historyLimit ?? 100_000)) return reject('history is full');
+    this.history.push(structuredClone(ev));
+    if (!decl.decision) return { recorded: true };
+    try {
+      return { recorded: true, decision: this.decide(ev) };
+    } catch (e) {
+      return { recorded: true, decision: { allowed: false, rules: [], errors: [e instanceof Error ? e.message : String(e)] } };
+    }
+  }
+
+  private decide(ev: Event): Decision {
+    const env = requestEnv(ev);
+    // Under a pin shared by every event kind, a request sees only its own key's history.
+    const key = (e: Event) => this.partition.map((pin) => field(e, pin.path));
+    const mine = key(ev);
+    const visible = this.partition.length
+      ? this.history.filter((h) => key(h).every((v, i) => v !== undefined && mine[i] !== undefined && equals(v, mine[i]!)))
+      : this.history;
+    const monitor = new Monitor(visible, this.options.stepBudget);
+    const entities: Map<string, EntityData> = ev.entities;
+    const parents = (id: string) => this.schema.actions.get(id)?.parents ?? (entities.get(id)?.parents ?? []).map(uid);
+    const cx: Ctx = { event: ev, entities, parents, temporal: (e: Extract<Expr, { t: 'temporal' }>) => monitor.holds(visible.length - 1, env, e.cond) };
+
+    return authorize(this.policies, cx, this.options.onPolicyError === 'skip');
+  }
+}
+
+/**
+ * Cedar's decision rule over already-loaded policies: any satisfied `forbid`
+ * denies, otherwise any satisfied `permit` allows, otherwise deny.
+ */
+export function authorize(policies: Policy[], cx: Ctx, skipErrors: boolean): Decision {
+  const ev = cx.event, parents = cx.parents;
+    const permits: number[] = [], forbids: number[] = [], errors: string[] = [];
+    const actionId = uid({ type: ev.ns, id: ev.action });
+    policies.forEach((p, i) => {
+      try {
+        if (p.action.op !== 'any' && !p.action.targets.some((t) => (p.action.op === '==' ? actionId === uid(t) : isIn(actionId, uid(t), parents)))) return;
+        for (const s of ['principal', 'resource'] as const) {
+          const c = p[s], v = ev[s]!;
+          if (c.is && v.type !== c.is) return;
+          if (c.target && !(c.op === '==' ? uid(v) === uid(c.target) : isIn(uid(v), uid(c.target), parents))) return;
+        }
+        for (const c of p.conditions) {
+          const v = evaluate(c.expr, cx);
+          if (typeof v !== 'boolean') throw new DogwoodError('a condition is not a boolean');
+          if (v === c.unless) return;
+        }
+        (p.effect === 'permit' ? permits : forbids).push(i);
+      } catch (e) {
+        errors.push(`policy ${i}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    });
+    if (errors.length && !skipErrors) return { allowed: false, rules: [], errors };
+    if (forbids.length) return { allowed: false, rules: forbids, errors };
+    return { allowed: permits.length > 0, rules: permits, errors };
+}

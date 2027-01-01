@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.tgz
+.claude/
+coverage/
+.env
+.env.*
+.npmrc

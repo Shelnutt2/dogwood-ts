@@ -1,0 +1,45 @@
+# dogwood-ts: handoff notes
+
+TypeScript implementation of the Dogwood policy language (Cedar plus conditions
+over event history).
+
+**Start with BRIEF.md.** It is the assignment: what to build, how to orchestrate
+the work, the conformance and performance bars, and the CI security rules.
+Then read README.md for current status and limits.
+
+## Run
+
+    npm run typecheck                      # needs a global `tsc` (TypeScript 5.8+)
+    npm test                               # 8 API tests, no setup
+    git clone https://github.com/dogwood-policy/dogwood ../dogwood   # pinned at 51a1647 when measured
+    DOGWOOD_REPO=../dogwood npm run conformance
+
+Conformance must stay at zero wrong verdicts. `SHOW=100` prints every case.
+
+## Layout
+
+- src/lexer.ts, parser.ts, ast.ts: policy, Cedar expression and temporal syntax
+- src/macros.ts: `def cedar` / `def temporal` expansion
+- src/validate.ts: static checks (binding, range restriction, types, windows)
+- src/cedar.ts: Cedar expression evaluator
+- src/temporal.ts: past-time evaluation over a history array (naive rescans)
+- src/schema.ts: Cedar schema subset and Dogwood event schemas
+- src/engine.ts: `Engine.process(event)`; conformance, pins, decision rule
+- test/conformance.ts, test/cedar-corpus.ts: replay Dogwood's and Cedar's corpora
+
+## Known gaps in this prototype (BRIEF.md has the full scope)
+
+1. History store interface, then a Postgres implementation: append and decide
+   in one transaction, ordered per partition key, replay on start.
+2. Information providers (117 corpus cases need them). The reference runs
+   Rhai scripts; decide on a TypeScript provider interface instead.
+3. Cedar type checking for plain `when { ... }` (3 must-reject cases accepted).
+4. Incremental evaluation so a decision does not rescan the window.
+5. Load test, then an independent security review.
+
+## Rules
+
+- Fail closed: anything that cannot be evaluated is a deny with a reason.
+- Do not weaken validation to make a corpus case pass.
+- Evaluation semantics follow the reference interpreter
+  (dogwood-language/src/interpreter/eval.rs); check there before changing them.
