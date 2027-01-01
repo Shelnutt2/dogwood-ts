@@ -25,11 +25,22 @@ Nothing has been published to npm yet.
   against the shipped declarations.
 - Continuous integration on every supported Node line, with conformance
   against the Dogwood reference at a pinned commit.
-- A release workflow that publishes only through npm trusted publishing
-  (OIDC) with provenance, from a protected tag, after approval.
-- `npm run lint:workflows`, which enforces the workflow security invariants,
-  alongside zizmor, actionlint, CodeQL, OpenSSF Scorecard and dependency
+- A release workflow that only stages on npm, through npm trusted publishing
+  (OIDC) with provenance, from a protected tag, after approval on GitHub. A
+  version becomes public when the owner approves the staged version on
+  npmjs.com with a second factor. Two jobs build the tarball independently,
+  on different Node and npm versions, and nothing is staged unless they agree
+  byte for byte.
+- `npm run lint:workflows`, which enforces the workflow security invariants
+  as allowlists (the release workflow must match a committed description of
+  itself exactly) and checks where `package-lock.json` takes each package
+  from, alongside zizmor, actionlint, CodeQL, OpenSSF Scorecard and dependency
   review.
+- A reproducible tarball: `npm run repro:check` builds it in two clean clones
+  and compares, and CI does the same in two jobs on every pull request.
+- `scripts/verify-published.mjs`, which checks a published version's bytes
+  and what its provenance names, and `npm run check:settings`, which compares
+  the live GitHub settings with `docs/repo-settings.md`.
 - `SECURITY.md`, `CONTRIBUTING.md`, `docs/repo-settings.md` and
   `docs/releasing.md`.
 - A history store interface (`HistoryStore`, `Options.store`) and

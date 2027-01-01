@@ -36,8 +36,9 @@ run anything from them.
 | `npm run pack:check` | The tarball has only the allowlisted files, imports no package, installs with no scripts and no dependencies, runs (both entry points, without `pg`), hides its internals, and type-checks for a consumer. Run `npm run build` first. |
 | `npm run test:postgres` | The Postgres store's guarantees, against a real server. Needs `DOGWOOD_PG_URL`; see below. |
 | `DOGWOOD_REPO=../dogwood node test/postgres/conformance-pg.ts` | Every reference corpus replayed through the Postgres store gives the in-memory engine's outcomes and the expected verdicts. Needs `DOGWOOD_PG_URL`. |
-| `npm run lint:workflows` | The workflows obey the security invariants, and the checker's own tests pass. |
-| `npm publish --dry-run --ignore-scripts` | What npm would publish. It publishes nothing. |
+| `npm run lint:workflows` | The workflows obey the security invariants, `package-lock.json` takes every package from the public registry with an integrity value, and the tests of the checker and of the release scripts pass. Needs no install. |
+| `npm run repro:check` | Two clean clones of the committed HEAD build byte-identical tarballs. Commit first: it builds what is committed. |
+| `npm publish --dry-run --ignore-scripts` | What the tarball would contain. A dry run: it publishes nothing. A real release is only ever staged, by the release workflow. |
 
 CI runs all of these on every supported Node line. It also runs
 [zizmor](https://docs.zizmor.sh/) (`zizmor --pedantic .github/`) and
@@ -114,17 +115,29 @@ what each test file proves.
 ## Changing workflows, CI or the release process
 
 Changes under `.github/`, to `package.json`, `package-lock.json`,
-`tsconfig*.json` or `scripts/`, and to the security documents need review by
-the repository owner (see `.github/CODEOWNERS`). Expect questions.
+`tsconfig*.json` or `scripts/`, and to the security documents are read by the
+repository owner: `.github/CODEOWNERS` requests that review on every such pull
+request. GitHub does not enforce it (the ruleset on `main` does not require
+code-owner review; `docs/repo-settings.md` says why), and only the owner can
+merge. Expect questions.
 
 The rules are in BRIEF.md ("CI security") and are enforced by
-`scripts/check-workflows.mjs`. In short:
+`scripts/check-workflows.mjs`. The checker is built from allowlists: a
+workflow passes only if everything in it is on a list in that file. The
+workflow file name, its triggers, every key, each job's permission scopes,
+the runner, each action and each input, the contexts an expression reads and
+each environment variable name must all be listed. Something new is a finding
+until you add it to the list in the same pull request, where the owner sees
+it. In short:
 
 - `permissions: {}` at the top of every workflow, the minimum per job, each
   scope with a comment saying why. `id-token: write` exists only in the
   `publish` job of `release.yml`.
-- Triggers are `pull_request`, `push` and `schedule`. Never
-  `pull_request_target` or `workflow_run`.
+- Each workflow file has its own list of triggers (`WORKFLOWS` in the
+  checker): `pull_request`, `push` to `main`, a `v*` tag for the release, and
+  a daily or weekly `schedule` where listed. Never `pull_request_target`,
+  `workflow_run`, `issue_comment`, `workflow_dispatch` or any other trigger
+  that runs in the base repository on input an outsider controls.
 - Every action is pinned to a full commit SHA with its version in a trailing
   comment, and comes from the allowlist. To find the SHA for a tag:
 
@@ -135,21 +148,57 @@ The rules are in BRIEF.md ("CI security") and are enforced by
 - No `${{ }}` inside a `run:` script, ever. Put the value in `env:` and use
   the quoted shell variable.
 - `actions/checkout` always has `persist-credentials: false`.
-- No caches, no self-hosted runners, no `set -x`, no environment dumps, no
-  secrets, no artifact that could contain `.npmrc` or the workspace root.
-- The checker reads a strict subset of YAML and rejects anything else
-  (anchors, flow mappings, multi-line plain scalars). Write workflows in the
-  plain block style the existing ones use.
+- No caches, no self-hosted runners (`runs-on: ubuntu-24.04`, literally), no
+  `set -x`, no environment dumps, no secrets, no artifact path that is not a
+  literal file inside the workspace.
+- Environment variables a workflow sets must be named on the checker's list
+  (`ENV_NAMES`) or start with `DOGWOOD_`. Nothing a shell, Node, npm or the
+  runner reads (`BASH_ENV`, `NODE_OPTIONS`, `PATH`, `ACTIONS_STEP_DEBUG`, ...)
+  may be set.
+- Jobs outside the test matrix install an exact Node version (`NODE_PINS`).
+  `docs/releasing.md` says how to move it.
+- The checker reads a strict subset of YAML and rejects anything else:
+  anchors, flow mappings, folded (`>`) and multi-line plain scalars, tabs, and
+  every character outside printable ASCII. Write workflows in the plain block
+  style the existing ones use.
+
+Three things are pinned more tightly, and a change to any of them needs a
+second edit in the same pull request:
+
+- **`release.yml`** must equal `scripts/release-shape.json`: every key and
+  value, every action with its commit and version, and the SHA-256 of every
+  script. After an intended edit, run
+  `node scripts/check-workflows.mjs --write-release-shape`, read the diff of
+  the JSON file, commit it with the workflow, and say why in the pull
+  request. This includes Dependabot's pull requests: one that moves an action
+  used in `release.yml` fails `Repository invariants` until someone pushes the
+  regenerated file to its branch. That is deliberate. Nothing reaches the job
+  that holds the publishing identity without a person regenerating that file.
+- **A job that is handed `github.token`, or that holds a write scope**
+  (`PINNED_JOBS` in the checker: the zizmor job and the two jobs that upload
+  to code scanning) must equal a committed digest of its whole definition,
+  apart from names and the commits its actions are pinned to.
+  `node scripts/check-workflows.mjs --job-digests` prints the current values.
+- **zizmor and actionlint** are downloaded in `workflow-lint.yml` as release
+  binaries and verified against SHA-256 digests written in that file.
+  Dependabot does not update these two; the owner does, by hand. Change the
+  version and the digest in the same commit (for zizmor, also its entry in
+  `PINNED_JOBS`), taking the digest from the project's release page, and say
+  in the pull request where you got it. Wait until a release has been public
+  for 7 days, the same delay `.github/dependabot.yml` applies, unless it fixes
+  a vulnerability.
 
 If you add a rule to `scripts/check-workflows.mjs`, add a fixture to
 `scripts/check-workflows.test.mjs` that makes it fire; a test fails
-otherwise.
+otherwise. If you find a workflow that breaks a rule in BRIEF.md and still
+passes the checker, that is a vulnerability in the checker: report it as
+SECURITY.md says, and it becomes a test case. The nineteen that an
+independent review found are in `scripts/workflow-fixtures/`.
 
-zizmor and actionlint are downloaded in `workflow-lint.yml` as release
-binaries and verified against SHA-256 digests written in that file. To update
-one, change its version and its digest in the same commit, taking the digest
-from the project's release page, and say in the pull request where you got
-it. Dependabot does not update these two.
+`env-dump` and `npm-config` are the two rules that are not allowlists. They
+look for common spellings (shell tracing, printing the environment, writing
+npm configuration) and cannot be complete. They fire on a comment that
+mentions one, too.
 
 ## Releasing
 

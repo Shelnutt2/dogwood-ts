@@ -1,5 +1,5 @@
 # Fails a pull request that adds a dependency with a known vulnerability.
-# The package has zero runtime dependencies and three dev dependencies, so any
+# The package has zero runtime dependencies and four dev dependencies, so any
 # change to package-lock.json deserves a close look anyway.
 name: Dependency review
 

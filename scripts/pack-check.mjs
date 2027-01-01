@@ -3,7 +3,12 @@
 //
 //   node scripts/pack-check.mjs [--out <dir>]
 //
-// 1. `npm pack --ignore-scripts` into a temporary directory.
+// 1. Set the mode of every file that will be packed to 0644, then
+//    `npm pack --ignore-scripts` into a temporary directory. npm copies file
+//    modes into the tarball, so without this the digest would depend on the
+//    umask of whoever checked out and built; with it, two clean builds of one
+//    commit give the same bytes (scripts/repro-check.mjs, and the release
+//    workflow, which refuses to publish unless two jobs agree).
 // 2. Read the tarball itself (not npm's summary of it) and require that every
 //    entry is a regular file on the allowlist, that each module in src/ has a
 //    `.js` and a `.d.ts` in dist/ and nothing else is there, and that no file
@@ -28,7 +33,7 @@
 // workflow publishes exactly that file.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,6 +45,8 @@ const fixtures = join(root, 'scripts', 'pack-fixtures');
 const tsc = join(root, 'node_modules', 'typescript', 'bin', 'tsc');
 
 const ROOT_FILES = ['package.json', 'README.md', 'LICENSE', 'NOTICE', 'CHANGELOG.md'];
+/** The one mode every packed file has, whatever the umask was at checkout and build time. */
+const FILE_MODE = 0o644;
 const DIST_FILE = /^dist\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+(?:\.d\.ts|\.js)$/;
 const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare'];
 const REPOSITORY_URL = 'git+https://github.com/Shelnutt2/dogwood-ts.git';
@@ -84,7 +91,7 @@ function must(result, what) {
 }
 
 /**
- * Lists a .tgz: `{ path, type, data }` per entry. Fails on anything it does not understand.
+ * Lists a .tgz: `{ path, type, mode, data }` per entry. Fails on anything it does not understand.
  * @param {string} file
  */
 function readTarball(file) {
@@ -101,11 +108,12 @@ function readTarball(file) {
     if (header.every((byte) => byte === 0)) break;
     const name = text(offset, 100);
     const size = Number.parseInt(text(offset + 124, 12).trim() || '0', 8);
+    const mode = Number.parseInt(text(offset + 100, 8).trim() || '0', 8);
     const type = String.fromCharCode(header[156] ?? 0);
     const prefix = text(offset + 345, 155);
     if (!Number.isSafeInteger(size) || size < 0) throw new Error(`tar entry ${name}: unreadable size`);
     const path = prefix ? `${prefix}/${name}` : name;
-    entries.push({ path, type, data: tar.subarray(offset + 512, offset + 512 + size) });
+    entries.push({ path, type, mode, data: tar.subarray(offset + 512, offset + 512 + size) });
     offset += 512 + Math.ceil(size / 512) * 512;
   }
   return entries;
@@ -178,6 +186,9 @@ function main() {
   const temp = mkdtempSync(join(tmpdir(), 'dogwood-ts-pack-'));
   try {
     // 1. Pack.
+    for (const file of [...ROOT_FILES.map((name) => join(root, name)), ...walk(join(root, 'dist'))]) {
+      if (existsSync(file)) chmodSync(file, FILE_MODE);
+    }
     const packDir = join(temp, 'pack');
     mkdirSync(packDir);
     const packed = must(npm(['pack', '--json', '--ignore-scripts', '--pack-destination', packDir], root), 'npm pack');
@@ -187,7 +198,7 @@ function main() {
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     const integrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
     if (summary.integrity !== integrity) fail(`npm reported integrity ${summary.integrity} but the tarball hashes to ${integrity}`);
-    const expectedName = `${source.name}-${source.version}.tgz`;
+    const expectedName = `${source.name.replace(/^@/, '').replace('/', '-')}-${source.version}.tgz`;
     if (summary.filename !== expectedName) fail(`tarball is named ${summary.filename}, expected ${expectedName}`);
     step(`packed ${summary.filename} (${bytes.length} bytes)`);
 
@@ -199,6 +210,7 @@ function main() {
       if (!entry.path.startsWith('package/') || entry.path.split('/').some((part) => part === '..' || part === '')) { fail(`tarball entry ${entry.path} is outside package/`); continue; }
       const path = entry.path.slice('package/'.length);
       if (files.has(path)) fail(`tarball lists ${path} twice`);
+      if (entry.mode !== FILE_MODE) fail(`tarball entry ${path} has mode ${entry.mode.toString(8)}, expected ${FILE_MODE.toString(8)}: the digest would not be reproducible`);
       files.set(path, entry.data);
     }
     const paths = new Set(files.keys());
@@ -296,7 +308,7 @@ function main() {
       must(npm(['install', '--ignore-scripts', '--offline', '--no-audit', '--no-fund', '--save-exact', tarball], consumer), 'npm install <tarball> --ignore-scripts --offline');
 
       const installed = readdirSync(join(consumer, 'node_modules')).filter((name) => !name.startsWith('.'));
-      if (installed.join(',') !== source.name) fail(`expected only ${source.name} in node_modules, found: ${installed.join(', ')}`);
+      if (installed.join(',') !== source.name.split('/')[0]) fail(`expected only ${source.name} in node_modules, found: ${installed.join(', ')}`);
       const lock = JSON.parse(readFileSync(join(consumer, 'package-lock.json'), 'utf8'));
       const locked = Object.keys(lock.packages ?? {}).filter((key) => key !== '').sort();
       if (locked.join(',') !== `node_modules/${source.name}`) fail(`expected one locked package, found: ${locked.join(', ')}`);
@@ -307,18 +319,20 @@ function main() {
       const dynamic = run(process.execPath, ['--input-type=module', '-e',
         `const m = await import(${JSON.stringify(source.name)}); if (typeof m.Engine !== 'function') { console.error('Engine is not exported'); process.exit(1); }`], consumer);
       if (dynamic.status !== 0) fail(`import('${source.name}') failed:\n${dynamic.stdout}${dynamic.stderr}`);
-      copyFileSync(join(fixtures, 'smoke.mjs'), join(consumer, 'smoke.mjs'));
+      // The fixtures import the package as `dogwood-ts`. The name under test is package.json's, so a rename needs no edit here.
+      const fixture = (/** @type {string} */ file) => writeFileSync(join(consumer, file), readFileSync(join(fixtures, file), 'utf8').replace(/(['"])dogwood-ts(?=['"/])/g, `$1${source.name}`));
+      fixture('smoke.mjs');
       const smoke = run(process.execPath, ['smoke.mjs'], consumer);
       if (smoke.status !== 0) fail(`the smoke test failed against the installed package:\n${smoke.stdout}${smoke.stderr}`);
       else step(`import('${source.name}') loads on Node ${process.versions.node}; ${smoke.stdout.trim().replace(/^smoke: /, '')}`);
 
-      copyFileSync(join(fixtures, 'smoke-postgres.mjs'), join(consumer, 'smoke-postgres.mjs'));
+      fixture('smoke-postgres.mjs');
       const smokePostgres = run(process.execPath, ['smoke-postgres.mjs'], consumer);
       if (smokePostgres.status !== 0) fail(`the Postgres entry point's smoke test failed against the installed package:\n${smokePostgres.stdout}${smokePostgres.stderr}`);
       else step(smokePostgres.stdout.trim().replace(/^smoke-postgres: /, ''));
 
-      copyFileSync(join(fixtures, 'consumer.ts'), join(consumer, 'consumer.ts'));
-      copyFileSync(join(fixtures, 'consumer-postgres.ts'), join(consumer, 'consumer-postgres.ts'));
+      fixture('consumer.ts');
+      fixture('consumer-postgres.ts');
       writeFileSync(join(consumer, 'tsconfig.json'), `${JSON.stringify({
         compilerOptions: {
           target: 'ES2023', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true, noEmit: true,

@@ -2,14 +2,19 @@
 #
 # Three independent checks:
 # - scripts/check-workflows.mjs: this repository's own invariants (BRIEF.md
-#   "CI security"), with a self-test proving each rule fires.
+#   "CI security"), written as allowlists, with a self-test proving each rule
+#   fires. The same step checks package-lock.json (scripts/check-lockfile.mjs)
+#   and runs the self-tests of the release checks.
 # - zizmor --pedantic: general GitHub Actions security audits.
 # - actionlint: workflow syntax, expression types and shell mistakes.
 #
 # zizmor and actionlint are third-party tools. They are downloaded as release
 # binaries from GitHub and verified against SHA-256 digests written in this
 # file before they run, with a read-only token and no secrets. To update one,
-# change its version and digest together (see CONTRIBUTING.md).
+# change its version and digest together (see CONTRIBUTING.md). The zizmor job
+# hands the read-only workflow token to zizmor, so the checker requires that
+# whole job to match a committed digest (PINNED_JOBS in check-workflows.mjs):
+# changing a step, a variable or a script in it means changing that digest too.
 name: Workflow lint
 
 on:
@@ -40,7 +45,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: 24.24.0
           package-manager-cache: false
 
       # No install step: the checker and its self-test have no dependencies.

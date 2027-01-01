@@ -1,7 +1,9 @@
 # CodeQL code scanning for the TypeScript sources and for the workflows.
 #
 # Runs on pull requests with a read-only token; `security-events: write` is the
-# only write scope and it can only add code scanning results.
+# only write scope and it can only add code scanning results. Because the job
+# holds a write scope, scripts/check-workflows.mjs requires it to match a
+# committed digest (PINNED_JOBS): it uses actions only and runs no script.
 name: CodeQL
 
 on:
@@ -44,6 +46,9 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: none
           queries: security-extended
+          # No cache is written or read anywhere in this repository.
+          trap-caching: false
+          dependency-caching: false
 
       - name: Analyze
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

@@ -1,0 +1,180 @@
+{
+  "on": {
+    "push": {
+      "tags": [
+        "v*"
+      ]
+    }
+  },
+  "permissions": {},
+  "concurrency": {
+    "group": "release",
+    "cancel-in-progress": "false"
+  },
+  "env": {
+    "DOGWOOD_URL": "https://github.com/dogwood-policy/dogwood",
+    "DOGWOOD_SHA": "51a1647ba86f7d6235d7ec6a8dc417de015abbb6"
+  },
+  "jobs": {
+    "build": {
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": "20",
+      "permissions": {
+        "contents": "read"
+      },
+      "outputs": {
+        "sha256": "${{ steps.pack.outputs.sha256 }}"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+          "with": {
+            "persist-credentials": "false",
+            "fetch-depth": "0"
+          }
+        },
+        {
+          "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0",
+          "with": {
+            "node-version": "24.24.0",
+            "package-manager-cache": "false"
+          }
+        },
+        {
+          "env": {
+            "EXPECTED_NODE": "v24.24.0",
+            "EXPECTED_NPM": "11.21.3"
+          },
+          "run": "sha256:96b70e8e150a673dee0707c46d538e7b5f723f6e1a3c1078f8f76b05ec0e63e2"
+        },
+        {
+          "run": "sha256:e568f48e4564d1ada4a272f93f6e94a1db7c70212a765c414a6ec92d2a889e21"
+        },
+        {
+          "run": "sha256:2bbc32ce532f20080446d5da83e48d28dff353d2740f5ce5baf8dc1693db9be9"
+        },
+        {
+          "run": "sha256:982c1455e5e73c8ccab2d70a550c972e2841a0582596e26a7fcc53b80e14aa14"
+        },
+        {
+          "run": "sha256:328e123c63857fd8473bd4bd3581e655b08b7440d7f5d2c31cc375607582f539"
+        },
+        {
+          "run": "sha256:16c0e4305ac213dff39fc82b69b6e08aeeb8758e33cd72d7c409752a70e9f054"
+        },
+        {
+          "env": {
+            "DOGWOOD_DIR": "${{ runner.temp }}/dogwood",
+            "GIT_LFS_SKIP_SMUDGE": "1"
+          },
+          "run": "sha256:68a591a7be013458d4eeb83bf1da08df3a95bd52bedd709e3f1798d5800a2176"
+        },
+        {
+          "env": {
+            "DOGWOOD_REPO": "${{ runner.temp }}/dogwood"
+          },
+          "run": "sha256:93c4d30d2402468bef2c89bb27ff10c8044b5d7955fdd8f19367a2823cacaeaa"
+        },
+        {
+          "id": "pack",
+          "run": "sha256:58d45c7a6ee7b640433db4ffc3e914f22b678dda4c68c127accecc560ffad781"
+        },
+        {
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2",
+          "with": {
+            "name": "npm-tarball",
+            "path": "release-artifact/*.tgz",
+            "if-no-files-found": "error",
+            "retention-days": "30"
+          }
+        }
+      ]
+    },
+    "rebuild": {
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": "15",
+      "permissions": {
+        "contents": "read"
+      },
+      "outputs": {
+        "sha256": "${{ steps.pack.outputs.sha256 }}"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+          "with": {
+            "persist-credentials": "false",
+            "fetch-depth": "0"
+          }
+        },
+        {
+          "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0",
+          "with": {
+            "node-version": "22.0.0",
+            "package-manager-cache": "false"
+          }
+        },
+        {
+          "env": {
+            "EXPECTED_NODE": "v22.0.0",
+            "EXPECTED_NPM": "10.5.1"
+          },
+          "run": "sha256:96b70e8e150a673dee0707c46d538e7b5f723f6e1a3c1078f8f76b05ec0e63e2"
+        },
+        {
+          "run": "sha256:e568f48e4564d1ada4a272f93f6e94a1db7c70212a765c414a6ec92d2a889e21"
+        },
+        {
+          "run": "sha256:16c0e4305ac213dff39fc82b69b6e08aeeb8758e33cd72d7c409752a70e9f054"
+        },
+        {
+          "id": "pack",
+          "run": "sha256:8deea53d317ebb33c2e6607faa2584566c59c591774d96cea8d0553a50a18017"
+        }
+      ]
+    },
+    "publish": {
+      "needs": [
+        "build",
+        "rebuild"
+      ],
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": "10",
+      "environment": "npm-publish",
+      "permissions": {
+        "id-token": "write"
+      },
+      "steps": [
+        {
+          "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0",
+          "with": {
+            "node-version": "24.24.0",
+            "package-manager-cache": "false"
+          }
+        },
+        {
+          "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2",
+          "with": {
+            "name": "npm-tarball",
+            "path": "release-artifact"
+          }
+        },
+        {
+          "env": {
+            "EXPECTED_NODE": "v24.24.0",
+            "EXPECTED_NPM": "11.21.3",
+            "BUILD_SHA256": "${{ needs.build.outputs.sha256 }}",
+            "REBUILD_SHA256": "${{ needs.rebuild.outputs.sha256 }}"
+          },
+          "run": "sha256:8c75853517a614fbd210afa6af995e6535f1109f7db046311e044871b745eaf2"
+        },
+        {
+          "env": {
+            "BUILD_SHA256": "${{ needs.build.outputs.sha256 }}"
+          },
+          "run": "sha256:e45b1234a4d5a8e209ae2697fc0657e546e8d6f7fb95d0ec34c7711740a1881f"
+        }
+      ]
+    }
+  }
+}
