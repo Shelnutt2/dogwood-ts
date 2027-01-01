@@ -1,16 +1,19 @@
 /**
  * Hand-written policy sets for the Cedar type checker and the temporal
  * validity rules, grouped by rule family. Each case is
- * `[name, Cedar schema, policies, expected, event schema?]`: `expected` is
- * `null` when the set must load, otherwise a fragment of the diagnostic it
- * must be refused with. Without an event schema the built-in one applies.
+ * `[name, Cedar schema, policies, expected, event schema?, more?]`: `expected`
+ * is `null` when the set must load, otherwise a fragment of the diagnostic it
+ * must be refused with. Without an event schema the built-in one applies
+ * (write `undefined` in that position when only `more` is given).
  *
  * `test/typecheck.test.ts` checks this package against the expectations.
  * `test/validator-parity.ts` runs the same cases through the reference
  * validator, so an expectation here cannot drift from what the reference does:
  * every accept and reject below was confirmed that way.
  */
-export type Case = [name: string, schema: string, policies: string, expected: string | null, eventSchema?: string];
+export type Case = [name: string, schema: string, policies: string, expected: string | null, eventSchema?: string, more?: CaseInputs];
+/** What else a case is loaded with: a macro library in place of the built-in one, and provider declarations (the text of a `providers.json`). */
+export interface CaseInputs { macros?: string; providers?: string }
 
 const MINIMAL = 'entity U; action a appliesTo { principal: [U], resource: [U] };';
 
