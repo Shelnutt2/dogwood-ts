@@ -207,16 +207,23 @@ awaited together, so a decision waits as long as its slowest chain, not the sum.
 The decision is evaluated once more per round of waiting (one round per method
 chain depth by default; up to one per call under `reached`).
 
-Calls to `processAsync` are serialized by one queue per engine: each event is
-appended and decided before the next is looked at, so history has the order of
-the calls and append and decide never interleave. `Engine.serialize` is the one
-place that decides this, and is where per-partition-key ordering would go. The
-queue is unbounded; limit what you put in flight.
+The event is checked and appended before `processAsync` returns, as `process`
+does it, so history has the order of the calls, whichever of the two made
+them. What may wait is the verdict. Decisions of one partition key are reached
+one at a time, in call order: while one waits for a provider, later
+`processAsync` decisions on that key wait behind it, and their providers are
+not asked until their turn. Different partition keys do not wait for each
+other; with no pin shared by every event kind there is one key and so one
+queue. The queue is unbounded, and a waiting decision holds a copy of its
+key's window; limit what you put in flight.
 
-`process` never waits. Called while `processAsync` calls are outstanding, its
-event is recorded after the one being decided and before those still queued.
-When the order of calls must be the order of history, send every event
-(history-only ones too) through `processAsync`.
+`process` never waits. Called on a key with decisions outstanding, its event
+is appended in call order like any other and decided at once, before theirs.
+Each verdict is still the one for its event's place in history: a decision
+sees the history that was there when its event was appended and nothing that
+came later. [stores.md](stores.md#processasync-order-and-waiting) has the
+details, and what changes with the Postgres store, where providers are asked
+inside the transaction that records the event.
 
 ### Timeouts
 

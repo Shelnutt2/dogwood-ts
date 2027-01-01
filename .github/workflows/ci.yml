@@ -124,12 +124,79 @@ jobs:
       - name: Check the package tarball
         run: npm run pack:check
 
+  postgres:
+    name: Postgres store
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install dev dependencies from the lockfile, without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      # The runner image ships PostgreSQL, neither on PATH nor started. The
+      # script finds its binaries and makes a cluster of its own in the temp
+      # directory: unix socket only (no TCP), trust for that socket alone,
+      # deleted at the end. No service container, no image, no password.
+      - name: Start a throwaway PostgreSQL cluster
+        run: scripts/pg-test-cluster.sh start
+
+      - name: Postgres store tests
+        run: |
+          set -euo pipefail
+          export "$(scripts/pg-test-cluster.sh url)"
+          npm run test:postgres
+
+      - name: Fetch the Dogwood reference at the pinned commit (data only)
+        env:
+          DOGWOOD_DIR: ${{ runner.temp }}/dogwood
+          GIT_LFS_SKIP_SMUDGE: '1'
+        run: |
+          set -euo pipefail
+          git init --quiet "$DOGWOOD_DIR"
+          git -C "$DOGWOOD_DIR" remote add origin "$DOGWOOD_URL"
+          git -C "$DOGWOOD_DIR" fetch --quiet --depth=1 --no-tags origin "$DOGWOOD_SHA"
+          git -C "$DOGWOOD_DIR" -c core.symlinks=false -c core.hooksPath=/dev/null -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD
+          actual="$(git -C "$DOGWOOD_DIR" rev-parse HEAD)"
+          if [ "$actual" != "$DOGWOOD_SHA" ]; then
+            echo "::error::Dogwood reference is at $actual, expected $DOGWOOD_SHA"
+            exit 1
+          fi
+
+      - name: Every reference corpus through the Postgres store, against the in-memory engine
+        env:
+          DOGWOOD_REPO: ${{ runner.temp }}/dogwood
+        run: |
+          set -euo pipefail
+          export "$(scripts/pg-test-cluster.sh url)"
+          node test/postgres/conformance-pg.ts
+
+      - name: Show the end of the server log
+        if: failure()
+        run: scripts/pg-test-cluster.sh log
+
+      - name: Stop and delete the cluster
+        if: always()
+        run: scripts/pg-test-cluster.sh stop
+
   passed:
     name: CI passed
     if: always()
     needs:
       - test
       - floor
+      - postgres
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

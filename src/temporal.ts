@@ -47,7 +47,9 @@ export class Monitor {
   private steps = 0;
   private history: readonly Event[];
   private budget: number;
-  constructor(history: readonly Event[], budget = DEFAULT_BUDGET) { this.history = history; this.budget = budget; }
+  /** Index of the oldest event that may be read: a store can hand over an array whose prefix is already evicted. */
+  private start: number;
+  constructor(history: readonly Event[], budget = DEFAULT_BUDGET, start = 0) { this.history = history; this.budget = budget; this.start = start; }
 
   /** Nested windows are polynomial in history length, so work is bounded and overrun is an error (deny). */
   private tick() { if (++this.steps > this.budget) throw new DogwoodError('temporal evaluation budget exceeded'); }
@@ -140,10 +142,10 @@ export class Monitor {
       case 'formerly': {
         const w = seconds(c.w);
         // `continue` rather than `break`: never let one odd timestamp hide older events.
-        for (let j = i; j >= 0; j--) if (this.inWindow(i, j, w) && this.holds(j, env, c.body)) return true;
+        for (let j = i; j >= this.start; j--) if (this.inWindow(i, j, w) && this.holds(j, env, c.body)) return true;
         return false;
       }
-      case 'previous': return i > 0 && this.inWindow(i, i - 1, seconds(c.w)) && this.holds(i - 1, env, c.body);
+      case 'previous': return i > this.start && this.inWindow(i, i - 1, seconds(c.w)) && this.holds(i - 1, env, c.body);
       case 'since': return this.rows(i, env, c).length > 0;
       case 'pred': return this.match(i, env, c) !== null;
       case 'cmp': return this.compare(i, env, c);
@@ -154,7 +156,7 @@ export class Monitor {
       }
       case 'tp': {
         const b = env.get(c.v.name);
-        return b === undefined || equals(b, long(BigInt(i)));
+        return b === undefined || equals(b, long(BigInt(i - this.start)));
       }
       default: throw new DogwoodError('unexpanded macro reached the evaluator');
     }
@@ -177,13 +179,13 @@ export class Monitor {
       }
       case 'formerly': {
         const w = seconds(c.w), out: Row[] = [];
-        for (let j = 0; j <= i; j++) if (this.inWindow(i, j, w)) for (const r of this.rows(j, env, c.body)) out.push(r);
+        for (let j = this.start; j <= i; j++) if (this.inWindow(i, j, w)) for (const r of this.rows(j, env, c.body)) out.push(r);
         return out;
       }
-      case 'previous': return i > 0 && this.inWindow(i, i - 1, seconds(c.w)) ? this.rows(i - 1, env, c.body) : [];
+      case 'previous': return i > this.start && this.inWindow(i, i - 1, seconds(c.w)) ? this.rows(i - 1, env, c.body) : [];
       case 'since': {
         const w = seconds(c.w), out: Row[] = [];
-        for (let j = 0; j <= i; j++) {
+        for (let j = this.start; j <= i; j++) {
           if (!this.inWindow(i, j, w)) continue;
           for (const anchor of this.rows(j, env, c.right)) {
             const e = new Map([...env, ...anchor]);
@@ -195,7 +197,7 @@ export class Monitor {
         return dedup(out);
       }
       case 'tp': {
-        const now = long(BigInt(i)), b = env.get(c.v.name);
+        const now = long(BigInt(i - this.start)), b = env.get(c.v.name);
         return b !== undefined && !equals(b, now) ? [] : [new Map([[c.v.name, now]])];
       }
       case 'exists': {

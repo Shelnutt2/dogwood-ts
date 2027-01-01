@@ -30,6 +30,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./postgres": {
+      "types": "./dist/postgres.d.ts",
+      "default": "./dist/postgres.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -48,15 +52,26 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json && tsc -p tsconfig.scripts.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.postgres.json && tsc -p tsconfig.test.json && tsc -p tsconfig.scripts.json",
     "build": "node scripts/build.mjs",
     "test": "node --test \"test/**/*.test.ts\"",
+    "test:postgres": "node --test --test-concurrency=1 \"test/postgres/*.pgtest.ts\"",
     "conformance": "node test/conformance.ts \"$DOGWOOD_REPO\" && node test/cedar-corpus.ts \"$DOGWOOD_REPO\" && node test/provider-rejects.ts \"$DOGWOOD_REPO\" --summary",
     "pack:check": "node scripts/pack-check.mjs",
     "lint:workflows": "node scripts/check-workflows.mjs && node --test --test-reporter=spec scripts/check-workflows.test.mjs"
   },
+  "peerDependencies": {
+    "pg": "^8.11.0"
+  },
+  "peerDependenciesMeta": {
+    "pg": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@types/node": "22.20.8",
+    "@types/pg": "8.23.1",
+    "pg": "8.23.1",
     "typescript": "6.0.3"
   }
 }

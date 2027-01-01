@@ -10,12 +10,19 @@
 //    refers to a source map or to a module that is not shipped.
 // 3. Check the packed package.json: no runtime dependencies, no install
 //    scripts, every `exports` target present, publish settings intact.
+//    Parse every shipped `.js` file and require that it imports nothing but
+//    its own siblings: no package at all (so never `pg`, which the Postgres
+//    entry point takes from the caller), and only the Node built-ins listed
+//    in BUILTINS, in the files listed there.
 // 4. Install the tarball into an empty project with `--ignore-scripts
 //    --offline` (a package with a dependency cannot install offline), then
 //    (a) import it and make decisions from the compiled JavaScript,
-//    (b) type-check a consumer file against the shipped declarations with
-//        `tsc --strict`, and
-//    (c) confirm `dogwood-ts` is the only package that was installed.
+//    (b) import `dogwood-ts/postgres` there too, where `pg` is not installed,
+//        run a whole transaction against a stand-in pool, and confirm that
+//        the package's internals cannot be imported,
+//    (c) type-check consumer files for both entry points against the shipped
+//        declarations with `tsc --strict`, and
+//    (d) confirm `dogwood-ts` is the only package that was installed.
 //
 // With `--out <dir>` the verified tarball is copied to <dir>; the release
 // workflow publishes exactly that file.
@@ -26,6 +33,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import ts from 'typescript';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const fixtures = join(root, 'scripts', 'pack-fixtures');
@@ -36,6 +44,13 @@ const DIST_FILE = /^dist\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+(?:\.d\.ts|\.js)$/;
 const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare'];
 const REPOSITORY_URL = 'git+https://github.com/Shelnutt2/dogwood-ts.git';
 const SPECIFIER = /(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"])(\.{1,2}\/[^'"\n]*)\2/g;
+/**
+ * Every import of something outside the package, by shipped file. The core
+ * has none. The Postgres store hashes with SHA-256 from `node:crypto`; it
+ * does not import `pg` (the caller hands in a pool).
+ * @type {Record<string, string[]>}
+ */
+const BUILTINS = { 'dist/postgres-store.js': ['node:crypto'] };
 
 /** @type {string[]} */
 const failures = [];
@@ -104,6 +119,38 @@ function walk(dir) {
   });
 }
 
+/**
+ * The module specifiers a compiled file imports, read from its syntax tree
+ * (so a specifier in a comment or a string is not one). `dynamic` lists
+ * `import()` and `require()` calls whose argument is not a string literal:
+ * those could load anything, so there must be none.
+ * @param {string} path @param {string} text
+ */
+function importsOf(path, text) {
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
+  /** @type {string[]} */
+  const specifiers = [];
+  /** @type {string[]} */
+  const dynamic = [];
+  /** @param {import('typescript').Node} node */
+  const visit = (node) => {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
+      if (ts.isStringLiteral(node.moduleSpecifier)) specifiers.push(node.moduleSpecifier.text);
+      else dynamic.push(node.getText(source));
+    } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
+      const arg = node.arguments[0];
+      if (node.arguments.length === 1 && arg && ts.isStringLiteralLike(arg)) specifiers.push(arg.text);
+      else dynamic.push(node.getText(source));
+    } else if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword && node.name.text === 'meta') {
+      // `import.meta.resolve` and friends: nothing in the package has a reason to ask where it is.
+      dynamic.push(node.getText(source));
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return { specifiers, dynamic };
+}
+
 /** @param {unknown} value @param {string} where @param {Set<string>} paths */
 function checkTargets(value, where, paths) {
   if (typeof value === 'string') {
@@ -158,7 +205,7 @@ function main() {
     for (const path of paths) {
       if (!ROOT_FILES.includes(path) && !DIST_FILE.test(path)) fail(`not on the allowlist: ${path}`);
     }
-    for (const required of [...ROOT_FILES, 'dist/index.js', 'dist/index.d.ts']) {
+    for (const required of [...ROOT_FILES, 'dist/index.js', 'dist/index.d.ts', 'dist/postgres.js', 'dist/postgres.d.ts']) {
       if (!paths.has(required)) fail(`missing from the tarball: ${required}`);
     }
     const reported = new Set(summary.files.map((/** @type {{ path: string }} */ file) => file.path));
@@ -188,6 +235,22 @@ function main() {
     }
     step(`${paths.size} files, all allowlisted; dist/ matches src/ (${expectedDist.size} files)`);
 
+    let outside = 0;
+    for (const [path, data] of files) {
+      if (!path.startsWith('dist/') || !path.endsWith('.js')) continue;
+      const { specifiers, dynamic } = importsOf(path, data.toString('utf8'));
+      for (const call of dynamic) fail(`${path} has an import that cannot be checked: ${call.slice(0, 80)}`);
+      const allowed = BUILTINS[path] ?? [];
+      const external = [...new Set(specifiers.filter((specifier) => !specifier.startsWith('./') && !specifier.startsWith('../')))];
+      for (const specifier of external) {
+        if (!allowed.includes(specifier)) fail(`${path} imports ${JSON.stringify(specifier)}; the package may import only its own files${allowed.length ? ` and ${allowed.join(', ')} here` : ''}`);
+      }
+      for (const specifier of allowed) if (!external.includes(specifier)) fail(`${path} no longer imports ${specifier}; remove it from BUILTINS`);
+      outside += external.length;
+    }
+    for (const path of Object.keys(BUILTINS)) if (!paths.has(path)) fail(`BUILTINS names ${path}, which is not in the tarball`);
+    step(`no shipped file imports a package (so none imports pg); ${outside} import(s) of Node built-ins, all listed`);
+
     // 3. The packed manifest.
     const manifest = JSON.parse((files.get('package.json') ?? Buffer.from('{}')).toString('utf8'));
     if (manifest.name !== source.name || manifest.version !== source.version) fail('packed package.json name/version differ from the repository');
@@ -212,6 +275,11 @@ function main() {
     checkTargets(manifest.main, 'main', paths);
     checkTargets(manifest.types, 'types', paths);
     if (!manifest.exports || typeof manifest.exports !== 'object') fail('package.json must have an "exports" map');
+    // Exactly the two entry points: anything else under dist/ is internal, and some of it is test-only.
+    const subpaths = Object.keys(manifest.exports ?? {}).sort().join(' ');
+    if (subpaths !== '. ./package.json ./postgres') fail(`package.json exports must be exactly ".", "./postgres" and "./package.json"; found: ${subpaths}`);
+    if (manifest.exports?.['./postgres']?.default !== './dist/postgres.js') fail('package.json exports["./postgres"] must point at ./dist/postgres.js');
+    if (JSON.stringify(Object.keys(manifest.peerDependencies ?? {})) !== '["pg"]') fail('package.json must have exactly one peer dependency, pg');
     for (const [subpath, target] of Object.entries(manifest.exports ?? {})) {
       checkTargets(target, `exports[${JSON.stringify(subpath)}]`, paths);
       if (subpath === './package.json') continue;
@@ -244,17 +312,23 @@ function main() {
       if (smoke.status !== 0) fail(`the smoke test failed against the installed package:\n${smoke.stdout}${smoke.stderr}`);
       else step(`import('${source.name}') loads on Node ${process.versions.node}; ${smoke.stdout.trim().replace(/^smoke: /, '')}`);
 
+      copyFileSync(join(fixtures, 'smoke-postgres.mjs'), join(consumer, 'smoke-postgres.mjs'));
+      const smokePostgres = run(process.execPath, ['smoke-postgres.mjs'], consumer);
+      if (smokePostgres.status !== 0) fail(`the Postgres entry point's smoke test failed against the installed package:\n${smokePostgres.stdout}${smokePostgres.stderr}`);
+      else step(smokePostgres.stdout.trim().replace(/^smoke-postgres: /, ''));
+
       copyFileSync(join(fixtures, 'consumer.ts'), join(consumer, 'consumer.ts'));
+      copyFileSync(join(fixtures, 'consumer-postgres.ts'), join(consumer, 'consumer-postgres.ts'));
       writeFileSync(join(consumer, 'tsconfig.json'), `${JSON.stringify({
         compilerOptions: {
           target: 'ES2023', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true, noEmit: true,
           skipLibCheck: false, types: [], exactOptionalPropertyTypes: true, noUncheckedIndexedAccess: true,
         },
-        files: ['consumer.ts'],
+        files: ['consumer.ts', 'consumer-postgres.ts'],
       }, null, 2)}\n`);
       const typed = run(process.execPath, [tsc, '--strict', '-p', consumer], consumer);
       if (typed.status !== 0) fail(`a consumer does not type-check against the shipped declarations:\n${typed.stdout}${typed.stderr}`);
-      else step('a consumer .ts file type-checks against the shipped declarations (tsc --strict, skipLibCheck off, no @types)');
+      else step('consumer .ts files for both entry points type-check against the shipped declarations (tsc --strict, skipLibCheck off, no @types, no pg)');
     }
 
     if (failures.length === 0 && out) {
