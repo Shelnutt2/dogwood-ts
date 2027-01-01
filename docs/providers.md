@@ -284,7 +284,8 @@ checked against its declared type in full.
 
 The first six are the reference validator's checks, and the messages are its
 messages (`node test/provider-rejects.ts <dogwood checkout>` prints them side
-by side for the 50 provider must-reject cases of the corpus). The last is this
+by side for the 50 provider must-reject cases of the corpus, and
+`npm run conformance` fails if one differs). The last is this
 implementation's own: see the differences below.
 
 `unsafeSkipValidation` skips the type checks, as it does for everything else.
@@ -317,7 +318,13 @@ unguarded read of an optional attribute of a provider output.
    confirmed with the reference CLI: with context
    `{ input: { note?: String }, note: String }` and `input.note` missing,
    `P::F(context.input.note)` receives the top-level `note` there and `null`
-   here. `test/providers.test.ts` pins this side of it.
+   here. No corpus case depends on it either way. **This one changes verdicts
+   and awaits the owner's decision.** It is one internal switch,
+   `REFERENCE_CONTEXT_FALLBACK` in `src/providers.ts` (not a public option):
+   set to `true` it reproduces the reference, and the recorded case
+   `absent_context_path_with_same_named_top_level_attribute` in
+   `test/provider-differential.ts` then matches the reference's output.
+   `test/providers.test.ts` exercises both positions.
 5. **`decimal("…")` with text Cedar does not accept, as a provider argument, is
    rejected at load.** The reference passes the text to the script as a string
    (or as a wider decimal), and its specification says the argument is absent.
@@ -419,9 +426,10 @@ pass unseen. At the pinned commit there are none.
   behaviours a corpus failure would catch: inverting a regex result or dropping
   the enum membership check fails cases, but treating an absent argument as an
   empty string, or accepting a wrong-typed or over-wide output record, fails
-  none. Those are covered by `test/provider-differential.ts` instead: 9 cases
+  none. Those are covered by `test/provider-differential.ts` instead: 10 cases
   of this repository's own (output type checks, enums, sets, scalars, argument
-  forms, entity arguments, method chains, unconditional evaluation), whose
+  forms, entity arguments, method chains, unconditional evaluation, and the
+  one deliberate verdict difference, held to both sides), whose
   output from the reference CLI (`dogwood 1.3.0` at the pin) is recorded in
   `test/fixtures/provider-reference.json` and compared line by line, verdicts,
   determining rules and error messages, on every `npm test`. Re-record with

@@ -27,6 +27,14 @@ export interface Case {
   trace: string[];
   /** The reference's CLI replays without validating; a case that would not validate says so. */
   skipValidation?: boolean;
+  /** The policy schema, when the shared one will not do. */
+  schema?: string;
+  /**
+   * Set on a case where this implementation deliberately does not do what the
+   * reference does: what it prints instead. The reference's output is still
+   * recorded, and the two must differ in exactly this way.
+   */
+  differsByDesign?: string;
 }
 
 const SCHEMA = `
@@ -277,6 +285,24 @@ export const CASES: Case[] = [
     },
     trace: documents('low', 'mid', 'high', 'stage_is_string', 'stage_has_extra', 'label_wrong', 'grade_bad'),
   },
+  {
+    // docs/providers.md, difference 4. Both implementations accept this policy set; the verdicts differ.
+    // The reference reads the top-level `note` when `input.note` is missing (rule 1); its specification,
+    // and this implementation, read nothing (rule 0). `REFERENCE_CONTEXT_FALLBACK` in src/providers.ts
+    // switches this side: with it on, this case matches the reference and `differsByDesign` goes.
+    name: 'absent_context_path_with_same_named_top_level_attribute',
+    schema: `namespace App { entity User; entity Doc;
+      action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { document: String, note?: String }, note: String } }; }`,
+    policies: oneOf('P::Kind(context.input.note).kind', ['"()"', '"string"']),
+    providers: { availableProviders: { 'P::Kind': { argumentTypes: [string], outputType: record({ kind: string }), implementation: rhai('fn evaluate(x) { #{ kind: type_of(x) } }') } } },
+    trace: [
+      '@0 scope(principal: App::User::"alice", resource: App::Doc::"d1") request_context(input: { document: "d" }, note: "top") ' +
+        'App::Action::"Read"::request(input: { document: "d" }, note: "top", callerPrincipal: App::User::"alice", callerResource: App::Doc::"d1", requestId: "r0")',
+      '@10 scope(principal: App::User::"alice", resource: App::Doc::"d1") request_context(input: { document: "d", note: "inner" }, note: "top") ' +
+        'App::Action::"Read"::request(input: { document: "d", note: "inner" }, note: "top", callerPrincipal: App::User::"alice", callerResource: App::Doc::"d1", requestId: "r10")',
+    ],
+    differsByDesign: '@0 (time point 0): ALLOW  [rules: 0]\n@10 (time point 1): ALLOW  [rules: 1]',
+  },
 ];
 
 /** What the engine prints for a case, in the reference CLI's layout. */
@@ -284,7 +310,7 @@ export function ours(c: Case): { output: string; unsupported: string[] } {
   const json = JSON.stringify(c.providers);
   const corpus = corpusProviders('/nonexistent', json);
   const engine = new Engine({
-    policies: c.policies, schema: SCHEMA,
+    policies: c.policies, schema: c.schema ?? SCHEMA,
     providers: { declarations: json, implementations: corpus.implementations },
     ...(c.skipValidation ? { unsafeSkipValidation: true } : {}),
   });
@@ -304,9 +330,10 @@ export function ours(c: Case): { output: string; unsupported: string[] } {
  * reference and the harness interpreter's here; only that the call failed,
  * and whose it was, is compared.
  */
+const sortRules = (line: string): string =>
+  line.trimEnd().replace(/\[rules: ([\d, ]+)\]$/, (_, list: string) => `[rules: ${list.split(', ').map(Number).sort((a, b) => a - b).join(', ')}]`);
 export const comparable = (output: string): string =>
-  output.split('\n').map((l) => l.trimEnd()
-    .replace(/\[rules: ([\d, ]+)\]$/, (_, list: string) => `[rules: ${list.split(', ').map(Number).sort((a, b) => a - b).join(', ')}]`)
+  output.split('\n').map((l) => sortRules(l)
     .replace(/^(\s+error: provider `[^`]+`(?:: method `[^`]+`)?)(: script error calling `[^`]+`| failed): .*$/, '$1: (the script failed)')).join('\n');
 
 const FIXTURE = join(import.meta.dirname, 'fixtures/provider-reference.json');
@@ -319,7 +346,7 @@ function record_(binary: string): void {
     for (const c of CASES) {
       const at = join(dir, c.name);
       mkdirSync(at);
-      writeFileSync(join(at, 'schema.cedarschema'), SCHEMA);
+      writeFileSync(join(at, 'schema.cedarschema'), c.schema ?? SCHEMA);
       writeFileSync(join(at, 'policy.dw'), c.policies);
       writeFileSync(join(at, 'providers.json'), JSON.stringify(c.providers));
       writeFileSync(join(at, 'trace.log'), `${c.trace.join('\n')}\n`);
@@ -330,7 +357,8 @@ function record_(binary: string): void {
         const failed = e as { stdout?: string; stderr?: string };
         out = `${failed.stdout ?? ''}\nFAILED: ${failed.stderr ?? String(e)}`;
       }
-      outputs[c.name] = out.trimEnd();
+      // Rules are sorted so that recording again gives the same file.
+      outputs[c.name] = out.trimEnd().split('\n').map(sortRules).join('\n');
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
   const version = execFileSync(binary, ['--version'], { encoding: 'utf8' }).trim();
@@ -338,20 +366,32 @@ function record_(binary: string): void {
   console.log(`recorded ${CASES.length} cases from ${version}`);
 }
 
+/**
+ * How a case stands against the recording: `same`, `by design` (it differs,
+ * and in exactly the way the case says it must), or `different`.
+ */
+export function compare(c: Case, reference: string | undefined): { verdict: 'same' | 'by design' | 'different'; reference: string; ours: string; unsupported: string[] } {
+  const got = ours(c);
+  const want = comparable(reference ?? '(not recorded)'), mine = comparable(got.output);
+  const verdict = got.unsupported.length ? 'different'
+    : c.differsByDesign === undefined ? (mine === want ? 'same' : 'different')
+      : mine === comparable(c.differsByDesign) && mine !== want && reference !== undefined ? 'by design' : 'different';
+  return { verdict, reference: want, ours: mine, unsupported: got.unsupported };
+}
+
 if (process.argv[1]?.endsWith('provider-differential.ts')) {
   if (process.argv[2] === '--record') record_(process.argv[3] ?? (() => { throw new Error('--record needs the path to the reference binary'); })());
   const want = recorded().outputs;
-  let different = 0;
+  const count = { same: 0, 'by design': 0, different: 0 };
   for (const c of CASES) {
-    const got = ours(c);
-    const same = got.unsupported.length === 0 && comparable(got.output) === comparable(want[c.name] ?? '(not recorded)');
-    console.log(`${same ? 'same     ' : 'DIFFERENT'} ${c.name}`);
-    if (same) continue;
-    different++;
-    for (const u of got.unsupported) console.log(`    not run: ${u}`);
-    const a = comparable(want[c.name] ?? '(not recorded)').split('\n'), b = comparable(got.output).split('\n');
+    const r = compare(c, want[c.name]);
+    count[r.verdict]++;
+    console.log(`${{ same: 'same     ', 'by design': 'BY DESIGN', different: 'DIFFERENT' }[r.verdict]} ${c.name}`);
+    if (r.verdict === 'same') continue;
+    for (const u of r.unsupported) console.log(`    not run: ${u}`);
+    const a = r.reference.split('\n'), b = r.ours.split('\n');
     for (let i = 0; i < Math.max(a.length, b.length); i++) if (a[i] !== b[i]) console.log(`    reference: ${a[i] ?? ''}\n    ours:      ${b[i] ?? ''}`);
   }
-  console.log(`provider differential: ${CASES.length - different} of ${CASES.length} cases match the reference, ${different} differ`);
-  if (different) process.exitCode = 1;
+  console.log(`provider differential: ${count.same} of ${CASES.length} cases match the reference, ${count['by design']} differ by design (docs/providers.md), ${count.different} differ unexpectedly`);
+  if (count.different) process.exitCode = 1;
 }

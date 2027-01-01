@@ -27,4 +27,21 @@ const write = await engine.process(request(2, 'Write'));
 assert.equal(write.decision?.allowed, false, 'a request no policy permits is denied');
 assert.throws(() => new Engine({ policies: 'permit (principal, action, resource) when {', schema, eventSchema }), DogwoodError,
   'a policy set that does not parse does not load');
-console.log('smoke: compiled package allows, denies and refuses to load as expected');
+
+// An information provider, through the same public entry point.
+const guarded = new Engine({
+  policies: 'permit (principal, action == Ops::Action::"Read", resource) when { Docs::Safe(context.input.doc).ok };',
+  schema, eventSchema,
+  providers: {
+    declarations: { availableProviders: { 'Docs::Safe': {
+      argumentTypes: [{ paramType: 'string' }],
+      outputType: { paramType: 'record', fields: { ok: { paramType: 'bool' } }, required: ['ok'] },
+    } } },
+    implementations: { 'Docs::Safe': async ([doc]) => { if (doc !== 'd') throw new Error('unknown document'); return { ok: true }; } },
+  },
+});
+assert.equal((await guarded.processAsync(request(1, 'Read'))).decision?.allowed, true, 'a provider that answers yes lets the permit apply');
+assert.equal((await guarded.process(request(2, 'Read'))).decision?.allowed, false, 'an asynchronous provider cannot be waited for by process: deny');
+assert.throws(() => new Engine({ policies: 'permit (principal, action, resource) when { Docs::Safe("d").ok };', schema, eventSchema }), DogwoodError,
+  'a provider call with no declared provider does not load');
+console.log('smoke: compiled package allows, denies and refuses to load as expected, with and without a provider');

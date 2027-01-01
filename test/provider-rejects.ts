@@ -3,8 +3,9 @@
  * providers: the reason this implementation rejects it, next to the
  * reference's diagnostic (the case's `expected_error.txt`).
  *
- * Usage: node test/provider-rejects.ts <path to dogwood repo>
- * Prints the table; exits 1 if a case is accepted or rejected for another reason.
+ * Usage: node test/provider-rejects.ts <path to dogwood repo> [--summary]
+ * Prints the table (with --summary, only the rows that differ) and a summary
+ * line; exits 1 if a case is accepted or rejected for another reason.
  */
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -59,7 +60,9 @@ if (process.argv[1]?.endsWith('provider-rejects.ts')) {
   const repo = process.argv[2] ?? process.env['DOGWOOD_REPO'];
   if (!repo) throw new Error('pass the path to a dogwood checkout');
   const rows = providerRejects(repo);
+  const summary = process.argv.includes('--summary');
   for (const r of rows) {
+    if (summary && r.same) continue;
     console.log(`${r.same ? 'same     ' : 'DIFFERENT'} ${r.name}`);
     console.log(`    reference: ${r.expected.join('\n               ')}`);
     console.log(`    ours:      ${r.ours.split('\n').join('\n               ')}`);

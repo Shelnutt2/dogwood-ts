@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DogwoodError, Engine, decimal, parseTraceLine, type Options, type ProviderData, type ProviderImplementation, type ProviderOptions } from '../src/index.ts';
-import { CASES, comparable, ours, recorded } from './provider-differential.ts';
+import type { ProviderArgExpr } from '../src/ast.ts';
+import { REFERENCE_CONTEXT_FALLBACK, resolveArg } from '../src/providers.ts';
+import { CASES, compare, recorded } from './provider-differential.ts';
 
 const schema = `
 namespace App {
@@ -92,6 +94,20 @@ test('an argument is read at the path the policy names and nowhere else', () => 
   assert.equal(seen, null);
   assert.equal(e.process(line('{ document: "d", note: "inner" }')).decision?.allowed, true);
   assert.equal(seen, 'inner');
+
+  // Which of the two is in force is one internal switch. Both positions, on the same requests:
+  assert.equal(REFERENCE_CONTEXT_FALLBACK, false);
+  const note: ProviderArgExpr = { a: 'path', root: 'context', path: ['input', 'note'] };
+  const missing = line('{ document: "d" }'), present = line('{ document: "d", note: "inner" }');
+  assert.equal(resolveArg(note, missing, false), null);
+  assert.equal(resolveArg(note, missing, true), 'top', 'the reference reads the top-level attribute of the same name');
+  assert.equal(resolveArg(note, present, false), 'inner');
+  assert.equal(resolveArg(note, present, true), 'inner');
+  // The reference also drops leading `context` segments of the path.
+  const doubled: ProviderArgExpr = { a: 'path', root: 'context', path: ['context', 'note'] };
+  assert.equal(resolveArg(doubled, missing, false), null);
+  assert.equal(resolveArg(doubled, missing, true), 'top');
+  assert.deepEqual(resolveArg({ a: 'set', items: [note] }, missing, true), ['top']);
 });
 
 test('output methods get the stage before them, and an enum output is an entity of that enum', async () => {
@@ -351,9 +367,16 @@ test('provider declarations are checked as the reference checks them', () => {
 
 test('the reference and this implementation print the same for the recorded provider cases', () => {
   const want = recorded();
+  const byDesign: string[] = [];
   for (const c of CASES) {
-    const got = ours(c);
-    assert.deepEqual(got.unsupported, [], `${c.name}: every script ran in the harness interpreter`);
-    assert.equal(comparable(got.output), comparable(want.outputs[c.name] ?? '(not recorded)'), c.name);
+    const r = compare(c, want.outputs[c.name]);
+    assert.deepEqual(r.unsupported, [], `${c.name}: every script ran in the harness interpreter`);
+    if (c.differsByDesign === undefined) assert.equal(r.ours, r.reference, c.name);
+    else {
+      // A deliberate difference is held to both sides: what the reference printed, and what we print instead.
+      assert.equal(r.verdict, 'by design', `${c.name}: reference printed\n${r.reference}\nours\n${r.ours}`);
+      byDesign.push(c.name);
+    }
   }
+  assert.deepEqual(byDesign, ['absent_context_path_with_same_named_top_level_attribute']);
 });
