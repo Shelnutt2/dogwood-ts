@@ -3,49 +3,63 @@
 Maintained by the orchestrator. Every number here was produced by running the
 command next to it; anything not run is listed under "Untested".
 
-Last updated: 2027-01-01, after pull request #3 (build-out in progress).
+Last updated: 2027-01-01, after pull request #5 (build-out in progress).
 
 ## Conformance
 
 Reference pin: `dogwood-policy/dogwood` at `51a1647ba86f7d6235d7ec6a8dc417de015abbb6`
-(the pin has not moved). Command:
-`DOGWOOD_REPO=/path/to/dogwood npm run conformance`, run by the orchestrator
-from a clean clone of the providers branch (now `main` at `1f9add5`):
+(the pin has not moved). Every row below was rerun by the orchestrator from a
+clean clone of the branch that is now `main` at `6af55e9`.
 
-| Corpus | Target | Pass | Right verdict, refused by our validator | Not loaded | Wrong verdict |
+`DOGWOOD_REPO=/path/to/dogwood npm run conformance`:
+
+| Corpus | Target | Pass | Verdicts match; policy set rejected by both validators | Not loaded | Wrong verdict |
 |---|---|---|---|---|---|
 | Temporal | 589 | 579 | 10 | 0 | 0 |
 | Macros | 155 | 155 | 0 | 0 | 0 |
 | Mixed | 28 | 24 | 4 | 0 | 0 |
-| Provider-only | 94 | 94 | 0 | 0 | 0 |
+| Provider-only | 94 | 90 | 4 | 0 | 0 |
 | Documentation examples | 59 | 59 | 0 | 0 | 0 |
-| Must-reject | 262 | 259 rejected | | | 3 accepted |
+| Must-reject | 262 | 262 rejected | | | 0 accepted |
 | Cedar request corpus | 59,736 | 59,736 | | | 0 |
+| Cedar corpus, validation verdict | 7,467 | 7,467 | | | 0 |
 | Provider must-reject diagnostics | 50 | 50 match the reference's text | | | |
 
-Must-reject cases still accepted: `1039_cedar_field_int_for_entity`,
-`1040_cedar_field_string_for_entity`, `2084_typographic_quotes`. Workstream C
-has a branch, verified by the orchestrator but not yet merged, on which all
-262 are rejected and the 14 "right verdict, refused" cases are shown to be
-rejected by the reference's validator too.
+The 18 cases in the fourth column give the reference's verdicts at every time
+point, but their policy sets fail validation, in the reference's validator as
+well as ours (checked with the reference CLI). The reference's corpus harness
+replays them without validating; ours does the same through a test-only path
+that the published package does not export. They are listed by name in
+`test/reference-validator-rejections.json`.
+
+Checks that need the reference CLI built from source at the pin
+(`DOGWOOD_BIN=/path/to/dogwood/target/release/dogwood`):
+
+| Check | Command | Result |
+|---|---|---|
+| Validator accept or reject, ours against the reference | `node test/validator-parity.ts` | 9,095 policy sets, 0 disagreements; 1 difference in which finding is reported first (`must-reject/1135_array_predicate_arg`) |
+| Fail-closed behaviour on each decision | `node test/reference-differential.ts` | 99 of 100 cases match, 1 differs by design (wording), 0 unexpected |
+| Provider behaviour beyond the corpus | `node test/provider-differential.ts` | 9 of 10 match, 1 differs by design (see "Decisions for Seth") |
 
 Provider cases run the corpus's Rhai scripts through a test-only interpreter
 for the Rhai subset they use. It is not Rhai; see `docs/providers.md` for what
 that does and does not prove.
 
-### Known wrong verdicts outside the corpora
+### Wrong verdicts found outside the corpora
 
-Both were found by sub-agents comparing with the reference CLI, both are
-present on `main`, and both are assigned to workstream C. No corpus case
-covers either.
+No corpus case covered any of these. All were found by comparing with the
+reference CLI and are fixed on `main` (#5), each with a recorded case:
 
-1. **Supplied entity data is not checked against the schema.** The reference
-   denies a request whose entities do not conform; dogwood-ts evaluates it and
-   can allow.
-2. **Unqualified entity names in a namespaced action's `appliesTo`** are
-   resolved to the namespace only, where Cedar falls back to the top-level
-   declaration. The event is refused as non-conforming and not recorded, so a
-   later `forbid` gated on it does not fire.
+- Supplied entity data was not checked against the schema: 22 wrong ALLOWs in
+  39 cases.
+- Decision events whose request did not conform, or that had no principal or
+  resource in scope, were not recorded, so a later `forbid` gated on them did
+  not fire: 12 wrong ALLOWs.
+- Schema names were not resolved as Cedar resolves them: eight bugs, two of
+  them a wrong ALLOW.
+- The temporal validator lacked rules the reference applies. The rules found
+  by probing are ported; workstream H is auditing every load-time diagnostic
+  of the reference so that nothing rests on probing.
 
 ## Performance
 
@@ -65,11 +79,12 @@ or change (they are proposals, not measurements):
 |---|---|---|
 | A | Packaging, repo docs, CI security | merged (#2) |
 | B | Information providers and provider corpora | merged (#3) |
-| C | Cedar type checking, validator parity | verified on its branch; rebasing, plus the two wrong verdicts above |
-| D | History store interface, in-memory store, Postgres store | in progress |
+| C | Cedar type checking, validator parity, fail-closed checks | merged (#5) |
+| D | History store interface, in-memory store, Postgres store | verified on its branch; rebasing onto #2, #3 and #5 |
 | E | Benchmark suite (baseline), then incremental evaluation | baseline in progress |
 | F | Differential, property and fuzz testing; depth limits | in progress |
 | G | Independent security review of CI and engine | not started |
+| H | Audit of every load-time diagnostic of the reference | in progress |
 
 ## Repository settings applied
 
@@ -130,6 +145,10 @@ required.
 
 - The release workflow has never run: the artifact hand-off, the OIDC
   exchange, provenance and the environment gate are unexercised.
-- No benchmark has been run.
+- No benchmark result is committed.
 - History stores, incremental evaluation, differential and fuzz testing, and
   the independent security review have not landed.
+- The reference refuses expression nesting deeper than 32; dogwood-ts does not
+  apply that limit yet (workstream F).
+- Entity tags and `null` attributes in supplied entities have no case checked
+  against the reference.
