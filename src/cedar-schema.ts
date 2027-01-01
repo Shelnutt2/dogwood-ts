@@ -28,6 +28,8 @@ export interface Attr { ty: Ty; required: boolean }
 export interface EntityTypeInfo {
   name: string;
   attrs: Map<string, Attr>;
+  /** The entity types its `in` list names, resolved. Absent for a type added after parsing. */
+  parents?: string[];
   /** Every entity type that can be a member (transitively) of this one. */
   descendants: Set<string>;
   tags?: Ty;
@@ -43,12 +45,18 @@ export interface ActionInfo {
   principals: string[];
   resources: string[];
   context: Ty;
+  /** Whether `appliesTo` gives a context. (Without one, `context` is the empty record.) */
+  declaresContext: boolean;
+  /** Uids of the actions its `in` list names, resolved. */
+  parents: string[];
   /** Uids of every action that is (transitively) `in` this one. */
   descendants: Set<string>;
 }
 export interface CedarSchema {
   entityTypes: Map<string, EntityTypeInfo>;
   actions: Map<string, ActionInfo>;
+  /** Every common type, by qualified name, resolved. */
+  commonTypes: Map<string, Ty>;
 }
 
 export const BOOL: Ty = { k: 'bool' };
@@ -365,7 +373,7 @@ export function parseCedarSchema(src: string): CedarSchema {
   // Every common type is resolved, used or not: a cycle among them is an error wherever it is.
   for (const q of commonDecls.keys()) common(q, 0);
 
-  const s: CedarSchema = { entityTypes: new Map(), actions: new Map() };
+  const s: CedarSchema = { entityTypes: new Map(), actions: new Map(), commonTypes: resolved };
   const parents = new Map<string, string[]>();
   for (const [q, e] of entityDecls) {
     const attrs = type(e.attrs, e.ns, 1);
@@ -376,7 +384,8 @@ export function parseCedarSchema(src: string): CedarSchema {
       info.enum = e.enum;
     }
     s.entityTypes.set(q, info);
-    parents.set(q, e.memberOf.map((m) => entityRef(m, e.ns)));
+    info.parents = e.memberOf.map((m) => entityRef(m, e.ns));
+    parents.set(q, info.parents);
   }
   closeDescendants(parents, (q) => s.entityTypes.get(q)!.descendants);
 
@@ -386,7 +395,7 @@ export function parseCedarSchema(src: string): CedarSchema {
   for (const a of p.actions) {
     const type_ = qualify(a.ns, 'Action');
     const uid = actionUid(type_, a.id);
-    const info: ActionInfo = { uid, type: type_, id: a.id, principals: [], resources: [], context: { k: 'record', attrs: new Map(), open: false }, descendants: new Set() };
+    const info: ActionInfo = { uid, type: type_, id: a.id, principals: [], resources: [], context: { k: 'record', attrs: new Map(), open: false }, declaresContext: false, parents: [], descendants: new Set() };
     if (a.applies) {
       info.principals = [...new Set(a.applies.principals.map((x) => entityRef(x, a.ns)))];
       info.resources = [...new Set(a.applies.resources.map((x) => entityRef(x, a.ns)))];
@@ -394,10 +403,11 @@ export function parseCedarSchema(src: string): CedarSchema {
         const c = type(a.applies.context, a.ns, 1);
         if (c.k !== 'record') fail(`the context of action ${JSON.stringify(a.id)} is declared with a type other than a record`);
         info.context = c;
+        info.declaresContext = true;
       }
     }
     s.actions.set(uid, info);
-    actionParents.set(uid, a.parents.map((par) => {
+    actionParents.set(uid, info.parents = a.parents.map((par) => {
       const candidates = !par.type ? [type_] : par.type.length === 1 && a.ns ? [qualify(a.ns, par.type[0]!), par.type[0]!] : [par.type.join('::')];
       const hit = candidates.map((t) => actionUid(t, par.id)).find((u) => declared.has(u));
       return hit ?? fail(`undeclared action ${actionUid(candidates.at(-1)!, par.id)} in the \`in\` list of ${uid}`);

@@ -294,11 +294,12 @@ harness replays some cases); even then the declaration checks, the
 argument-form checks and the requirement that every call has an implementation
 still apply.
 
-The static typing of provider calls lives in `src/provider-validate.ts`. It
-types only what a provider's value flows into (plus the entity literals of
-policies that call providers, which is where the reference reports an unknown
-enum). It is not a Cedar type checker: in particular it does not reject an
-unguarded read of an optional attribute of a provider output.
+A provider call is typed by the Cedar type checker (`src/typecheck.ts`), which
+gives the call its declared output type (`src/provider-typecheck.ts`): the
+value is checked wherever it flows, as the reference checks the attribute it
+lowers the call to, including an unguarded read of an optional attribute of a
+record output. `src/provider-validate.ts` checks what is specific to
+providers: the declarations, and each call's arguments against them.
 
 ## Differences from the reference
 

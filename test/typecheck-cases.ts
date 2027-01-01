@@ -36,6 +36,18 @@ namespace App {
 
 const TWO_PRINCIPALS = 'entity A = { x: Long }; entity B; action a appliesTo { principal: [A, B], resource: [A] };';
 
+/** For the rules of src/temporal-validity.ts: two principal types that differ, optional attributes at every level. */
+const VALIDITY = `
+namespace App {
+  entity Team;
+  entity User in [Team] = { team?: String, level?: Long, home?: { city: String, zip?: Long }, name: String };
+  entity Strict = { must: String, name: String };
+  entity Doc = { owner?: User, title: String };
+  action "Read" appliesTo { principal: [User, Strict], resource: [Doc], context: { input: { document: String, n?: Long, deep?: { x: String } } } };
+  action "Write" appliesTo { principal: [User, Strict], resource: [Doc], context: { input: { document: String, n?: Long } } };
+  action "One" appliesTo { principal: [User], resource: [Doc], context: { input: { document: String, n?: Long } } };
+}`;
+
 export const FAMILIES: Record<string, Case[]> = {
   'schema': [
     ['enum ancestor schema', 'entity E enum ["a"]; entity U in [E]; action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource);', 'the enumerated entity type `E` is an ancestor of `U`; every ancestor of an entity type must be a standard entity type'],
@@ -105,14 +117,14 @@ export const FAMILIES: Record<string, Case[]> = {
     ['schema dup principal types', 'entity U; action a appliesTo { principal: [U, U], resource: [U] };', 'permit (principal, action, resource);', null],
     ['schema dup appliesTo key', 'entity U; action a appliesTo { principal: [U], principal: [U], resource: [U] };', 'permit (principal, action, resource);', 'duplicate `principal` declaration in action "a"'],
     ['schema comments', `// c
-entity U; /* block */ action a appliesTo { principal: [U], resource: [U] };`, 'permit (principal, action, resource);', 'expected a schema declaration'],
+entity U; /* block */ action a appliesTo { principal: [U], resource: [U] };`, 'permit (principal, action, resource);', 'unexpected character "/"'],
     ['schema line comments only', `// c
 entity U; // x
 action a appliesTo { principal: [U], resource: [U] };`, 'permit (principal, action, resource);', null],
     ['schema missing semicolon', 'entity U action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource);', `expected ';'`],
     ['schema optional entity attr set of entity', 'entity U = { friends?: Set<U> }; action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource) when { principal has friends && resource in principal.friends };', null],
     ['schema Set of set', 'entity U = { s: Set<Set<Long>> }; action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource) when { principal.s.contains([1]) };', null],
-    ['schema external', 'external entity X; entity U; action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource);', 'expected a schema declaration'],
+    ['schema external', 'external entity X; entity U; action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource);', '`external` declarations (Cedar RFC 116) are not supported'],
     ['schema json format', '{ "": { "entityTypes": { "U": {} }, "actions": { "a": { "appliesTo": { "principalTypes": ["U"], "resourceTypes": ["U"] } } } } }', 'permit (principal, action, resource);', 'expected a schema declaration'],
     ['schema unicode attr', 'entity U = { "é": Long }; action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource) when { principal["é"] == 1 };', null],
     ['schema bad escape', 'entity U = { "\\q": Long }; action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource);', 'bad escape'],
@@ -372,5 +384,72 @@ permit (principal, action == App::Action::"view", resource) when { context.x == 
 permit (principal, action == App::Action::"view", resource) when { context.x == 1 };`, null],
     ['empty policy set', APP, '', null],
     ['namespaced unknown Action type literal', MINIMAL, 'permit (principal, action, resource) when { action == Nope::Action::"a" };', 'unrecognized action `Nope::Action::"a"`'],
+  ],
+  'temporal validity': [
+    ['ctx optional unguarded', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.n: context.input.n } };', 'no `has` test guarding it'],
+    ['ctx optional guarded', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when { context.input has n && temporal { formerly within 1h App::Action::"Read"::request{ input.n: context.input.n } } };', null],
+    ['ctx optional guarded by earlier when', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when { context.input has n } when temporal { formerly within 1h App::Action::"Read"::request{ input.n: context.input.n } };', null],
+    ['ctx optional guarded after', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when { temporal { formerly within 1h App::Action::"Read"::request{ input.n: context.input.n } } && context.input has n };', 'no `has` test guarding it'],
+    ['ctx optional in or', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when { context.input has n || temporal { formerly within 1h App::Action::"Read"::request{ input.n: context.input.n } } };', 'no `has` test guarding it'],
+    ['ctx optional if-then', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when { if context.input has n then temporal { formerly within 1h App::Action::"Read"::request{ input.n: context.input.n } } else false };', null],
+    ['ctx optional if-else', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when { if context.input has n then false else temporal { formerly within 1h App::Action::"Read"::request{ input.n: context.input.n } } };', 'no `has` test guarding it'],
+    ['ctx optional comparison', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when temporal { context.input.n == 3 && formerly within 1h App::Action::"Read"::request{} };', 'does not vary with the timepoint'],
+    ['ctx required', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.document: context.input.document } };', null],
+    ['principal optional unguarded', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.document: principal.team } };', 'no `has` test guarding it'],
+    ['principal optional guarded', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when { principal has team && temporal { formerly within 1h App::Action::"Read"::request{ input.document: principal.team } } };', null],
+    ['principal required', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.document: principal.name } };', null],
+    ['principal attr missing on one type', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.document: principal.must } };', 'does not resolve for every entity'],
+    ['principal attr narrowed by is', VALIDITY, 'permit (principal is App::Strict, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.document: principal.must } };', null],
+    ['principal attr unknown', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.document: principal.nope } };', 'does not resolve for every entity'],
+    ['principal attr wrong type', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.document: principal.level } };', 'no `has` test guarding it'],
+    ['principal nested optional', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when { principal has home && temporal { formerly within 1h App::Action::"Read"::request{ input.n: principal.home.zip } } };', 'no `has` test guarding it'],
+    ['principal nested guarded', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when { principal has home.zip && temporal { formerly within 1h App::Action::"Read"::request{ input.n: principal.home.zip } } };', null],
+    ['resource required', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.document: resource.title } };', null],
+    ['resource optional entity', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h App::Action::"Read"::request{ callerPrincipal: resource.owner } };', 'no `has` test guarding it'],
+    ['bare principal', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h App::Action::"Read"::request{ callerPrincipal: principal } };', null],
+    ['binder narrower than field', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { exists (x: App::User). formerly within 1h App::Action::"Read"::request{ callerPrincipal: x } };', 'binds the variable'],
+    ['binder of resource type', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { exists (x: App::Doc). formerly within 1h App::Action::"Read"::request{ callerResource: x } };', null],
+    ['binder wrong prim', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { exists (x: Long). formerly within 1h App::Action::"Read"::request{ input.document: x } };', 'but got'],
+    ['ctx unknown path', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.document: context.input.nope } };', 'is not in the schema'],
+    ['ctx path on multi-action scope, optional', VALIDITY, 'permit (principal, action, resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.n: context.input.n } };', 'no `has` test guarding it'],
+    ['ctx deep only on some actions', VALIDITY, 'permit (principal, action, resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.document: context.input.deep.x } };', 'record has no field'],
+    ['pin: predicate action admits fewer principal types', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"One"::request{} };', 'correlates the field'],
+    ['pin: narrowed by is', VALIDITY, 'permit (principal is App::User, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"One"::request{} };', null],
+    ['pin: same types', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };', null],
+    ['scope arg bare principal wider than field', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"One"::request{ callerPrincipal: principal } };', 'correlates the field'],
+    ['scope arg bare resource', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h App::Action::"Read"::request{ callerResource: resource } };', null],
+    ['scope arg bare principal as resource', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h App::Action::"Read"::request{ callerResource: principal } };', 'but got'],
+    ['scope arg attr entity', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when { resource has owner && temporal { formerly within 1h App::Action::"Read"::request{ callerPrincipal: resource.owner } } };', null],
+    ['scope arg attr string into long', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.n: principal.name } };', 'but got'],
+    ['binder equals single field type', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { exists (x: App::User). formerly within 1h App::Action::"One"::request{ callerPrincipal: x } };', null],
+    ['binder undeclared entity', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { exists (x: App::Nope). formerly within 1h App::Action::"One"::request{ callerPrincipal: x } };', 'unknown type'],
+    ['binder unqualified entity', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { exists (x: User). formerly within 1h App::Action::"One"::request{ callerPrincipal: x } };', 'unknown type'],
+    ['binder ipaddr', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { exists (x: ipaddr). formerly within 1h App::Action::"One"::request{ requestId: x } };', 'unknown type'],
+    ['scope cmp optional', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h (App::Action::"Read"::request{} && principal.level == 3) };', 'no `has` test guarding it'],
+    ['scope cmp required wrong type', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h (App::Action::"Read"::request{} && principal.name == 3) };', 'equality requires both sides to have the same type'],
+    ['scope cmp required ok', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h (App::Action::"Read"::request{} && principal.name == "a") };', null],
+    ['scope cmp order strings', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h (App::Action::"Read"::request{} && principal.name < "a") };', 'comparison requires numeric operands'],
+    ['ctx via unless guard', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) unless { context.input has n } when temporal { formerly within 1h App::Action::"Read"::request{ input.n: context.input.n } };', 'no `has` test guarding it'],
+    ['ctx guard inside unless', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) unless { context.input has n && temporal { formerly within 1h App::Action::"Read"::request{ input.n: context.input.n } } };', null],
+    ['ctx guard negated', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when { !(context.input has n) && temporal { formerly within 1h App::Action::"Read"::request{ input.n: context.input.n } } };', 'no `has` test guarding it'],
+    ['ctx has path guard', VALIDITY, 'permit (principal, action == App::Action::"Read", resource) when { context has input.deep && temporal { formerly within 1h App::Action::"Read"::request{ input.document: context.input.deep.x } } };', null],
+    ['action group scope', VALIDITY, 'permit (principal, action in [App::Action::"Write", App::Action::"One"], resource) when { context.input has n && temporal { formerly within 1h App::Action::"Read"::request{ input.n: context.input.n } } };', null],
+    ['in agg body', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when temporal { (count for (t: Timepoint). where (formerly within 1h (App::Action::"Read"::request{ input.n: context.input.n } && tp(t)))) > 2 };', 'no `has` test guarding it'],
+    ['scope cmp entity vs other entity literal', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h (App::Action::"Read"::request{} && principal == App::Doc::"d") };', null],
+    ['scope cmp entity vs same entity literal', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h (App::Action::"Read"::request{} && principal == App::User::"d") };', null],
+    ['scope cmp principal vs resource', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h (App::Action::"Read"::request{} && principal == resource) };', null],
+    ['scope cmp union principal vs literal of one', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h (App::Action::"Read"::request{} && principal == App::User::"d") };', null],
+    ['scope cmp with binder', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { exists (x: String). formerly within 1h (App::Action::"Read"::request{ input.document: x } && principal.name == x) };', null],
+    ['scope cmp with binder wrong', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { exists (x: Long). formerly within 1h (App::Action::"Read"::request{ input.n: x } && principal.name == x) };', 'equality requires both sides to have the same type'],
+    ['scope cmp with context', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { formerly within 1h (App::Action::"Read"::request{} && principal.name == context.input.document) };', null],
+    ['scope cmp with context wrong', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when { context.input has n && temporal { formerly within 1h (App::Action::"Read"::request{} && principal.name == context.input.n) } };', 'equality requires both sides to have the same type'],
+    ['scope cmp long order', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when { principal has level && temporal { formerly within 1h (App::Action::"Read"::request{} && principal.level > 3) } };', null],
+    ['scope cmp attr differs by type', VALIDITY, 'permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h (App::Action::"Read"::request{} && principal.name == "x") };', null],
+    ['scope cmp record attr', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when { principal has home && temporal { formerly within 1h (App::Action::"Read"::request{} && principal.home == principal.home) } };', null],
+    ['scope cmp resource entity attr vs principal', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when { resource has owner && temporal { formerly within 1h (App::Action::"Read"::request{} && resource.owner == principal) } };', null],
+    ['for duplicates', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { (count for (x: String), (x: String). where (formerly within 1h App::Action::"Read"::request{ input.document: x })) > 1 };', 'more than once'],
+    ['for distinct', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { (count for (x: String), (t: Timepoint). where (formerly within 1h (App::Action::"Read"::request{ input.document: x } && tp(t)))) > 1 };', null],
+    ['for duplicates in sum', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { (sum n for (n: Long), (n: Long). where (formerly within 1h App::Action::"Read"::request{ input.n: n })) > 1 };', 'more than once'],
+    ['nested exists shadowing', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { exists (x: String). (formerly within 1h App::Action::"Read"::request{ input.document: x } && exists (x: String). formerly within 1h App::Action::"Read"::request{ input.document: x }) };', null],
   ],
 };

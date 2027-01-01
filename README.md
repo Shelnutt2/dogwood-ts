@@ -20,7 +20,7 @@ Measured against Dogwood's own test corpora at commit `51a1647`:
 | Policies that must be rejected (262) | 262 rejected, 0 accepted |
 | Cedar's integration corpus (7,467 policy sets, 59,736 requests) | all agree, on both the decision and which policies determined it |
 | Validation of Cedar's corpus (7,467 policy sets) | same accept/reject as the reference validator on every set: 5,247 load, 2,220 are refused. Of the refused, Cedar itself rejects 1,502; the other 718 break a rule Dogwood adds to Cedar's (715 have a policy that is false for every request, 3 call a built-in with the wrong number of arguments) |
-| Validator differential against the reference `dogwood validate` (9,019 policy sets) | 0 accept/reject disagreements on the 8,853 sets compared; 166 need information providers |
+| Validator differential against the reference `dogwood validate` (9,084 policy sets, provider cases included) | 0 accept/reject disagreements |
 
 No case produces a wrong verdict. Reproduce with:
 
@@ -93,13 +93,28 @@ how the provider corpora are checked.
   entity). Set `onPolicyError: 'skip'` for Cedar's behaviour.
 - **Validation always runs.** The reference lets you authorize against an
   unvalidated policy set; here the constructor refuses, and no option turns
-  that off. 14 corpus cases are policy sets the reference's own validator
+  that off. 18 corpus cases are policy sets the reference's own validator
   rejects but its test harness replays anyway. The conformance run replays
   them the same way, through a path only the tests can reach, and reports
   them separately.
-- **Diagnostics.** A policy set is refused exactly when the reference refuses
-  it, but the text can differ: Cedar type errors are reported before temporal
-  ones, and they follow Cedar's wording, not the reference's source spans.
+- **Diagnostics.** On every case compared, a policy set is refused exactly
+  when the reference refuses it, but the text can differ: Cedar type errors
+  are reported before temporal ones, and they follow Cedar's wording, not the
+  reference's source spans. Only the first finding is reported.
+- **Fail-closed reasons.** A decision fails closed for the reasons the
+  reference gives, in its order (no principal or resource; an event that does
+  not conform to the event schema, which is not recorded; a request that does
+  not conform to the action schema, and supplied entities that do not conform
+  to the Cedar schema, which are recorded). `test/reference-differential.ts`
+  compares each with recorded reference output. Two texts differ: the sentence
+  after `nonconforming decision event:` is this implementation's own, and an
+  extension value is named by its type (`an ipaddr`) where the reference quotes
+  its source text.
+- **Cedar schemas.** Only the Cedar schema syntax is read (not the JSON
+  format), and `external` declarations are refused by name.
+- **Nesting.** The reference refuses a condition nested more than 32 levels
+  deep. That limit is not applied here; expressions are bounded only for
+  stack safety (128 levels in the type checker).
 - **Timestamps may not go backwards**, history is capped (`historyLimit`), and
   evaluation has a step budget. Each one fails closed and is reported.
 

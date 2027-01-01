@@ -8,7 +8,7 @@
  * and the provider enums in use, as entity types under their exported names.
  */
 import type { Policy } from './ast.ts';
-import { parseCedarSchema, type Ty } from './cedar-schema.ts';
+import type { CedarSchema, Ty } from './cedar-schema.ts';
 import { providerOutputType, type CType } from './provider-validate.ts';
 import type { ProviderSet } from './providers.ts';
 import { TypecheckError, typecheckPolicies } from './typecheck.ts';
@@ -64,8 +64,8 @@ export function declaredEnumNames(text: string, names: Map<string, string>): str
 }
 
 /** Throws a `TypecheckError` unless the policy set, provider calls included, type checks against the schema. */
-export function assertWellTypedWithProviders(policies: Policy[], schemaText: string, set: ProviderSet): void {
-  const schema = parseCedarSchema(schemaText);
+export function assertWellTypedWithProviders(policies: Policy[], base: CedarSchema, set: ProviderSet): void {
+  const schema: CedarSchema = { ...base, entityTypes: new Map(base.entityTypes) };
   for (const [declared, exported] of set.names) {
     schema.entityTypes.set(exported, { name: exported, attrs: new Map(), descendants: new Set(), enum: set.decls.enums.get(declared) ?? [] });
   }
