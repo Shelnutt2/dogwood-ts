@@ -1,0 +1,3 @@
+# LF everywhere: the workflow checker rejects CRLF, and the published tarball
+# should not depend on the platform it was built on.
+* text=auto eol=lf

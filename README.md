@@ -24,6 +24,28 @@ No case produces a wrong verdict. Reproduce with:
 
     DOGWOOD_REPO=/path/to/dogwood npm run conformance
 
+## Install
+
+Not yet published to npm. Once it is:
+
+    npm install dogwood-ts
+
+The package is ESM only, ships compiled JavaScript with type declarations, has
+no runtime dependencies and runs no install scripts. Every release is
+published from GitHub Actions with npm provenance; see `SECURITY.md` for how
+to verify one.
+
+### Node support
+
+`engines` is `node >=22`. On 2027-01-01 the Node.js release lines still in
+support were 22 (until 2027-04-30), 24 and 26; lines that have reached end of
+life get no security fixes and are not supported by an authorizer. CI runs the
+full suite on the latest 22, 24 and 26, and also installs and runs the
+compiled package on Node 22.0.0, the oldest version `engines` admits.
+
+Developing in this repository needs Node 22.18 or later, because the tests run
+the TypeScript sources directly. The published JavaScript does not.
+
 ## Use
 
 ```ts
@@ -73,6 +95,21 @@ example (separation of duty plus an hourly spending cap).
   ordered store, which this does not provide yet.
 - It has been tested against the corpora above and has had no independent
   security review.
+
+## Build and test
+
+    npm ci --ignore-scripts
+    npm run typecheck        # src/ alone, then src/ and test/ with Node's types, then scripts/
+    npm test                 # every test/**/*.test.ts, with node --test
+    npm run build            # compiled ESM and .d.ts files in dist/
+    DOGWOOD_REPO=/path/to/dogwood npm run conformance
+    npm run pack:check       # inspects, installs and exercises the npm tarball
+    npm run lint:workflows   # CI security invariants, with their own tests
+
+The only dev dependencies are `typescript` and `@types/node`, pinned to exact
+versions. `CONTRIBUTING.md` has the rules for changes, `docs/releasing.md` the
+release procedure, and `docs/repo-settings.md` the GitHub settings the CI
+design relies on.
 
 ## Attribution
 

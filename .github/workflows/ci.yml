@@ -1,0 +1,148 @@
+# Continuous integration: every pull request (forks included) and every push
+# to main.
+#
+# Security model (BRIEF.md "CI security", checked by scripts/check-workflows.mjs):
+# - `pull_request` only. The token is read-only and the repository has no
+#   Actions secrets, so code from a fork has nothing to steal.
+# - No permissions beyond `contents: read`. No caches. No artifacts.
+# - Actions are pinned to full commit SHAs; dependencies install from the
+#   committed lockfile with lifecycle scripts disabled.
+# - The Dogwood reference corpora are third-party data. They are fetched at one
+#   pinned commit into a directory outside the workspace and only ever read.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The pinned Dogwood reference commit. Keep in step with BRIEF.md and README.md.
+  DOGWOOD_URL: https://github.com/dogwood-policy/dogwood
+  DOGWOOD_SHA: 51a1647ba86f7d6235d7ec6a8dc417de015abbb6
+
+jobs:
+  test:
+    name: Test (Node ${{ matrix.node }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read # check out the repository
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every Node.js release line in support. See "Node support" in README.md.
+        node:
+          - '22'
+          - '24'
+          - '26'
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+
+      - name: Install dev dependencies from the lockfile, without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Type-check
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Check the package tarball
+        run: npm run pack:check
+
+      - name: Dry-run publish
+        run: npm publish --dry-run --ignore-scripts
+
+      - name: Fetch the Dogwood reference at the pinned commit (data only)
+        env:
+          DOGWOOD_DIR: ${{ runner.temp }}/dogwood
+          GIT_LFS_SKIP_SMUDGE: '1'
+        run: |
+          set -euo pipefail
+          git init --quiet "$DOGWOOD_DIR"
+          git -C "$DOGWOOD_DIR" remote add origin "$DOGWOOD_URL"
+          git -C "$DOGWOOD_DIR" fetch --quiet --depth=1 --no-tags origin "$DOGWOOD_SHA"
+          git -C "$DOGWOOD_DIR" -c core.symlinks=false -c core.hooksPath=/dev/null -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD
+          actual="$(git -C "$DOGWOOD_DIR" rev-parse HEAD)"
+          if [ "$actual" != "$DOGWOOD_SHA" ]; then
+            echo "::error::Dogwood reference is at $actual, expected $DOGWOOD_SHA"
+            exit 1
+          fi
+
+      - name: Conformance against every reference corpus
+        env:
+          DOGWOOD_REPO: ${{ runner.temp }}/dogwood
+        run: npm run conformance
+
+  floor:
+    name: Compiled package on the oldest supported Node
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up the oldest Node that package.json "engines" admits
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.0.0
+          package-manager-cache: false
+
+      - name: Install dev dependencies from the lockfile, without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      # The tests run TypeScript directly and need Node 22.18 or later. The
+      # published JavaScript does not, and this job proves it: it builds,
+      # installs the tarball into an empty project and makes decisions with it.
+      - name: Build
+        run: npm run build
+
+      - name: Check the package tarball
+        run: npm run pack:check
+
+  passed:
+    name: CI passed
+    if: always()
+    needs:
+      - test
+      - floor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every CI job to have succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -euo pipefail
+          echo "results: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != "success" ]; then
+              echo "::error::a required job finished with: $result"
+              exit 1
+            fi
+          done

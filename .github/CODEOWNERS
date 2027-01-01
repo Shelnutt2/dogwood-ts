@@ -1,0 +1,16 @@
+# Changes to these paths need review by the repository owner. The ruleset on
+# main requires code owner review (docs/repo-settings.md).
+
+# Workflows, Dependabot configuration and this file.
+/.github/ @Shelnutt2
+
+# What CI and the release job run, and what they install.
+/package.json @Shelnutt2
+/package-lock.json @Shelnutt2
+/tsconfig*.json @Shelnutt2
+/scripts/ @Shelnutt2
+
+# The documented security posture and release procedure.
+/SECURITY.md @Shelnutt2
+/docs/repo-settings.md @Shelnutt2
+/docs/releasing.md @Shelnutt2

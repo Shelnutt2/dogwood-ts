@@ -1,0 +1,52 @@
+# Dependabot proposes updates; nothing merges without review (CODEOWNERS).
+#
+# Cooldown: a new release is proposed only after it has been public for a
+# while, so a hijacked release is likely to be caught and pulled first.
+# Security updates are not delayed by the cooldown.
+version: 2
+updates:
+  # Actions are pinned to commit SHAs; Dependabot updates the SHA and the
+  # version comment together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns:
+          - '*'
+    commit-message:
+      prefix: ci
+    open-pull-requests-limit: 5
+
+  # Dev dependencies only: the package has no runtime dependencies.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+      semver-major-days: 30
+    versioning-strategy: increase
+    groups:
+      dev-dependencies:
+        dependency-type: development
+    ignore:
+      # TypeScript 7 ships as per-platform native binaries. Staying on the 6.x
+      # line keeps the dev install to three plain-JavaScript packages. Move
+      # deliberately, not by bot.
+      - dependency-name: typescript
+        update-types:
+          - version-update:semver-major
+      # @types/node tracks the oldest supported Node major (package.json
+      # "engines"), so newer Node APIs do not type-check by accident.
+      - dependency-name: '@types/node'
+        update-types:
+          - version-update:semver-major
+    commit-message:
+      prefix: build
+    open-pull-requests-limit: 5
