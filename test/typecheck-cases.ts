@@ -1,14 +1,16 @@
 /**
- * Hand-written policy sets for the Cedar type checker, grouped by rule family.
- * Each case is `[name, Cedar schema, policies, expected]`: `null` when the set
- * must load, otherwise a fragment of the diagnostic it must be refused with.
+ * Hand-written policy sets for the Cedar type checker and the temporal
+ * validity rules, grouped by rule family. Each case is
+ * `[name, Cedar schema, policies, expected, event schema?]`: `expected` is
+ * `null` when the set must load, otherwise a fragment of the diagnostic it
+ * must be refused with. Without an event schema the built-in one applies.
  *
  * `test/typecheck.test.ts` checks this package against the expectations.
  * `test/validator-parity.ts` runs the same cases through the reference
  * validator, so an expectation here cannot drift from what the reference does:
  * every accept and reject below was confirmed that way.
  */
-export type Case = [name: string, schema: string, policies: string, expected: string | null];
+export type Case = [name: string, schema: string, policies: string, expected: string | null, eventSchema?: string];
 
 const MINIMAL = 'entity U; action a appliesTo { principal: [U], resource: [U] };';
 
@@ -451,5 +453,73 @@ permit (principal, action == App::Action::"view", resource) when { context.x == 
     ['for distinct', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { (count for (x: String), (t: Timepoint). where (formerly within 1h (App::Action::"Read"::request{ input.document: x } && tp(t)))) > 1 };', null],
     ['for duplicates in sum', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { (sum n for (n: Long), (n: Long). where (formerly within 1h App::Action::"Read"::request{ input.n: n })) > 1 };', 'more than once'],
     ['nested exists shadowing', VALIDITY, 'permit (principal, action == App::Action::"One", resource) when temporal { exists (x: String). (formerly within 1h App::Action::"Read"::request{ input.document: x } && exists (x: String). formerly within 1h App::Action::"Read"::request{ input.document: x }) };', null],
+  ],
+  'temporal validity: pins': [
+    ["pin ctx required", `namespace App {
+  entity User = { tenant: String, opt?: String, n: Long };
+  entity Doc;
+  action "Read" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+  action "Write" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+}`, `permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };`, null, `decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), requestId: String, pin tenant_id: String = context.tenant_id }`],
+    ["pin ctx optional on the rule's action", `namespace App {
+  entity User = { tenant: String, opt?: String, n: Long };
+  entity Doc;
+  action "Read" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+  action "Write" appliesTo { principal: [User], resource: [Doc], context: { tenant_id?: String, input: { document: String } } };
+}`, `permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };`, "which is not a declared, required attribute", `decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), requestId: String, pin tenant_id: String = context.tenant_id }`],
+    ["pin ctx absent on the rule's action", `namespace App {
+  entity User = { tenant: String, opt?: String, n: Long };
+  entity Doc;
+  action "Read" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+  action "Write" appliesTo { principal: [User], resource: [Doc], context: {  input: { document: String } } };
+}`, `permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };`, "which is not a declared, required attribute", `decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), requestId: String, pin tenant_id: String = context.tenant_id }`],
+    ["pin ctx wrong type on the rule's action", `namespace App {
+  entity User = { tenant: String, opt?: String, n: Long };
+  entity Doc;
+  action "Read" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+  action "Write" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: Long, input: { document: String } } };
+}`, `permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };`, "the field cannot hold it", `decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), requestId: String, pin tenant_id: String = context.tenant_id }`],
+    ["pin scope attr required", `namespace App {
+  entity User = { tenant: String, opt?: String, n: Long };
+  entity Doc;
+  action "Read" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+  action "Write" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+}`, `permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };`, null, `decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), requestId: String, pin tenant_id: String = principal.tenant }`],
+    ["pin scope attr optional", `namespace App {
+  entity User = { tenant: String, opt?: String, n: Long };
+  entity Doc;
+  action "Read" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+  action "Write" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+}`, `permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };`, "which is not a declared, required attribute", `decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), requestId: String, pin tenant_id: String = principal.opt }`],
+    ["pin scope attr wrong type", `namespace App {
+  entity User = { tenant: String, opt?: String, n: Long };
+  entity Doc;
+  action "Read" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+  action "Write" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+}`, `permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };`, "the field cannot hold it", `decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), requestId: String, pin tenant_id: String = principal.n }`],
+    ["pin scope attr absent", `namespace App {
+  entity User = { tenant: String, opt?: String, n: Long };
+  entity Doc;
+  action "Read" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+  action "Write" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+}`, `permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };`, "which is not a declared, required attribute", `decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), requestId: String, pin tenant_id: String = principal.nope }`],
+    ["pin resource bare into principal-typed field", `namespace App {
+  entity User = { tenant: String, opt?: String, n: Long };
+  entity Doc;
+  action "Read" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+  action "Write" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+}`, `permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };`, "the field cannot hold it", `decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), requestId: String, pin who: principalType(A) = resource }`],
+    ["pin nested ctx", `namespace App {
+  entity User = { tenant: String, opt?: String, n: Long };
+  entity Doc;
+  action "Read" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+  action "Write" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+}`, `permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };`, null, `decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), requestId: String, pin doc: String = context.input.document }`],
+    ["pin unused event kind", `namespace App {
+  entity User = { tenant: String, opt?: String, n: Long };
+  entity Doc;
+  action "Read" appliesTo { principal: [User], resource: [Doc], context: { tenant_id: String, input: { document: String } } };
+  action "Write" appliesTo { principal: [User], resource: [Doc], context: {  input: { document: String } } };
+}`, `permit (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} && context.input.document == "x" };`, "does not vary with the timepoint", `decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), requestId: String, pin tenant_id: String = context.tenant_id }`],
   ],
 };

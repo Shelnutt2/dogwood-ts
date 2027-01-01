@@ -95,7 +95,9 @@ function corpusCases(): Case[] {
   }
   // This repository's hand-written type-check cases: the unit tests' expectations are checked against the reference here.
   for (const [family, cases] of Object.entries(FAMILIES)) {
-    for (const [name, schema, policies, expected] of cases) out.push({ corpus: 'typecheck_cases', name: `${family}: ${name}`, policies, schema, expectAccept: expected === null });
+    for (const [name, schema, policies, expected, eventSchema] of cases) {
+      out.push({ corpus: 'typecheck_cases', name: `${family}: ${name}`, policies, schema, expectAccept: expected === null, ...(eventSchema === undefined ? {} : { eventSchema }) });
+    }
   }
   return out;
 }

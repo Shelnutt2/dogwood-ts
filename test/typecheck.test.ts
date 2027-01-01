@@ -10,9 +10,9 @@ import { MAX_EXPR_DEPTH, TypecheckError, assertWellTyped, isHoistedName, isSubty
 import { FAMILIES } from './typecheck-cases.ts';
 
 /** Load a policy set the way a caller does; the diagnostic, or null when it loads. */
-function load(schema: string, policies: string): string | null {
+function load(schema: string, policies: string, eventSchema?: string): string | null {
   try {
-    new Engine({ policies, schema });
+    new Engine({ policies, schema, ...(eventSchema === undefined ? {} : { eventSchema }) });
     return null;
   } catch (e) {
     if (!(e instanceof DogwoodError)) throw e;
@@ -24,8 +24,8 @@ function load(schema: string, policies: string): string | null {
 for (const [family, cases] of Object.entries(FAMILIES)) {
   test(`type checker: ${family}`, () => {
     const wrong: string[] = [];
-    for (const [name, schema, policies, expected] of cases) {
-      const got = load(schema, policies);
+    for (const [name, schema, policies, expected, eventSchema] of cases) {
+      const got = load(schema, policies, eventSchema);
       if (expected === null ? got !== null : got === null || !got.includes(expected)) {
         wrong.push(`${name}: expected ${expected === null ? 'to load' : `a refusal mentioning "${expected}"`}, got ${got === null ? 'a loaded policy set' : `"${got}"`}`);
       }
