@@ -27,6 +27,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { purlName, registryPath } from './release-verify.mjs';
 
 const REGISTRY = 'https://registry.npmjs.org';
 const SLSA = 'https://slsa.dev/provenance/v1';
@@ -62,7 +63,7 @@ export function provenanceProblems(statement, expected) {
   want('predicateType', statement?.predicateType, SLSA);
   const subjects = Array.isArray(statement?.subject) ? statement.subject : [];
   if (subjects.length !== 1) problems.push(`the statement has ${subjects.length} subjects, expected one`);
-  const purl = `pkg:npm/${expected.name.replace('@', '%40')}@${expected.version}`;
+  const purl = `pkg:npm/${purlName(expected.name)}@${expected.version}`;
   want('the subject', subjects[0]?.name, purl);
   want('the subject\'s sha512', subjects[0]?.digest?.sha512, expected.sha512);
   const definition = statement?.predicate?.buildDefinition;
@@ -124,7 +125,7 @@ async function main() {
 
   /** @type {string[]} */
   const problems = [];
-  const doc = /** @type {any} */ (await (await get(`${REGISTRY}/${name.replace('/', '%2f')}/${version}`)).json());
+  const doc = /** @type {any} */ (await (await get(`${REGISTRY}/${registryPath(name)}/${version}`)).json());
   const dist = doc?.dist ?? {};
   const bytes = Buffer.from(await (await get(String(dist.tarball))).arrayBuffer());
   const sha512 = createHash('sha512').update(bytes);

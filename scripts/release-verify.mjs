@@ -111,6 +111,36 @@ export function versionProblems(version, published, distTags) {
 // The registry
 // ---------------------------------------------------------------------------
 
+/** An npm package name, scoped or not: lower case, URL-safe characters, at most one `/`. */
+const PACKAGE_NAME = /^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/;
+
+/**
+ * The name unchanged, or an error: nothing else is ever put into a URL, a
+ * file name or a package URL.
+ * @param {string} name
+ * @returns {string}
+ */
+export function checkedName(name) {
+  if (typeof name !== 'string' || name.length > 214 || !PACKAGE_NAME.test(name)) {
+    throw new Error(`not a valid npm package name: ${JSON.stringify(name)}`);
+  }
+  return name;
+}
+
+/**
+ * The name as the registry spells it in a URL path: the `/` of a scope is `%2f`.
+ * @param {string} name
+ * @returns {string}
+ */
+export const registryPath = (name) => checkedName(name).replaceAll('/', '%2f');
+
+/**
+ * The name as a package URL spells it: the `@` of a scope is `%40`.
+ * @param {string} name
+ * @returns {string}
+ */
+export const purlName = (name) => checkedName(name).replaceAll('@', '%40');
+
 /**
  * What the public registry has for a package: the same data as
  * `npm view <name> versions dist-tags --json`, read straight from the
@@ -123,7 +153,7 @@ export function versionProblems(version, published, distTags) {
  */
 export async function fetchPackument(name, options = {}) {
   const { fetchImpl = fetch, registry = REGISTRY, attempts = 3, waitMs = 2000 } = options;
-  const url = `${registry}/${name.replace('/', '%2f')}`;
+  const url = `${registry}/${registryPath(name)}`;
   let last = 'no attempt made';
   for (let attempt = 1; attempt <= attempts; attempt++) {
     if (attempt > 1) await new Promise((done) => { setTimeout(done, waitMs); });
@@ -154,7 +184,7 @@ export async function fetchPackument(name, options = {}) {
 // ---------------------------------------------------------------------------
 
 /** The tarball `npm pack` writes for a package. @param {string} name @param {string} version */
-export const tarballName = (name, version) => `${name.replace(/^@/, '').replace('/', '-')}-${version}.tgz`;
+export const tarballName = (name, version) => `${checkedName(name).replace(/^@/, '').replaceAll('/', '-')}-${version}.tgz`;
 
 /** Whether CHANGELOG.md has `## [<version>] - <date>`. @param {string} changelog @param {string} version */
 export function changelogHasSection(changelog, version) {
