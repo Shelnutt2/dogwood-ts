@@ -2,15 +2,61 @@
   "name": "dogwood-ts",
   "version": "0.1.0",
   "description": "TypeScript implementation of the Dogwood policy language (Cedar plus conditions over event history)",
-  "type": "module",
-  "exports": "./src/index.ts",
-  "engines": {
-    "node": ">=22.18"
-  },
+  "keywords": [
+    "dogwood",
+    "cedar",
+    "authorization",
+    "policy",
+    "policy-language",
+    "temporal",
+    "access-control"
+  ],
   "license": "Apache-2.0",
+  "author": "Seth Shelnutt",
+  "homepage": "https://github.com/Shelnutt2/dogwood-ts#readme",
+  "bugs": {
+    "url": "https://github.com/Shelnutt2/dogwood-ts/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Shelnutt2/dogwood-ts.git"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "registry": "https://registry.npmjs.org/"
+  },
   "scripts": {
-    "typecheck": "tsc -p .",
-    "test": "node --test test/engine.test.ts",
-    "conformance": "node test/conformance.ts \"$DOGWOOD_REPO\" && node test/cedar-corpus.ts \"$DOGWOOD_REPO\""
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
+    "build": "node scripts/build.mjs",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "conformance": "node test/conformance.ts \"$DOGWOOD_REPO\" && node test/cedar-corpus.ts \"$DOGWOOD_REPO\"",
+    "pack:check": "node scripts/pack-check.mjs",
+    "lint:workflows": "node scripts/check-workflows.mjs && node --test --test-reporter=spec scripts/check-workflows.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "6.0.3"
   }
 }
