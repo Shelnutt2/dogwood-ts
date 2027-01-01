@@ -1,14 +1,14 @@
 /**
  * Static checks of information-provider calls, following the reference's
  * provider validator (`extension/provider/validate.rs`) check for check and
- * in its words, plus the part of Cedar's type checking that concerns a
- * provider's value (the reference leaves that part to Cedar's validator).
+ * in its words. What Cedar's validator says about a provider's value (the
+ * reference leaves that part to Cedar) is in `provider-typecheck.ts`.
  */
-import type { EntityScope, Expr, Policy, ProviderArgExpr, ProviderCall } from './ast.ts';
+import type { EntityScope, Policy, ProviderArgExpr, ProviderCall } from './ast.ts';
 import { DogwoodError } from './lexer.ts';
 import { CEDAR_METHODS, actionNamespace, escapeDebug, fallbackWarnings, joinPath, referencedEntityTypes, type MethodDecl, type ParamType, type ProviderDecl, type ProviderSet } from './providers.ts';
 import { resolve, type ActionDecl, type Schema, type Type } from './schema.ts';
-import { uid, type Value } from './values.ts';
+import { uid } from './values.ts';
 
 const fail = (m: string): never => { throw new DogwoodError(m); };
 
@@ -265,7 +265,6 @@ export function validateProviders(policies: Policy[], set: ProviderSet, schema: 
     }
     checkChain(key, call, decl, set.names);
   }
-  policies.forEach((p, i) => { if (set.sites.some((s) => s.policy === i)) for (const c of p.conditions) checkTypes(c.expr, set, schema); });
   return [...warnings];
 }
 
@@ -361,176 +360,4 @@ export function providerOutputType(call: ProviderCall, set: ProviderSet): CType 
   const last = call.methods.at(-1);
   const t = last ? decl?.methods.get(last.name)?.outputType : decl?.outputType;
   return t ? paramCType(t, set.names) : null;
-}
-
-// ---------------------------------------------------------------- typing a provider's value in Cedar
-
-/** The static type of an expression, and whether a provider's value flows into it. */
-interface Typed { type: CType | null; provided: string | null }
-const UNKNOWN: Typed = { type: null, provided: null };
-
-/**
- * Cedar's type rules, applied where a provider's value is an operand: its
- * projections must be declared attributes, and it must have the type each
- * operator takes. Expressions no provider value flows into are not judged.
- */
-function checkTypes(root: Expr, set: ProviderSet, schema: Schema): void {
-  // An exported enum is shown under the name the declarations give it.
-  const declared = new Map([...set.names].map(([d, e]) => [e, d]));
-  const show = (t: CType | null): string => (t?.k === 'entity' ? declared.get(t.name) ?? t.name : t?.k === 'record' ? `{${sorted(t.attrs).map(([k, a]) => `${k}${a.required ? '' : '?'}: ${show(a.type)},`).join(' ')}}` : t?.k === 'set' ? `Set<${show(t.of)}>` : render(t));
-  const literal = (v: Value): CType | null => {
-    if (typeof v === 'string') return { k: 'String' };
-    if (typeof v === 'boolean') return { k: 'Bool' };
-    switch (v.k) {
-      case 'long': return { k: 'Long' };
-      case 'decimal': return { k: 'decimal' };
-      case 'datetime': case 'duration': return { k: 'ext', name: v.k };
-      case 'ip': return { k: 'ext', name: 'ipaddr' };
-      case 'entity': {
-        const shown = declared.get(v.type) ?? v.type;
-        const isAction = schema.actions.has(uid(v));
-        if (!schema.entities.has(v.type) && !isAction) fail(`unrecognized entity type \`${shown}\``);
-        const ids = schema.enums.get(v.type);
-        if (ids && !ids.includes(v.id)) fail(`entity \`${shown}::"${escapeDebug(v.id)}"\` is of an enumerated entity type, but \`"${escapeDebug(v.id)}"\` is not declared as a valid eid`);
-        return { k: 'entity', name: v.type };
-      }
-      default: return null;
-    }
-  };
-  /** Could a value have both types? Cedar requires this of the operands of `==`. */
-  const compatible = (a: CType | null, b: CType | null): boolean => {
-    if (!a || !b) return true;
-    if (a.k !== b.k) return false;
-    // Two entities can always be compared, whatever their types: Cedar types that `==` as false, not as an error.
-    if (a.k === 'entity') return true;
-    if (a.k === 'set') return compatible(a.of, (b as typeof a).of);
-    if (a.k === 'record') { const o = (b as typeof a).attrs; return a.attrs.size === o.size && [...a.attrs].every(([k, x]) => o.has(k) && compatible(x.type, o.get(k)!.type)); }
-    return same(a, b);
-  };
-  // Cedar names the two types in its own order of types, not in the order written.
-  const rank = (t: CType | null): number => (!t ? 9 : t.k === 'Bool' ? 0 : t.k === 'Long' ? 1 : t.k === 'String' ? 2 : t.k === 'set' ? 3 : t.k === 'entity' || t.k === 'record' ? 4 : 5);
-  const clash = (provided: string, a: CType | null, b: CType | null): never => {
-    const [x, y] = rank(a) <= rank(b) ? [a, b] : [b, a];
-    return fail(`provider \`${provided}\`: the types ${show(x)} and ${show(y)} are not compatible`);
-  };
-  const expect = (x: Typed, ok: (t: CType) => boolean, wanted: string): void => {
-    if (x.provided && x.type && !ok(x.type)) fail(`provider \`${x.provided}\`: unexpected type: expected ${wanted} but saw ${show(x.type)}`);
-  };
-  const isBool = (t: CType) => t.k === 'Bool';
-  const go = (e: Expr): Typed => {
-    switch (e.t) {
-      case 'lit': return { type: literal(e.v), provided: null };
-      case 'provider': return { type: providerOutputType(e.call, set), provided: e.call.name };
-      case 'attr': {
-        const o = go(e.e);
-        if (!o.provided || !o.type) return UNKNOWN;
-        if (o.type.k !== 'record') return fail(`provider \`${o.provided}\`: attribute \`${e.name}\` is read from a value of type ${show(o.type)}, which has no attributes`);
-        const a = o.type.attrs.get(e.name) ?? fail(`provider \`${o.provided}\`: attribute \`${e.name}\` is not declared on its output type ${show(o.type)}`);
-        return { type: a.type, provided: o.provided };
-      }
-      case 'has': {
-        const o = go(e.e);
-        expect(o, (t) => t.k === 'record' || t.k === 'entity', 'an entity or a record');
-        return { type: { k: 'Bool' }, provided: o.provided };
-      }
-      case 'like': { const o = go(e.e); expect(o, (t) => t.k === 'String', 'String'); return { type: { k: 'Bool' }, provided: o.provided }; }
-      case 'is': {
-        const o = go(e.e), within = e.in ? go(e.in) : UNKNOWN;
-        expect(o, (t) => t.k === 'entity', 'an entity');
-        expect(within, (t) => t.k === 'entity' || (t.k === 'set' && (!t.of || t.of.k === 'entity')), 'an entity or a set of entities');
-        return { type: { k: 'Bool' }, provided: o.provided ?? within.provided };
-      }
-      case 'not': { const o = go(e.e); expect(o, isBool, 'Bool'); return { type: { k: 'Bool' }, provided: o.provided }; }
-      case 'neg': { const o = go(e.e); expect(o, (t) => t.k === 'Long', 'Long'); return { type: { k: 'Long' }, provided: o.provided }; }
-      case 'or': case 'and': {
-        const l = go(e.l), r = go(e.r);
-        expect(l, isBool, 'Bool'); expect(r, isBool, 'Bool');
-        return { type: { k: 'Bool' }, provided: l.provided ?? r.provided };
-      }
-      case 'if': {
-        const c = go(e.c), a = go(e.a), b = go(e.b);
-        expect(c, isBool, 'Bool');
-        const provided = a.provided ?? b.provided;
-        if (provided && !compatible(a.type, b.type)) clash(provided, a.type, b.type);
-        return { type: a.type ?? b.type, provided };
-      }
-      case 'set': {
-        const items = e.items.map(go);
-        const provided = items.find((x) => x.provided)?.provided ?? null;
-        const first = items.find((x) => x.type)?.type ?? null;
-        if (provided) for (const x of items) if (!compatible(first, x.type)) clash(provided, first, x.type);
-        return { type: { k: 'set', of: items.length && items.every((x) => x.type) ? first : null }, provided };
-      }
-      case 'record': {
-        const fields = e.fields.map(([k, v]) => [k, go(v)] as const);
-        return { type: { k: 'record', attrs: new Map(fields.map(([k, x]) => [k, { type: x.type, required: true }])) }, provided: fields.find(([, x]) => x.provided)?.[1].provided ?? null };
-      }
-      case 'bin': {
-        const l = go(e.l), r = go(e.r);
-        const provided = l.provided ?? r.provided;
-        if (e.op === '==' || e.op === '!=') {
-          if (provided && !compatible(l.type, r.type)) clash(provided, l.type, r.type);
-          return { type: { k: 'Bool' }, provided };
-        }
-        if (e.op === 'in') {
-          expect(l, (t) => t.k === 'entity', 'an entity');
-          expect(r, (t) => t.k === 'entity' || (t.k === 'set' && (!t.of || t.of.k === 'entity')), 'an entity or a set of entities');
-          return { type: { k: 'Bool' }, provided };
-        }
-        if (e.op === '+' || e.op === '-' || e.op === '*') {
-          expect(l, (t) => t.k === 'Long', 'Long'); expect(r, (t) => t.k === 'Long', 'Long');
-          return { type: { k: 'Long' }, provided };
-        }
-        const ordered = (t: CType) => t.k === 'Long' || (t.k === 'ext' && (t.name === 'datetime' || t.name === 'duration'));
-        expect(l, ordered, 'datetime, or duration, or Long'); expect(r, ordered, 'datetime, or duration, or Long');
-        if (provided && l.type && r.type && !same(l.type, r.type)) clash(provided, l.type, r.type);
-        return { type: { k: 'Bool' }, provided };
-      }
-      case 'method': {
-        const o = go(e.e), args = e.args.map(go);
-        const provided = o.provided ?? args.find((x) => x.provided)?.provided ?? null;
-        const a = args[0] ?? UNKNOWN;
-        const isSet = (t: CType) => t.k === 'set', isDec = (t: CType) => t.k === 'decimal';
-        const isExt = (name: string) => (t: CType) => t.k === 'ext' && t.name === name;
-        switch (e.name) {
-          case 'contains':
-            expect(o, isSet, 'Set<__cedar::internal::Any>');
-            if (provided && o.type?.k === 'set' && !compatible(o.type.of, a.type)) clash(provided, o.type.of, a.type);
-            return { type: { k: 'Bool' }, provided };
-          case 'containsAll': case 'containsAny':
-            expect(o, isSet, 'Set<__cedar::internal::Any>'); expect(a, isSet, 'Set<__cedar::internal::Any>');
-            if (provided && !compatible(o.type, a.type)) clash(provided, o.type, a.type);
-            return { type: { k: 'Bool' }, provided };
-          case 'isEmpty': expect(o, isSet, 'Set<__cedar::internal::Any>'); return { type: { k: 'Bool' }, provided };
-          case 'lessThan': case 'lessThanOrEqual': case 'greaterThan': case 'greaterThanOrEqual':
-            expect(o, isDec, 'decimal'); expect(a, isDec, 'decimal');
-            return { type: { k: 'Bool' }, provided };
-          case 'hasTag': case 'getTag':
-            // A provider's entity is an enum value, and an enum has no tags.
-            if (o.provided && o.type) fail(`provider \`${o.provided}\`: \`${e.name}\` is read from a value of type ${show(o.type)}, which has no tags`);
-            expect(a, (t) => t.k === 'String', 'String');
-            return { type: e.name === 'hasTag' ? { k: 'Bool' } : null, provided };
-          case 'isIpv4': case 'isIpv6': case 'isLoopback': case 'isMulticast':
-            expect(o, isExt('ipaddr'), 'ipaddr'); return { type: { k: 'Bool' }, provided };
-          case 'isInRange': expect(o, isExt('ipaddr'), 'ipaddr'); expect(a, isExt('ipaddr'), 'ipaddr'); return { type: { k: 'Bool' }, provided };
-          case 'offset': expect(o, isExt('datetime'), 'datetime'); expect(a, isExt('duration'), 'duration'); return { type: { k: 'ext', name: 'datetime' }, provided };
-          case 'durationSince': expect(o, isExt('datetime'), 'datetime'); expect(a, isExt('datetime'), 'datetime'); return { type: { k: 'ext', name: 'duration' }, provided };
-          case 'toDate': expect(o, isExt('datetime'), 'datetime'); return { type: { k: 'ext', name: 'datetime' }, provided };
-          case 'toTime': expect(o, isExt('datetime'), 'datetime'); return { type: { k: 'ext', name: 'duration' }, provided };
-          case 'toMilliseconds': case 'toSeconds': case 'toMinutes': case 'toHours': case 'toDays':
-            expect(o, isExt('duration'), 'duration'); return { type: { k: 'Long' }, provided };
-          default: return UNKNOWN;
-        }
-      }
-      case 'ext': {
-        const a = e.args.map(go)[0] ?? UNKNOWN;
-        expect(a, (t) => t.k === 'String', 'String');
-        return { type: e.name === 'decimal' ? { k: 'decimal' } : { k: 'ext', name: e.name === 'ip' ? 'ipaddr' : e.name }, provided: a.provided };
-      }
-      case 'call': case 'pcall': e.args.forEach(go); return UNKNOWN;
-      default: return UNKNOWN;
-    }
-  };
-  const top = go(root);
-  if (top.provided && top.type && top.type.k !== 'Bool') fail(`provider \`${top.provided}\`: unexpected type: expected Bool but saw ${show(top.type)}`);
 }

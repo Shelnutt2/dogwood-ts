@@ -13,9 +13,10 @@
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Engine, DogwoodError, type Options } from '../src/index.ts';
 import { TypecheckError, describeFinding } from '../src/typecheck.ts';
+import { corpusProviders } from './rhai-providers.ts';
 import { FAMILIES } from './typecheck-cases.ts';
 
 const repo = process.env['DOGWOOD_REPO'] ?? process.argv[2];
@@ -147,12 +148,17 @@ async function reference(c: Case): Promise<Verdict> {
 
 /**
  * Where this package stopped: `lexer`, `parser`, `macro`, `schema`,
- * `temporal` (validate.ts), `provider` (not supported yet), or for the type
- * checker the kinds of its findings (`cedar-syntax`, `cedar-type`,
- * `cedar-promoted`, `cedar-context`, `cedar-schema`).
+ * `temporal` (validate.ts), `provider` (providers.ts, provider-validate.ts),
+ * or for the type checker the kinds of its findings (`cedar-syntax`,
+ * `cedar-type`, `cedar-promoted`, `cedar-context`, `cedar-schema`).
  */
 function ours(c: Case): Verdict {
   const options: Options = { policies: c.policies, schema: c.schema, ...(c.eventSchema === undefined ? {} : { eventSchema: c.eventSchema }), ...(c.macros === undefined ? {} : { macros: c.macros }) };
+  if (c.providers) {
+    // Stub implementations: nothing of a corpus's scripts is read or run, and a case is not rejected for having nothing to run.
+    const declarations = read(c.providers);
+    options.providers = { declarations, implementations: corpusProviders(dirname(c.providers), declarations, true).implementations };
+  }
   try {
     new Engine(options);
     return { accepted: true, classes: [], messages: [] };
@@ -164,12 +170,12 @@ function ours(c: Case): Verdict {
 }
 /** The module that raised the error names the stage; tokens are read lazily, so a lexer frame wins. */
 function stage(e: DogwoodError): string {
-  if (/information providers are not supported/.test(e.message)) return 'provider';
   const frames = (e.stack ?? '').split('\n').filter((l) => /^\s+at /.test(l));
   if (frames.some((l) => /\bat lex \(/.test(l))) return 'lexer';
   for (const l of frames) {
     const file = /\/src\/([a-z-]+)\.ts/.exec(l)?.[1];
     if (file === 'parser') return 'parser';
+    if (file === 'providers' || file === 'provider-validate') return 'provider';
     if (file === 'macros' || file === 'engine') return 'macro';
     if (file === 'validate') return 'temporal';
     if (file === 'schema' || file === 'cedar-schema') return 'schema';
@@ -195,6 +201,8 @@ const SAME_CLASS: Record<string, string[]> = {
   'cedar-context': ['extension'],
   'cedar-schema': ['extension', 'lower'],
   schema: ['lower', 'schema'],
+  // Provider declarations and argument forms are refused before validation (fatal); the rest are validation findings.
+  provider: ['parse', 'lower', 'extension'],
 };
 const sameClass = (ref: Verdict, us: Verdict) => us.classes.some((k) => (SAME_CLASS[k] ?? []).some((x) => ref.classes.includes(x)));
 
@@ -231,21 +239,21 @@ try {
 }
 
 const id = (r: Row) => `${r.c.corpus}/${r.c.name}`;
-const ownedByB = (r: Row) => r.us.classes.includes('provider');
 const side = (v: Verdict) => `(${v.accepted ? 'accepts' : v.classes.join('+')}): ${v.messages.join(' | ').slice(0, 400)}`;
 const detail = (r: Row) => `      reference ${side(r.ref)}\n      ours ${side(r.us)}`;
 
 let unexplained = 0;
-console.log('corpus              cases  both accept  both reject  ref only rejects  we only reject  owned by B (providers)');
+console.log('corpus              cases  both accept  both reject  ref only rejects  we only reject');
 for (const corpus of [...new Set(rows.map((r) => r.c.corpus))]) {
   const mine = rows.filter((r) => r.c.corpus === corpus);
-  const rest = mine.filter((r) => !ownedByB(r));
-  const n = (f: (r: Row) => boolean) => String(rest.filter(f).length);
+  const n = (f: (r: Row) => boolean) => String(mine.filter(f).length);
   console.log([corpus.padEnd(18), String(mine.length).padStart(6), n((r) => r.ref.accepted && r.us.accepted).padStart(12), n((r) => !r.ref.accepted && !r.us.accepted).padStart(12),
-    n((r) => !r.ref.accepted && r.us.accepted).padStart(17), n((r) => r.ref.accepted && !r.us.accepted).padStart(15), String(mine.length - rest.length).padStart(10)].join(' '));
+    n((r) => !r.ref.accepted && r.us.accepted).padStart(17), n((r) => r.ref.accepted && !r.us.accepted).padStart(15)].join(' '));
 }
+const withProviders = rows.filter((r) => r.c.providers);
+console.log(`\ncases with provider declarations (each given to the reference with --providers): ${withProviders.length}, of which the reference accepts ${withProviders.filter((r) => r.ref.accepted).length} and rejects ${withProviders.filter((r) => !r.ref.accepted).length}`);
 
-const disagreements = rows.filter((r) => !ownedByB(r) && r.ref.accepted !== r.us.accepted);
+const disagreements = rows.filter((r) => r.ref.accepted !== r.us.accepted);
 console.log(`\naccept/reject disagreements: ${disagreements.length}`);
 for (const r of disagreements) {
   const why = EXPLAINED[id(r)]?.verdict;
@@ -257,10 +265,6 @@ const drifted = rows.filter((r) => r.c.expectAccept !== undefined && r.c.expectA
 console.log(`\nexpectations in test/typecheck-cases.ts the reference does not bear out: ${drifted.length}`);
 for (const r of drifted) { unexplained++; console.log(`  ${id(r)}: expected to ${r.c.expectAccept ? 'load' : 'be refused'}\n${detail(r)}`); }
 
-const pending = rows.filter(ownedByB);
-console.log(`\nowned by workstream B (rejected here only because information providers are not supported yet): ${pending.length}`);
-console.log(`  of these the reference accepts ${pending.filter((r) => r.ref.accepted).length} and rejects ${pending.filter((r) => !r.ref.accepted).length}`);
-
 // Where both reject with Cedar findings alone, do they report the same ones? Informational: the wording is not pinned.
 const cedarText = (m: string) => m.replace(/^cedar: /, '').replace(/^for policy `policy_\d+`, /, '');
 const texts = (v: Verdict) => [...new Set(v.messages.map(cedarText))].sort().join('\n');
@@ -270,7 +274,7 @@ console.log(`\nCedar findings: of ${bothCedar.length} sets both reject with Ceda
 if (process.env['SHOW'] === 'all') for (const r of reworded) console.log(`  ${id(r)}\n${detail(r)}`);
 
 // The class of diagnostic, for the cases that must be rejected.
-const must = rows.filter((r) => r.c.corpus === 'must-reject' && !ownedByB(r) && !r.ref.accepted && !r.us.accepted);
+const must = rows.filter((r) => r.c.corpus === 'must-reject' && !r.ref.accepted && !r.us.accepted);
 const table = new Map<string, number>();
 for (const r of must) {
   const key = `${r.ref.classes.join('+').padEnd(18)} ${r.us.classes.join('+')}`;
@@ -301,7 +305,7 @@ const record = JSON.stringify({ note: 'Cases of the passing corpora that the ref
 console.log(`\npassing-corpus cases the reference validator rejects: ${Object.keys(rejections).length}`);
 for (const [name, messages] of Object.entries(rejections)) {
   const r = rows.find((x) => id(x) === name)!;
-  console.log(`  ${name}\n      reference: ${messages.join(' | ').slice(0, 300)}\n      ours: ${ownedByB(r) ? 'owned by B (providers are not supported yet)' : r.us.accepted ? 'ACCEPTS' : r.us.messages.join(' | ').slice(0, 300)}`);
+  console.log(`  ${name}\n      reference: ${messages.join(' | ').slice(0, 300)}\n      ours: ${r.us.accepted ? 'ACCEPTS' : r.us.messages.join(' | ').slice(0, 300)}`);
 }
 if (process.env['UPDATE']) writeFileSync(RECORD, record);
 else if (opt(RECORD) !== record) { unexplained++; console.log(`${RECORD} does not match the reference binary; rerun with UPDATE=1 and review the change`); }

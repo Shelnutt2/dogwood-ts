@@ -288,9 +288,11 @@ by side for the 50 provider must-reject cases of the corpus, and
 `npm run conformance` fails if one differs). The last is this
 implementation's own: see the differences below.
 
-`unsafeSkipValidation` skips the type checks, as it does for everything else.
-It does not skip the declaration checks, the argument-form checks, or the
-requirement that every call has an implementation.
+Validation cannot be switched off through the package's interface. The test
+harness can load a set without the type checks (as the reference's corpus
+harness replays some cases); even then the declaration checks, the
+argument-form checks and the requirement that every call has an implementation
+still apply.
 
 The static typing of provider calls lives in `src/provider-validate.ts`. It
 types only what a provider's value flows into (plus the entity literals of

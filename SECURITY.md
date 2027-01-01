@@ -80,9 +80,9 @@ that should not be there.
   what was written.
 - **Behaviour listed under "Deliberate differences from the reference" in
   README.md.** Those differences all err toward denying.
-- **Running with the safety options turned off** (`unsafeSkipValidation`,
-  `onPolicyError: 'skip'`, `monotonicTime: false`). They exist for conformance
-  testing and for Cedar compatibility, and are documented as unsafe.
+- **Running with the safety options turned off** (`onPolicyError: 'skip'`,
+  `monotonicTime: false`). They exist for Cedar compatibility and for replaying
+  recorded traces, and are documented as unsafe. Validation cannot be turned off.
 - **Bugs in the Dogwood reference itself.** Report those to
   <https://github.com/dogwood-policy/dogwood>. If dogwood-ts reproduces the
   reference's behaviour and that behaviour is unsafe, report it here as well.

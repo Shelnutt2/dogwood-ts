@@ -44,4 +44,17 @@ assert.equal((await guarded.processAsync(request(1, 'Read'))).decision?.allowed,
 assert.equal((await guarded.process(request(2, 'Read'))).decision?.allowed, false, 'an asynchronous provider cannot be waited for by process: deny');
 assert.throws(() => new Engine({ policies: 'permit (principal, action, resource) when { Docs::Safe("d").ok };', schema, eventSchema }), DogwoodError,
   'a provider call with no declared provider does not load');
-console.log('smoke: compiled package allows, denies and refuses to load as expected, with and without a provider');
+
+// Validation cannot be switched off from outside the package. The key the package's own tests use to load
+// an unvalidated policy set lives in an internal module, and the `exports` map exposes the entry point only.
+const api = await import('dogwood-ts');
+assert.deepEqual(Object.keys(api).filter((name) => typeof api[name] === 'symbol'), [], 'the entry point exports no symbol');
+for (const deep of ['dogwood-ts/internal/unvalidated', 'dogwood-ts/internal/unvalidated.js', 'dogwood-ts/dist/internal/unvalidated.js',
+  'dogwood-ts/dist/index.js', 'dogwood-ts/dist/engine.js', 'dogwood-ts/dist/typecheck.js', 'dogwood-ts/src/index.ts', 'dogwood-ts/src/internal/unvalidated.ts']) {
+  await assert.rejects(import(deep), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' }, `${deep} must not be importable`);
+}
+const illTyped = { policies: 'permit (principal, action == Ops::Action::"Read", resource) when { principal.nope == 1 };', schema, eventSchema };
+assert.throws(() => new Engine(illTyped), DogwoodError, 'a policy set that does not type check does not load');
+assert.throws(() => new Engine({ ...illTyped, unsafeSkipValidation: true }), DogwoodError, 'no option skips validation');
+assert.throws(() => new Engine(illTyped, Symbol('dogwood-ts unvalidated load')), DogwoodError, 'a look-alike key does not skip validation');
+console.log('smoke: compiled package allows, denies and refuses to load as expected, with and without a provider; no deep import resolves and validation cannot be skipped');

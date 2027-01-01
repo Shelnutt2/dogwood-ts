@@ -68,8 +68,12 @@ type Core = { id: number } & (
   | { k: 'is'; e: Core; type: string }
   | { k: 'set'; items: Core[] }
   | { k: 'record'; fields: [string, Core][] }
-  /** A hoisted leaf (temporal block, provider call): typed by declaration. */
-  | { k: 'leaf'; ty: Ty }
+  /**
+   * A hoisted leaf (temporal block, provider call): typed by declaration.
+   * `path` is the context attribute the reference's lowering reads it from,
+   * which is how Cedar's messages name it.
+   */
+  | { k: 'leaf'; ty: Ty; path: string[] }
 );
 
 const ext = (name: ExtName): Ty => ({ k: 'ext', name });
@@ -93,7 +97,6 @@ const EXT_FNS: Record<string, ExtFn> = {
 const CORE_METHODS: Record<string, number> = { contains: 1, containsAll: 1, containsAny: 1, hasTag: 1, getTag: 1, isEmpty: 0 };
 /** Words that cannot be a Cedar identifier; a `has` path using one is lowered as Cedar 4.11 lowered every path. */
 const RESERVED = new Set(['true', 'false', 'if', 'then', 'else', 'in', 'is', 'like', 'has', '__cedar']);
-const CTOR_OF: Record<string, string> = { decimal: 'decimal', ip: 'ip', datetime: 'datetime', duration: 'duration' };
 
 /** Lowers policy expressions to the Cedar core, as the reference's `cedarify` does, giving every shape an id. */
 class Lowering {
@@ -108,7 +111,9 @@ class Lowering {
   /** What the reference's parser refuses but Cedar's own would pass on to its type checker. */
   syntax: string[] = [];
   private options: TypecheckOptions;
-  constructor(options: TypecheckOptions) { this.options = options; }
+  /** The key the reference mints for the rule (`policy_<n>`), the prefix of its hoisted context attributes. */
+  private rule: string;
+  constructor(options: TypecheckOptions, rule: string) { this.options = options; this.rule = rule; }
 
   private intern(key: string): number {
     let id = this.shapes.get(key);
@@ -214,7 +219,7 @@ class Lowering {
           return { k: 'ext', fn: e.name, args, id: this.intern(`X${e.name}:${args.map((a) => a.id).join(',')}`) };
         }
         if (f) throw new DogwoodError(`\`${e.name}\` is a function, not a method`);
-        return this.leaf(e, `unknown method \`${e.name}\``);
+        return this.leaf(e, `unknown method \`${e.name}\``, [`${this.rule}_leaf_${this.leaves}`]);
       }
       case 'ext': {
         const args = e.args.map(go);
@@ -229,16 +234,18 @@ class Lowering {
         }
         return node;
       }
-      case 'temporal': return { k: 'leaf', ty: BOOL, id: this.intern(`T${this.leaves++}`) };
+      case 'temporal': return { k: 'leaf', ty: BOOL, path: [`${this.rule}__temporal_${this.leaves}`], id: this.intern(`T${this.leaves++}`) };
+      // A provider call with its output methods is one value, read from `context.providers`.
+      case 'provider': return this.leaf(e, `unresolved call to \`${e.call.name}\``, ['providers', `${this.rule}_p_${this.leaves}`]);
       case 'slot': throw new DogwoodError(`unexpanded macro parameter ?${e.name}`);
-      case 'call': return this.leaf(e, `unresolved call to \`${e.name}\``);
-      default: return this.leaf(e, 'unsupported expression');
+      case 'call': case 'pcall': return this.leaf(e, `unresolved call to \`${e.name}\``, [`${this.rule}_leaf_${this.leaves}`]);
+      default: return this.leaf(e, 'unsupported expression', [`${this.rule}_leaf_${this.leaves}`]);
     }
   }
-  private leaf(e: Expr, otherwise: string): Core {
+  private leaf(e: Expr, otherwise: string, path: string[]): Core {
     const ty = this.options.leafType?.(e);
     if (!ty) throw new DogwoodError(otherwise);
-    return { k: 'leaf', ty, id: this.intern(`T${this.leaves++}`) };
+    return { k: 'leaf', ty, path, id: this.intern(`T${this.leaves++}`) };
   }
 }
 
@@ -409,7 +416,8 @@ class EnvChecker {
     let where = '';
     for (let e = base, ty = t; ; ty = this.types.get(e) ?? null) {
       if (ty?.k === 'entity') { where = ` on entity type \`${ty.name}\``; break; }
-      if (e.k === 'var' && e.name === 'context') { where = ` in context for ${this.env.action.type}::"${rustEscape(this.env.action.id, true)}"`; break; }
+      if (e.k === 'leaf') attrs.push(...[...e.path].reverse());
+      if (e.k === 'leaf' || (e.k === 'var' && e.name === 'context')) { where = ` in context for ${this.env.action.type}::"${rustEscape(this.env.action.id, true)}"`; break; }
       if (e.k !== 'attr') break;
       attrs.push(e.name);
       e = e.e;
@@ -785,7 +793,7 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
     const found = new Map<string, TypeFinding['kind']>();
     const report = (m: string, kind: TypeFinding['kind'] = 'type') => { if (!found.has(m)) found.set(m, kind); };
     try {
-      const lower = new Lowering(options);
+      const lower = new Lowering(options, `policy_${index}`);
       // Clauses are conjoined as a balanced tree in clause order, as the reference lowers them.
       let level = p.conditions.map((c) => (c.unless ? lower.not(lower.expr(c.expr)) : lower.expr(c.expr)));
       while (level.length > 1) {
@@ -846,7 +854,8 @@ function containsLeaf(e: Expr): boolean {
     if (!x || typeof x !== 'object' || seen.has(x)) continue;
     seen.add(x);
     if (Array.isArray(x)) { todo.push(...x); continue; }
-    if ((x as { t?: string }).t === 'temporal') return true;
+    const t = (x as { t?: string }).t;
+    if (t === 'temporal' || t === 'provider' || t === 'pcall') return true;
     if ((x as { t?: string }).t !== undefined) todo.push(...Object.values(x));
   }
   return false;

@@ -17,6 +17,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Engine, parseTrace } from '../src/index.ts';
+import { UNVALIDATED } from '../src/internal/unvalidated.ts';
 import { corpusProviders } from './rhai-providers.ts';
 
 export interface Case {
@@ -312,8 +313,7 @@ export function ours(c: Case): { output: string; unsupported: string[] } {
   const engine = new Engine({
     policies: c.policies, schema: c.schema ?? SCHEMA,
     providers: { declarations: json, implementations: corpus.implementations },
-    ...(c.skipValidation ? { unsafeSkipValidation: true } : {}),
-  });
+  }, c.skipValidation ? UNVALIDATED : undefined);
   const lines: string[] = [];
   parseTrace(c.trace.join('\n')).forEach((ev, i) => {
     const d = engine.process(ev).decision;

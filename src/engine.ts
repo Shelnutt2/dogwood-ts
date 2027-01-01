@@ -1,18 +1,17 @@
 /** The authorizer: load policies once, then `process` events in the order observed. */
 import type { Cond, Expr, Macro, NamedArg, Policy, Term } from './ast.ts';
-import { parseCedarSchema } from './cedar-schema.ts';
 import { evaluate, isIn, type Ctx } from './cedar.ts';
 import { DEFAULT_MACROS } from './default-macros.ts';
 import { DogwoodError } from './lexer.ts';
 import { expandPolicies } from './macros.ts';
 import { parse } from './parser.ts';
+import { assertWellTypedWithProviders } from './provider-typecheck.ts';
 import { validateProviders } from './provider-validate.ts';
 import { DEFAULT_TIMEOUT_MS, ProviderRun, ProviderSuspend, exportEnums, loadImplementations, parseDeclarations, renameEnumLiterals, requireImplementations, resolveProviders, type Declarations, type ProviderOptions, type ProviderSet } from './providers.ts';
 import { DEFAULT_EVENT_SCHEMA, conforms, parseEventSchema, parseSchema, recordConforms, resolve, type ActionDecl, type EventDecl, type EventSchema, type FieldSpec, type Pin, type Schema, type Type } from './schema.ts';
 import { UNVALIDATED } from './internal/unvalidated.ts';
 import { Monitor, field, requestEnv } from './temporal.ts';
 import type { EntityData, Event } from './trace.ts';
-import { assertWellTyped } from './typecheck.ts';
 import { validate, type ValidateOptions } from './validate.ts';
 import { entity, equals, uid, type Value } from './values.ts';
 
@@ -105,7 +104,7 @@ export class Engine {
     this.providers = { decls: declared, names, sites: resolved.sites, implementations: loadImplementations(options.providers, declared), timeoutMs, mode: options.providers?.evaluation ?? 'all' };
     if (internal !== UNVALIDATED) {
       this.warnings = validateProviders(this.policies, this.providers, this.schema);
-      assertWellTyped(this.policies, parseCedarSchema(options.schema));
+      assertWellTypedWithProviders(this.policies, options.schema, this.providers);
       validate(this.policies, this.schema, this.events, options);
     }
     // Checked last, so a policy set is refused for what is wrong with it before for what is not wired up.
