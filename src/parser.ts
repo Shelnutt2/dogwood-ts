@@ -156,8 +156,9 @@ function primary(c: Cursor): Expr {
   while (c.eat('::')) parts.push(c.ident());
   if (!c.is('(')) c.fail(`unknown name '${parts.join('::')}'`);
   const name = parts.join('::');
-  if (parts.length > 1) throw new DogwoodError(`information providers are not supported (${name})`);
   const a = args(c);
+  // Any namespace-qualified call is an information-provider invocation (as in the reference).
+  if (parts.length > 1) return { t: 'pcall', name, args: a };
   if (['decimal', 'datetime', 'duration', 'ip'].includes(name)) {
     const only = a[0];
     if (a.length === 1 && only?.t === 'lit' && typeof only.v === 'string') {

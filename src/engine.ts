@@ -5,6 +5,8 @@ import { DEFAULT_MACROS } from './default-macros.ts';
 import { DogwoodError } from './lexer.ts';
 import { expandPolicies } from './macros.ts';
 import { parse } from './parser.ts';
+import { validateProviders } from './provider-validate.ts';
+import { DEFAULT_TIMEOUT_MS, ProviderRun, ProviderSuspend, exportEnums, loadImplementations, parseDeclarations, renameEnumLiterals, requireImplementations, resolveProviders, type Declarations, type ProviderOptions, type ProviderSet } from './providers.ts';
 import { DEFAULT_EVENT_SCHEMA, conforms, parseEventSchema, parseSchema, recordConforms, resolve, type ActionDecl, type EventDecl, type EventSchema, type FieldSpec, type Pin, type Schema, type Type } from './schema.ts';
 import { Monitor, field, requestEnv } from './temporal.ts';
 import type { EntityData, Event } from './trace.ts';
@@ -38,6 +40,8 @@ export interface Options extends ValidateOptions {
   historyLimit?: number;
   /** Upper bound on temporal evaluation steps per request. */
   stepBudget?: number;
+  /** Information providers: their declarations and implementations. See docs/providers.md. */
+  providers?: ProviderOptions;
 }
 
 export interface Decision {
@@ -67,12 +71,20 @@ export class Engine {
   private partition: Pin[];
   private history: Event[] = [];
   private options: Options;
+  private providers: ProviderSet;
+  /** `processAsync` calls run one at a time, in call order: each starts when this settles. */
+  private queue: Promise<unknown> = Promise.resolve();
+  /** How many `processAsync` calls have not finished. */
+  private inFlight = 0;
+  /** What loading accepted but the reference deprecates (an unknown `paramType` in a provider declaration). */
+  readonly warnings: string[] = [];
 
   /** Throws if anything fails to parse or validate. Do not serve requests without an Engine. */
   constructor(options: Options) {
     this.options = options;
     this.schema = parseSchema(options.schema);
     this.events = parseEventSchema(options.eventSchema ?? DEFAULT_EVENT_SCHEMA);
+    const declared: Declarations = options.providers ? parseDeclarations(options.providers.declarations) : { providers: new Map(), enums: new Map() };
     const file = parse(options.policies);
     const macros = new Map<string, Macro>();
     const library = parse(options.macros ?? DEFAULT_MACROS);
@@ -84,8 +96,18 @@ export class Engine {
       local.add(key);
       macros.set(key, m);
     }
-    this.policies = expandPolicies(file.policies, macros);
-    if (!options.unsafeSkipValidation) validate(this.policies, this.schema, this.events, options);
+    const resolved = resolveProviders(expandPolicies(file.policies, macros));
+    const names = exportEnums(this.schema, declared, resolved.sites);
+    this.policies = renameEnumLiterals(resolved.policies, names);
+    const timeoutMs = options.providers?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (!(timeoutMs > 0)) throw new DogwoodError('providers.timeoutMs must be a positive number');
+    this.providers = { decls: declared, names, sites: resolved.sites, implementations: loadImplementations(options.providers, declared), timeoutMs, mode: options.providers?.evaluation ?? 'all' };
+    if (!options.unsafeSkipValidation) {
+      this.warnings = validateProviders(this.policies, this.providers, this.schema);
+      validate(this.policies, this.schema, this.events, options);
+    }
+    // Checked last, so a policy set is refused for what is wrong with it before for what is not wired up.
+    requireImplementations(this.providers);
 
     const decls = [...this.events.kinds.values()];
     const same = (a: Pin, b: Pin) => JSON.stringify(a) === JSON.stringify(b);
@@ -188,14 +210,10 @@ export class Engine {
   }
 
   /**
-   * Observe one event, in the order observed. Decision kinds get a verdict.
-   *
-   * A denied request is still recorded: history records attempts. An event
-   * that does not conform is not recorded and `reason` says why; for a
-   * history-only event that is the caller's signal that a fact was lost.
-   * Synchronous, so decisions and appends cannot interleave in one process.
+   * Check an event and append it to history. Returns the outcome, unless the
+   * event is a recorded decision event, whose verdict is still to be reached.
    */
-  process(ev: Event): Outcome {
+  private admit(ev: Event): Outcome | undefined {
     const decl = this.events.kinds.get(ev.kind);
     const reject = (reason: string): Outcome =>
       !decl || decl.decision ? { recorded: false, reason, decision: { allowed: false, rules: [], errors: [reason] } } : { recorded: false, reason };
@@ -212,28 +230,123 @@ export class Engine {
     }
     if (this.history.length >= (this.options.historyLimit ?? 100_000)) return reject('history is full');
     this.history.push(structuredClone(ev));
-    if (!decl.decision) return { recorded: true };
+    return decl.decision ? undefined : { recorded: true };
+  }
+
+  /**
+   * Observe one event, in the order observed. Decision kinds get a verdict.
+   *
+   * A denied request is still recorded: history records attempts. An event
+   * that does not conform is not recorded and `reason` says why; for a
+   * history-only event that is the caller's signal that a fact was lost.
+   * Synchronous, so decisions and appends cannot interleave in one process.
+   *
+   * Every information provider the decision asks must answer synchronously:
+   * one that returns a promise is a failed provider here (a deny with a
+   * reason). Use `processAsync` for those.
+   */
+  process(ev: Event): Outcome {
+    const early = this.admit(ev);
+    if (early) return early;
     try {
-      return { recorded: true, decision: this.decide(ev) };
+      return { recorded: true, decision: this.decide(ev, this.visible(ev), this.run(ev, false)) };
     } catch (e) {
       return { recorded: true, decision: { allowed: false, rules: [], errors: [e instanceof Error ? e.message : String(e)] } };
     }
   }
 
-  private decide(ev: Event): Decision {
-    const env = requestEnv(ev);
-    // Under a pin shared by every event kind, a request sees only its own key's history.
+  /**
+   * `process` for policy sets whose providers are asynchronous. Calls are
+   * serialized: each event is appended and decided before the next one is
+   * looked at, so history has the order of the calls. Never rejects.
+   *
+   * The event is appended once, then the decision is evaluated against the
+   * history as it stood at that moment. When evaluation needs a provider
+   * result that is not in yet, it stops, waits for that call (up to its time
+   * budget) and starts over with every result so far kept, so no provider is
+   * asked twice and Cedar's evaluation order is exactly that of `process`.
+   *
+   * `process` itself never waits. Called while `processAsync` calls are
+   * outstanding, it is recorded after the one being decided and before those
+   * still queued behind it; send every event through `processAsync` when the
+   * order of the calls must be the order of history.
+   */
+  processAsync(ev: Event): Promise<Outcome> {
+    return this.serialize(async () => {
+      try {
+        const early = this.admit(ev);
+        if (early) return early;
+        let history = this.visible(ev);
+        const run = this.run(ev, true);
+        for (;;) {
+          try {
+            return { recorded: true, decision: this.decide(ev, history, run) };
+          } catch (e) {
+            if (!(e instanceof ProviderSuspend)) throw e;
+            // History may grow or be trimmed while waiting; keep deciding against what it was on arrival.
+            if (history === this.history) history = history.slice();
+            await e.pending;
+          }
+        }
+      } catch (e) {
+        return { recorded: true, decision: { allowed: false, rules: [], errors: [e instanceof Error ? e.message : String(e)] } };
+      }
+    });
+  }
+
+  /**
+   * Run `task` after every task queued before it. One queue for the engine;
+   * this is the seam for ordering per partition key instead.
+   */
+  private serialize<T>(task: () => Promise<T>): Promise<T> {
+    // With nothing outstanding the task starts now, so its event is in history when this returns.
+    const next = this.inFlight === 0 ? task() : this.queue.then(task);
+    this.inFlight++;
+    this.queue = next.then(() => undefined, () => undefined).finally(() => { this.inFlight--; });
+    return next;
+  }
+
+  /** The history a decision on `ev` may see. Under a pin shared by every event kind, only its own key's. */
+  private visible(ev: Event): readonly Event[] {
+    if (!this.partition.length) return this.history;
     const key = (e: Event) => this.partition.map((pin) => field(e, pin.path));
     const mine = key(ev);
-    const visible = this.partition.length
-      ? this.history.filter((h) => key(h).every((v, i) => v !== undefined && mine[i] !== undefined && equals(v, mine[i]!)))
-      : this.history;
+    return this.history.filter((h) => key(h).every((v, i) => v !== undefined && mine[i] !== undefined && equals(v, mine[i]!)));
+  }
+
+  /** The provider results of one decision, when the policy set calls providers at all. */
+  private run(ev: Event, mayWait: boolean): ProviderRun | undefined {
+    return this.providers.sites.length ? new ProviderRun(this.providers, ev, mayWait) : undefined;
+  }
+
+  /**
+   * The verdict for `ev`, the last event of `visible`. A pure function of its
+   * arguments: it may be evaluated again once more provider results are in
+   * (it throws `ProviderSuspend` while one it needs is pending).
+   */
+  private decide(ev: Event, visible: readonly Event[], run: ProviderRun | undefined): Decision {
+    if (run) {
+      run.failures = [];
+      if (this.providers.mode === 'all') {
+        const failure = run.all();
+        if (failure !== undefined) return { allowed: false, rules: [], errors: [failure] };
+      }
+    }
+    const env = requestEnv(ev);
     const monitor = new Monitor(visible, this.options.stepBudget);
     const entities: Map<string, EntityData> = ev.entities;
     const parents = (id: string) => this.schema.actions.get(id)?.parents ?? (entities.get(id)?.parents ?? []).map(uid);
-    const cx: Ctx = { event: ev, entities, parents, temporal: (e: Extract<Expr, { t: 'temporal' }>) => monitor.holds(visible.length - 1, env, e.cond) };
-
-    return authorize(this.policies, cx, this.options.onPolicyError === 'skip');
+    const cx: Ctx = {
+      event: ev, entities, parents,
+      temporal: (e: Extract<Expr, { t: 'temporal' }>) => monitor.holds(visible.length - 1, env, e.cond),
+      ...(run ? { provider: (call) => run.value(call) } : {}),
+    };
+    const decision = authorize(this.policies, cx, this.options.onPolicyError === 'skip');
+    // A failed provider that evaluation reached denies, whatever `onPolicyError` says about other errors.
+    // Its failure is reported as it is when every call runs, ahead of what else went wrong.
+    if (!run?.failures.length) return decision;
+    const failures = run.failures;
+    return { allowed: false, rules: [], errors: [...failures, ...decision.errors.filter((e) => !failures.some((f) => e.endsWith(f)))] };
   }
 }
 
@@ -260,6 +373,7 @@ export function authorize(policies: Policy[], cx: Ctx, skipErrors: boolean): Dec
         }
         (p.effect === 'permit' ? permits : forbids).push(i);
       } catch (e) {
+        if (e instanceof ProviderSuspend) throw e;
         errors.push(`policy ${i}: ${e instanceof Error ? e.message : String(e)}`);
       }
     });

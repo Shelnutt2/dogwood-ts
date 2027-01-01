@@ -12,6 +12,8 @@ export type Value =
 
 export const long = (v: bigint): Value => ({ k: 'long', v });
 export const entity = (type: string, id: string): Value => ({ k: 'entity', type, id });
+/** A Cedar decimal from its text, e.g. `decimal("0.25")`: digits, a point, one to four digits. */
+export const decimal = (text: string): { k: 'decimal'; v: bigint } => extension('decimal', text) as { k: 'decimal'; v: bigint };
 export const uid = (e: { type: string; id: string }): string => `${e.type}::${JSON.stringify(e.id)}`;
 export const kindOf = (v: Value): string => (typeof v === 'object' ? v.k : typeof v);
 

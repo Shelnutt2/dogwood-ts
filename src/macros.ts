@@ -148,7 +148,9 @@ export function expandPolicies(policies: Policy[], macros: Map<string, Macro>): 
       case 'set': return { t: 'set', items: e.items.map(go) };
       case 'record': return { t: 'record', fields: e.fields.map(([k, v]) => [k, go(v)]) };
       case 'method': return { ...e, e: go(e.e), args: e.args.map(go) };
-      case 'ext': return { ...e, args: e.args.map(go) };
+      case 'ext':
+      case 'pcall': return { ...e, args: e.args.map(go) };
+      case 'provider': return e;
     }
   }
   return policies.map((p) => ({ ...p, conditions: p.conditions.map((x) => ({ unless: x.unless, expr: expr(x.expr, new Map(), 0) })) }));

@@ -18,7 +18,24 @@ export type Expr =
   | { t: 'call'; name: string; args: Expr[] }
   /** An extension constructor whose argument is not a valid literal; evaluated (and may fail) at run time, as in Cedar. */
   | { t: 'ext'; name: string; args: Expr[] }
+  /** `Ns::Fn(args)` as parsed: an information-provider call whose arguments are still expressions. */
+  | { t: 'pcall'; name: string; args: Expr[] }
+  /** A provider call with its output-method chain, after `resolveProviders` (see providers.ts). */
+  | { t: 'provider'; call: ProviderCall }
   | { t: 'temporal'; cond: Cond };
+
+/** A provider argument: read off the request before Cedar runs, so only these forms are allowed. */
+export type ProviderArgExpr =
+  | { a: 'path'; root: 'context' | 'principal' | 'resource'; path: string[] }
+  | { a: 'lit'; v: Value }
+  | { a: 'set'; items: ProviderArgExpr[] };
+export interface ProviderCall {
+  /** The declared name, e.g. `Strings::Matches`. */
+  name: string;
+  args: ProviderArgExpr[];
+  /** Output methods applied to the provider's value, in call order. */
+  methods: { name: string; args: ProviderArgExpr[] }[];
+}
 
 export type Window = { seconds: number } | { param: string };
 export type Binder = { name: string; sigil?: '?' | '$'; type: string };
