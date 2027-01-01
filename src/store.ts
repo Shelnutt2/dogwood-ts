@@ -16,6 +16,7 @@
 import type { Decision } from './engine.ts';
 import { DogwoodError } from './lexer.ts';
 import { own } from './own.ts';
+import { asUnreadable } from './snapshot.ts';
 import type { Event } from './trace.ts';
 import type { Value } from './values.ts';
 
@@ -34,7 +35,7 @@ export interface HistoryWindow {
  * A known hole in one key's history: a history-only event of that key was
  * refused, so a fact that policies may depend on is missing. While a key has
  * an open gap, an engine with `onHistoryGap: 'deny'` (the default) denies
- * every decision on it. See docs/stores.md, "Gaps".
+ * every decision on it. See docs/stores.md, "History gaps".
  */
 export interface HistoryGap {
   /** The partition key (`partitionKey`, `Engine.keyOf`). */
@@ -254,6 +255,8 @@ export function partitionKey(values: readonly (Value | undefined)[]): string {
 
 function cloneValue(v: Value): Value {
   if (typeof v !== 'object' || v === null) return v;
+  // Unreadable text (see `snapshot.ts`) is frozen: it can be shared.
+  if (asUnreadable(v)) return v;
   if (v.k === 'set') return { k: 'set', items: v.items.map(cloneValue) };
   if (v.k === 'record') return { k: 'record', fields: cloneFields(v.fields) };
   return { ...v }; // every other kind is flat
@@ -298,6 +301,8 @@ export function estimateBytes(ev: Event): number {
   const value = (v: Value): void => {
     if (typeof v === 'string') { values++; chars += v.length; return; }
     if (typeof v !== 'object' || v === null) { values++; return; }
+    const unreadable = asUnreadable(v);
+    if (unreadable) { values++; chars += unreadable.text.length; return; }
     if (v.k === 'entity') { values += 4; chars += v.type.length + v.id.length; }
     else if (v.k === 'set') { values++; for (const x of v.items) value(x); }
     else if (v.k === 'record') { values++; fields(v.fields); }

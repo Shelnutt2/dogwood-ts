@@ -338,8 +338,10 @@ export class PostgresStore implements AsyncHistoryStore {
     const onError = (): void => { state.destroy = true; };
     client.on?.('error', onError);
     try { return await use(client, state); } finally {
-      client.removeListener?.('error', onError);
-      client.release(state.destroy);
+      // Giving the connection back is housekeeping. If it throws, what `use` did is still what happened: a
+      // commit that was confirmed stays confirmed, and an error from `use` is not replaced by this one.
+      try { client.removeListener?.('error', onError); } catch { /* the pool's business */ }
+      try { client.release(state.destroy); } catch { /* the pool's business */ }
     }
   }
   private query(sql: string, values: unknown[]): Promise<PgResult> {

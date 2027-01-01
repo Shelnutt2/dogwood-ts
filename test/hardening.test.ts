@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { isIn, MAX_HIERARCHY_STEPS } from '../src/cedar.ts';
 import { authorize } from '../src/engine.ts';
 import { CedarEvaluationError, DogwoodError, Engine, EngineLimitError, MemoryStore, estimateBytes, long, parseTraceLine, type Event, type HistoryGap, type Options, type Outcome, type Value } from '../src/index.ts';
+import { decodeEvent, encodeEvent } from '../src/codec.ts';
 import { KeyedQueue } from '../src/keyed-queue.ts';
 import { MAX_EXPANSION_NODES } from '../src/macros.ts';
 import { parse } from '../src/parser.ts';
@@ -144,6 +145,55 @@ forbid (principal == Ops::Agent::"5", action, resource);`, schema, eventSchema: 
   assert.throws(() => long(5 as unknown as bigint), /a Long is built from a bigint/);
   assert.throws(() => long(2n ** 63n), /64-bit/);
   assert.deepEqual(long(-(2n ** 63n)), { k: 'long', v: -(2n ** 63n) });
+});
+
+// ---------------------------------------------------------------- G-09: text that is not a value
+
+test('G-09: unreadable text in a logged field refuses the event; in the context or in entity data it denies the request, which is recorded', () => {
+  const s = `namespace App { entity User = { score?: decimal }; entity Doc;
+ action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { d?: decimal, open?: Set<decimal> } } };
+ action "Write" appliesTo { principal: [User], resource: [Doc], context: { input: { d?: decimal } } }; }`;
+  const p = `permit (principal, action, resource);
+forbid (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };`;
+  const line = (ts: number, action: string, context: string, logged = '{ }', entities = '') =>
+    parseTraceLine(`@${ts} scope(principal: App::User::"alice", resource: App::Doc::"d1") ${entities}request_context(input: ${context}) App::Action::"${action}"::request(input: ${logged}, callerPrincipal: App::User::"alice", callerResource: App::Doc::"d1", requestId: "r", sessionId: "s")`);
+  const run = (first: Event) => {
+    const store = new MemoryStore();
+    const e = new Engine({ policies: p, schema: s, store });
+    return { first: e.process(first), write: e.process(line(10, 'Write', '{ }')).decision!, stored: store.size };
+  };
+  // The trace reader keeps the text, as the reference does.
+  const kept = line(0, 'Read', '{ d: 1.50000 }').context.get('input') as Extract<Value, { k: 'record' }>;
+  assert.ok(kept.fields.get('d') instanceof UnreadableValue);
+  // In the context: the request is denied for what it holds, it is history, and the forbid on the Write fires (rule 1).
+  const inContext = run(line(0, 'Read', '{ d: 1.50000 }'));
+  assert.deepEqual(inContext.first, { recorded: true, decision: { allowed: false, rules: [], errors: ['nonconforming request: the context of `App::Action::"Read"`: `input.d` is the text `1.50000`, which is not a `decimal` Cedar accepts'] } });
+  assert.deepEqual([inContext.write, inContext.stored], [{ allowed: false, rules: [1], errors: [] }, 2]);
+  // In entity data, of any entity: the same.
+  for (const who of ['App::User::"alice"', 'App::User::"bob"', 'App::Nope::"x"']) {
+    const inEntity = run(line(0, 'Read', '{ }', '{ }', `entities(${who}: { score: ip("999.0.0.1") }) `));
+    assert.deepEqual(inEntity.first.decision!.errors, [`entity attribute: in attribute \`score\` of \`${who}\`: error while evaluating \`ipaddr\` extension function: \`ip("999.0.0.1")\` is not a \`ipaddr\` Cedar accepts`]);
+    assert.deepEqual([inEntity.first.recorded, inEntity.write.rules], [true, [1]]);
+  }
+  // In a logged field: the event does not conform to the event schema and is not history; the Write is allowed, as in the reference.
+  const inLogged = run(line(0, 'Read', '{ }', '{ d: 1.50000 }'));
+  assert.deepEqual(inLogged.first, { recorded: false, reason: 'the text `1.50000` is not a `decimal` Cedar accepts', decision: { allowed: false, rules: [], errors: ['nonconforming decision event: the text `1.50000` is not a `decimal` Cedar accepts'] } });
+  assert.deepEqual([inLogged.write, inLogged.stored], [{ allowed: true, rules: [0], errors: [] }, 1]);
+  // No policy is ever evaluated over unreadable text, wherever a type would not have been looked at.
+  const permissive = new Engine({ policies: 'permit (principal, action, resource) when { context.input has open };', schema: s });
+  const hidden = line(0, 'Read', '{ open: [1.50000] }');
+  assert.match(permissive.process(hidden).decision!.errors[0]!, /`input\.open\.\[0\]` is the text `1\.50000`, which is not a `decimal` Cedar accepts/);
+  // A caller cannot pass off its own object as one, and the copy kept is the engine's own.
+  const forged = line(0, 'Read', '{ }');
+  (forged.context.get('input') as Extract<Value, { k: 'record' }>).fields.set('d', Object.create(UnreadableValue.prototype, { type: { get: () => 'decimal' }, text: { value: 'x' } }) as Value);
+  assert.match(permissive.process(forged).reason!, /`type` is an accessor property/);
+  // The stored form keeps it: an event round-trips exactly, and the size estimate counts it.
+  const ev = line(0, 'Read', '{ d: 1.50000 }', '{ }', 'entities(App::User::"alice": { score: datetime("yesterday") }) ');
+  const back = decodeEvent(encodeEvent(ev), 0);
+  assert.deepStrictEqual({ ...back }, ev);
+  assert.equal(encodeEvent(back), encodeEvent(ev));
+  assert.equal(snapshot(readEvent(ev)).bytes, estimateBytes(ev));
+  assert.throws(() => decodeEvent(encodeEvent(ev).replace('"x","decimal"', '"x","float"'), 0), /unreadable text of no known type/);
 });
 
 // ---------------------------------------------------------------- G-03: what `skip` may skip

@@ -21,6 +21,7 @@ test('the reference and this implementation decide the recorded fail-closed and 
     'time: a response stamped one second behind its own key\'s last event',
     'trace: ts 2^53',
     'trace: ts 2^53+1',
+    'unreadable: a response that logs unreadable text is refused',
   ]);
 });
 

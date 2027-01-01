@@ -51,10 +51,17 @@ const refuse = (why: string): never => { throw new EventRefused(why); };
 /**
  * What the trace reader returns for text that reads as a decimal, or as a
  * call of `decimal`, `datetime`, `duration` or `ip`, but is not a value Cedar
- * accepts (`1.50000`, `datetime("yesterday")`). The reference keeps such text
- * and refuses the event that logs it; so does the boundary here, with the
- * same words. It is not a `Value`: nothing can be compared with it, and an
- * event that holds one anywhere is refused.
+ * accepts (`1.50000`, `datetime("yesterday")`). The reference keeps such
+ * text, and so does an event here. Where it is decides what happens, as in
+ * the reference:
+ *
+ * - in a logged field, the event does not conform to the event schema and is
+ *   refused at the boundary (it never enters history);
+ * - in the request context or in supplied entity data, the event enters
+ *   history like any other and the decision on it fails closed
+ *   (`request-conformance.ts`), so a later decision sees the attempt.
+ *
+ * It is not a `Value`: no policy is ever evaluated over one.
  */
 export class UnreadableValue {
   readonly k = 'unreadable';
@@ -69,8 +76,13 @@ export class UnreadableValue {
   }
 }
 
+/** `v` as unreadable text, if that is what it is. (It is not a `Value`, so the type system needs telling.) */
+export const asUnreadable = (v: unknown): UnreadableValue | null => (v instanceof UnreadableValue ? v : null);
+
 /** Running totals for one event. */
 interface Tally { values: number; chars: number }
+
+const UNREADABLE_TYPES: readonly unknown[] = ['decimal', 'datetime', 'duration', 'ipaddr'];
 
 function countValue(t: Tally, n = 1): void {
   t.values += n;
@@ -118,14 +130,23 @@ function bigintOf(v: unknown, kind: string): bigint {
   return v;
 }
 
-function valueOf(x: unknown, depth: number, t: Tally): Value {
+/**
+ * A detached copy of a value. `keep` says what to do with unreadable text
+ * (`UnreadableValue`): refuse the event (in a logged field) or carry a fresh
+ * copy of it along (in the request context and in entity data), for the
+ * decision to fail closed on.
+ */
+function valueOf(x: unknown, depth: number, t: Tally, keep: boolean): Value {
   if (typeof x === 'boolean') { countValue(t); return x; }
   if (typeof x === 'string') { countValue(t); return countString(t, x); }
   if (typeof x !== 'object' || x === null) return refuse(`not a value: a ${x === null ? 'null' : typeof x}`);
   if (x instanceof UnreadableValue) {
-    const text = prop(x, 'text', 'value'), type = prop(x, 'type', 'value');
-    const shown = typeof text === 'string' ? text : '';
-    return refuse(type === 'decimal' ? `the text \`${shown}\` is not a \`decimal\` Cedar accepts` : `\`${shown}\` is not a \`${typeof type === 'string' ? type : 'value'}\` Cedar accepts`);
+    const text = prop(x, 'text', 'a value'), type = prop(x, 'type', 'a value');
+    if (typeof text !== 'string' || !UNREADABLE_TYPES.includes(type)) return refuse('not a value: unreadable text of no known type');
+    if (!keep) return refuse(type === 'decimal' ? `the text \`${text}\` is not a \`decimal\` Cedar accepts` : `\`${text}\` is not a \`${type as string}\` Cedar accepts`);
+    countValue(t);
+    countString(t, text);
+    return new UnreadableValue(type as UnreadableValue['type'], text) as unknown as Value;
   }
   if (depth > MAX_VALUE_DEPTH) throw new EventRefused(`event value nested deeper than the limit of ${MAX_VALUE_DEPTH} (or is cyclic)`, true);
   const o = plain(x, 'a value');
@@ -158,23 +179,23 @@ function valueOf(x: unknown, depth: number, t: Tally): Value {
       countValue(t, 1 + n);
       const out: Value[] = new Array<Value>(n);
       t.values -= n; // each item counts itself below; the line above only fails early on a huge set
-      for (let i = 0; i < n; i++) out[i] = valueOf(items[i], depth + 1, t);
+      for (let i = 0; i < n; i++) out[i] = valueOf(items[i], depth + 1, t, keep);
       return { k, items: out };
     }
     case 'record':
       countValue(t);
-      return { k, fields: fieldsOf(prop(o, 'fields', 'a value'), 'a record\'s fields', depth + 1, t) };
+      return { k, fields: fieldsOf(prop(o, 'fields', 'a value'), 'a record\'s fields', depth + 1, t, keep) };
     default:
       return refuse('not a value: an object of an unknown kind');
   }
 }
 
-function fieldsOf(m: unknown, what: string, depth: number, t: Tally): Map<string, Value> {
+function fieldsOf(m: unknown, what: string, depth: number, t: Tally, keep: boolean): Map<string, Value> {
   const out = new Map<string, Value>();
   entries(m, what, (v, key) => {
     if (typeof key !== 'string') return refuse(`${what} has a key that is not a string`);
     countString(t, key);
-    out.set(key, valueOf(v, depth, t));
+    out.set(key, valueOf(v, depth, t, keep));
   });
   return out;
 }
@@ -193,8 +214,8 @@ function entitiesOf(m: unknown, t: Tally): Map<string, EntityData> {
     for (let i = 0; i < parents.length; i++) up[i] = uidOf(parents[i], 'an entity\'s parent', t);
     const tags = prop(o, 'tags', 'an entity');
     // No prototype: `tags` of an entity that has none is undefined, never inherited.
-    const data: EntityData = { __proto__: null, attrs: fieldsOf(prop(o, 'attrs', 'an entity'), 'an entity\'s attrs', 0, t), parents: up } as unknown as EntityData;
-    if (tags !== undefined) { countValue(t); data.tags = fieldsOf(tags, 'an entity\'s tags', 0, t); }
+    const data: EntityData = { __proto__: null, attrs: fieldsOf(prop(o, 'attrs', 'an entity'), 'an entity\'s attrs', 0, t, true), parents: up } as unknown as EntityData;
+    if (tags !== undefined) { countValue(t); data.tags = fieldsOf(tags, 'an entity\'s tags', 0, t, true); }
     out.set(id, data);
   });
   return out;
@@ -278,8 +299,9 @@ export function snapshot(raw: RawEvent, ts: number = raw.ts): Snapshot {
     ns: raw.ns,
     action: raw.action,
     kind: raw.kind,
-    logged: fieldsOf(raw.logged, 'logged', 0, t),
-    context: fieldsOf(raw.context, 'context', 0, t),
+    // Unreadable text in a logged field refuses the event; in the context or in entity data it is the decision's to refuse.
+    logged: fieldsOf(raw.logged, 'logged', 0, t, false),
+    context: fieldsOf(raw.context, 'context', 0, t, true),
     entities: entitiesOf(raw.entities, t),
   } as unknown as Event;
   return { event, bytes: estimate(t) };
@@ -305,7 +327,7 @@ export function valueAt(rawMap: unknown, path: readonly string[]): Value | undef
       at = mapGet.call(at as Map<unknown, unknown>, path[i]);
       if (at === undefined) return undefined;
     }
-    return path.length ? valueOf(at, 0, { values: 0, chars: 0 }) : undefined;
+    return path.length ? valueOf(at, 0, { values: 0, chars: 0 }, false) : undefined;
   } catch {
     return undefined;
   }

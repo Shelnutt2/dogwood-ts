@@ -385,7 +385,65 @@ const SPELLED: Case[] = SPELLINGS.map(([what, text]) => ({
     : {}),
 }));
 
-export const CASES: Case[] = [...FAIL_CLOSED, ...NAMES, ...TIME, ...SPELLED];
+// ---------------------------------------------------------------- text that is not a value Cedar accepts
+
+const UNREAD = `namespace App { entity Team; entity User in [Team] = { score?: decimal, ip?: ipaddr, name?: String, nest?: { d?: decimal }, ds?: Set<decimal> } tags decimal; entity Doc;
+ action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { d?: decimal, a?: ipaddr, t?: datetime, u?: duration, s?: String, n?: Long, ds?: Set<decimal>, r?: { d?: decimal } } } };
+ action "Write" appliesTo { principal: [User], resource: [Doc], context: { input: { d?: decimal } } };
+}`;
+/** Rule 1 denies a Write once a Read request is in history, rule 2 once a Read response is: the Write shows whether the event before it was recorded. */
+const UNREAD_POLICIES = `permit (principal, action, resource);
+forbid (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };
+forbid (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::response{} };`;
+const read = (context: string, logged = '{ }', entities = '', kind = 'request') =>
+  `@0 scope(principal: App::User::"alice", resource: App::Doc::"d1") ${entities ? `entities(${entities}) ` : ''}request_context(input: ${context}) App::Action::"Read"::${kind}(input: ${logged}, callerPrincipal: App::User::"alice", callerResource: App::Doc::"d1", requestId: "r0")`;
+const thenWrite = '@10 scope(principal: App::User::"alice", resource: App::Doc::"d1") request_context(input: { }) App::Action::"Write"::request(input: { }, callerPrincipal: App::User::"alice", callerResource: App::Doc::"d1", requestId: "r10")';
+const alice = (attrs: string, who = 'App::User::"alice"') => `${who}: ${attrs}`;
+const unreadable = (what: string, first: string, differsByDesign?: Case['differsByDesign']): Case =>
+  ({ name: `unreadable: ${what}`, schema: UNREAD, policies: UNREAD_POLICIES, trace: [first, thenWrite], ...(differsByDesign ? { differsByDesign } : {}) });
+/**
+ * Where the text is decides what happens. In a logged field the event does
+ * not conform and is not recorded; in the request context or in entity data
+ * the request is denied and recorded, so the Write after it is denied by
+ * rule 1. A history-only event is recorded with whatever context it carries.
+ */
+const UNREADABLE: Case[] = [
+  unreadable('control, a decimal Cedar accepts', read('{ d: 1.5 }', '{ d: 1.5 }')),
+  unreadable('context only, d 1.50000', read('{ d: 1.50000 }')),
+  unreadable('context only, d decimal("x")', read('{ d: decimal("x") }')),
+  unreadable('context only, d beyond the range of a decimal', read('{ d: 922337203685477.5808 }')),
+  unreadable('context only, a ip("999.0.0.1")', read('{ a: ip("999.0.0.1") }')),
+  unreadable('context only, t datetime("yesterday")', read('{ t: datetime("yesterday") }')),
+  unreadable('context only, u duration("x")', read('{ u: duration("x") }')),
+  unreadable('context only, in a set', read('{ ds: [1.5, 1.50000] }')),
+  unreadable('context only, in a nested record', read('{ r: { d: 1.50000 } }')),
+  unreadable('context only, where a String is declared', read('{ s: 1.50000 }')),
+  unreadable('context only, an ip where a Long is declared', read('{ n: ip("999.0.0.1") }')),
+  unreadable('context only, in an attribute the action does not declare', read('{ zzz: 1.50000 }')),
+  unreadable('logged only', read('{ }', '{ d: 1.50000 }')),
+  unreadable('logged and context', read('{ d: 1.50000 }', '{ d: 1.50000 }')),
+  unreadable('entity attribute, score 1.50000', read('{ }', '{ }', alice('{ score: 1.50000 }'))),
+  unreadable('entity attribute, score decimal("x")', read('{ }', '{ }', alice('{ score: decimal("x") }'))),
+  unreadable('entity attribute, score beyond the range of a decimal', read('{ }', '{ }', alice('{ score: 922337203685477.5808 }'))),
+  unreadable('entity attribute, ip("999.0.0.1")', read('{ }', '{ }', alice('{ ip: ip("999.0.0.1") }'))),
+  unreadable('entity attribute, datetime("yesterday")', read('{ }', '{ }', alice('{ score: datetime("yesterday") }'))),
+  unreadable('entity attribute, duration("x")', read('{ }', '{ }', alice('{ score: duration("x") }'))),
+  unreadable('entity attribute, where a String is declared', read('{ }', '{ }', alice('{ name: 1.50000 }'))),
+  unreadable('entity attribute, in a nested record', read('{ }', '{ }', alice('{ nest: { d: 1.50000 } }'))),
+  unreadable('entity attribute, in a set', read('{ }', '{ }', alice('{ ds: [1.50000] }'))),
+  unreadable('entity attribute the type does not declare', read('{ }', '{ }', alice('{ zzz: 1.50000 }'))),
+  unreadable('entity attribute of an entity the request does not name', read('{ }', '{ }', alice('{ score: 1.50000 }', 'App::User::"bob"'))),
+  unreadable('entity attribute of an entity of no declared type', read('{ }', '{ }', alice('{ score: 1.50000 }', 'App::Nope::"x"'))),
+  unreadable('context and entity attribute: the context is reported', read('{ d: 1.50000 }', '{ }', alice('{ score: 1.50000 }'))),
+  unreadable('a response with unreadable context is history all the same', read('{ d: 1.50000 }', '{ }', '', 'response')),
+  unreadable('a response with an unreadable entity attribute is history all the same', read('{ }', '{ }', alice('{ score: 1.50000 }'), 'response')),
+  unreadable('a response that logs unreadable text is refused', read('{ }', '{ d: 1.50000 }', '', 'response'), {
+    output: '@10 (time point 0): DENY\n    error: the history of this partition key has a gap: a history event was refused at 0 (the text `1.50000` is not a `decimal` Cedar accepts); decisions on the key are denied until the gap is acknowledged (acknowledgeGap)',
+    why: 'The reference refuses the response (`REJECTED, not ingested`) and allows the Write after it. Here the refused response leaves a gap on its key and the Write is denied for the gap. With `onHistoryGap: \'report\'` the Write would be allowed, as in the reference.',
+  }),
+];
+
+export const CASES: Case[] = [...FAIL_CLOSED, ...NAMES, ...TIME, ...SPELLED, ...UNREADABLE];
 
 // ---------------------------------------------------------------- running and comparing
 
@@ -413,13 +471,17 @@ export function ours(c: Case): string {
  * reference lists them in no fixed order), and for a fail-closed decision the
  * check that failed it. The sentence after `nonconforming decision event:` is
  * the reference's own wording of a check this implementation words itself,
- * and is left out; every other error is compared in full. A case that does
- * not load on either side is compared as that alone.
+ * and is left out. So is the sentence after `error while evaluating ...
+ * extension function:`, which in the reference is Cedar's own account of why
+ * a text is not a value of an extension type. Every other error is compared
+ * in full. A case that does not load on either side is compared as that
+ * alone.
  */
 export const comparable = (output: string): string => (/(^|\n)FAILED:/.test(output) ? 'FAILED: the policy set, the schema or the trace does not load' : output.split('\n').map((l) => l.trimEnd()
   .replace(/\[rules: ([\d, ]+)\]$/, (_, list: string) => `[rules: ${list.split(', ').map(Number).sort((a, b) => a - b).join(', ')}]`)
   // The reference lists the types an action applies to in no fixed order.
   .replace(/\(it applies to (`[^)]*`)\)$/, (_, list: string) => `(it applies to ${list.split(', ').sort().join(', ')})`)
+  .replace(/^(\s+error: entity attribute: in attribute `[^`]*` of .*: error while evaluating `[a-z]+` extension function): .*$/, '$1: (reason)')
   .replace(/^(\s+error: nonconforming decision event): .*$/, '$1: (reason)')).join('\n'));
 
 const FIXTURE = join(import.meta.dirname, 'fixtures/replay-reference.json');

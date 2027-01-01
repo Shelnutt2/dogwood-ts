@@ -21,6 +21,7 @@
 import type { Attr, Ty } from './cedar-schema.ts';
 import { escapeDebug, joinPath } from './providers.ts';
 import type { Schema } from './schema.ts';
+import { asUnreadable, type UnreadableValue } from './snapshot.ts';
 import type { EntityData, EntityUid, Event } from './trace.ts';
 import { isHoistedName } from './typecheck.ts';
 import { uid, type Value } from './values.ts';
@@ -69,11 +70,41 @@ function validEntity(schema: Schema, e: EntityUid): boolean {
   return schema.actions.has(uid(e));
 }
 
+/**
+ * Text that is not a value Cedar accepts (`UnreadableValue`), if `v` is or
+ * holds any. The trace reader keeps such text where a request's context or
+ * an entity's data had it; the reference keeps it too, records the event and
+ * fails the decision closed. Nothing below lets one past: a value is either
+ * checked against a type (and unreadable text is an instance of none) or
+ * searched with this.
+ */
+function unreadableIn(v: Value): UnreadableValue | null {
+  if (typeof v !== 'object' || v === null) return null;
+  const unreadable = asUnreadable(v);
+  if (unreadable) return unreadable;
+  if (v.k === 'set') { for (const x of v.items) { const u = unreadableIn(x); if (u) return u; } }
+  else if (v.k === 'record') { for (const x of v.fields.values()) { const u = unreadableIn(x); if (u) return u; } }
+  return null;
+}
+/** As the reference quotes it: a decimal by its text, any other by the call that was written. */
+const quoted = (u: UnreadableValue, decimal: string): string => (u.type === 'decimal' ? `${decimal} \`${u.text}\`` : `\`${u.text}\``);
+
 interface Mismatch { path: string[]; problem: string }
 /** Why `v` is not an instance of `t`, or null: the reference's `check_value` (Cedar's `instanceOfType`). */
 function checkValue(schema: Schema, v: Value, t: Ty): Mismatch | null {
   const mismatch = (): Mismatch => ({ path: [], problem: `is ${valueKind(v)}, but its declared type is \`${render(t)}\`` });
   const inside = (m: Mismatch | null, segment: string): Mismatch | null => (m ? { path: [segment, ...m.path], problem: m.problem } : null);
+  const u = asUnreadable(v);
+  if (u) {
+    return t.k === 'ext' && t.name === u.type
+      ? { path: [], problem: `is ${quoted(u, 'the text')}, which is not a \`${u.type}\` Cedar accepts` }
+      : { path: [], problem: `is ${quoted(u, 'the decimal text')}, but its declared type is \`${render(t)}\`` };
+  }
+  /** A value no type is checked against must still hold no unreadable text. */
+  const unchecked = (x: Value): Mismatch | null => {
+    const u = unreadableIn(x);
+    return u && { path: [], problem: `holds ${quoted(u, 'the text')}, which is not a \`${u.type}\` Cedar accepts` };
+  };
   switch (t.k) {
     case 'bool': return typeof v === 'boolean' ? null : mismatch();
     case 'string': return typeof v === 'string' ? null : mismatch();
@@ -82,7 +113,7 @@ function checkValue(schema: Schema, v: Value, t: Ty): Mismatch | null {
     case 'set': {
       if (typeof v !== 'object' || v.k !== 'set') return mismatch();
       for (const [i, item] of v.items.entries()) {
-        const m = t.of ? inside(checkValue(schema, item, t.of), `[${i}]`) : null;
+        const m = inside(t.of ? checkValue(schema, item, t.of) : unchecked(item), `[${i}]`);
         if (m) return m;
       }
       return null;
@@ -92,7 +123,11 @@ function checkValue(schema: Schema, v: Value, t: Ty): Mismatch | null {
       for (const [name, field] of v.fields) {
         const a = t.attrs.get(name);
         if (!a) {
-          if (t.open) continue;
+          if (t.open) {
+            const m = inside(unchecked(field), name);
+            if (m) return m;
+            continue;
+          }
           return { path: [], problem: `has the attribute \`${name}\`, which its type \`${render(t)}\` does not declare` };
         }
         const m = inside(checkValue(schema, field, a.ty), name);
@@ -125,6 +160,27 @@ export function requestNonconformance(schema: Schema, ev: Event): string | null 
   }
   const m = checkValue(schema, { k: 'record', fields: ev.context }, declared.context);
   return m && describe(m, `the context of \`${action}\``);
+}
+
+/**
+ * Before check 4: supplied entity data that holds text which is not a value
+ * Cedar accepts. The reference evaluates every supplied attribute when it
+ * builds its entity store, before it looks at the schema, and reports the
+ * first that fails as `entity attribute: in attribute ... of ...: error
+ * while evaluating ... extension function: ...`. The sentence after the last
+ * colon is Cedar's own there; here it says what the text was.
+ */
+export function unreadableEntityData(entities: ReadonlyMap<string, EntityData>): string | null {
+  for (const [id, data] of entities) {
+    for (const [what, fields] of [['attribute', data.attrs], ['tag', data.tags]] as const) {
+      if (!fields) continue;
+      for (const [name, v] of fields) {
+        const u = unreadableIn(v);
+        if (u) return `in ${what} \`${name}\` of \`${id}\`: error while evaluating \`${u.type}\` extension function: ${quoted(u, 'the text')} is not a \`${u.type}\` Cedar accepts`;
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -248,6 +304,8 @@ export function failsClosed(schema: Schema, ev: Event): string | null {
   if (!ev.resource) return 'decision event has no resource in scope';
   const request = requestNonconformance(schema, ev);
   if (request) return `nonconforming request: ${request}`;
+  const unreadable = unreadableEntityData(ev.entities);
+  if (unreadable) return `entity attribute: ${unreadable}`;
   const entities = entitiesNonconformance(schema, ev.entities);
   if (entities) return `entity conformance: ${entities}`;
   // The reference adds each leaf's value to the context under a reserved name, so a request may not supply one.

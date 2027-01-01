@@ -394,3 +394,37 @@ test('G-04: when the gap itself cannot be recorded, the outcome and onRefused sa
   assert.deepEqual((await engine.process(pay(0, 'a', 1))).decision, ALLOW);
   assert.deepEqual(await engine.gaps(), []);
 });
+
+// ---------------------------------------------------------------- G-24, G-25: what process() promises
+
+test('G-24: process does not reject, whatever is thrown at it, and a confirmed commit stays confirmed', async () => {
+  const inner = newPool(2);
+  let mode: 'ok' | 'connect' | 'statement' | 'release' = 'ok';
+  const unprintable = () => Object.create(null) as Error;
+  const pool = {
+    async connect() {
+      if (mode === 'connect') throw unprintable();
+      const client = await inner.connect();
+      return {
+        query: (text: string, values?: unknown[]) => (mode === 'statement' && /^\s*UPDATE /.test(text) ? Promise.reject(unprintable()) : client.query(text, values)),
+        release(destroy?: boolean | Error) { client.release(destroy); if (mode === 'release') throw new Error('Release called on client which has already been released to the pool'); },
+      };
+    },
+  };
+  const { engine, prefix } = await fresh({ ...options, onHistoryGap: 'report' }, { pool });
+  for (const failing of ['connect', 'statement'] as const) {
+    mode = failing;
+    // A value that `String()` cannot convert was a rejected promise; it is a refusal with a reason.
+    assert.deepEqual(await engine.process(pay(0, 'a', 1)), { recorded: false, reason: 'a thrown value that cannot be described', decision: { allowed: false, rules: [], errors: ['a thrown value that cannot be described'] } });
+    assert.deepEqual(await engine.process(approved(0, 'a')), { recorded: false, reason: 'a thrown value that cannot be described' });
+  }
+  assert.equal(await count(`${prefix}events`), 0);
+  // The pool throws when the connection is given back, after COMMIT was confirmed: the event is recorded, and the outcome says so.
+  mode = 'release';
+  const o = await engine.process(pay(0, 'a', 1));
+  assert.deepEqual([o.recorded, o.decision, o.seq], [true, ALLOW, 1]);
+  assert.equal(await count(`${prefix}events`), 1);
+  mode = 'ok';
+  // Not an event at all: a refusal, not a TypeError.
+  for (const bad of [null, undefined, 'event']) assert.equal((await engine.process(bad as unknown as Event)).recorded, false);
+});

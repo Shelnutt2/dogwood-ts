@@ -20,6 +20,7 @@
  * slightly different event.
  */
 import { DogwoodError } from './lexer.ts';
+import { UnreadableValue, asUnreadable } from './snapshot.ts';
 import { asciiJson } from './store.ts';
 import type { EntityData, EntityUid, Event } from './trace.ts';
 import type { Value } from './values.ts';
@@ -43,6 +44,9 @@ function valueOut(v: Value, depth: number): Json {
   if (typeof v === 'boolean' || typeof v === 'string') return v;
   if (typeof v !== 'object' || v === null) return bad(`a ${v === null ? 'null' : typeof v} is not a value`);
   if (depth > MAX_DEPTH) return bad('value is nested too deeply');
+  // Text that is not a value Cedar accepts, kept where a request or an entity held it (see `snapshot.ts`).
+  const unreadable = asUnreadable(v);
+  if (unreadable) return ['x', strOut(unreadable.type, 'unreadable type'), strOut(unreadable.text, 'unreadable text')];
   switch (v.k) {
     case 'long': return ['l', bigOut(v.v, 'long')];
     case 'decimal': return ['d', bigOut(v.v, 'decimal')];
@@ -112,6 +116,12 @@ function valueIn(j: Json | undefined, depth: number): Value {
     }
     case 's': return { k: 'set', items: arrIn(arrIn(j, 'set', 2)[1], 'set items').map((x) => valueIn(x, depth + 1)) };
     case 'r': return { k: 'record', fields: fieldsIn(arrIn(j, 'record', 2)[1], depth + 1) };
+    case 'x': {
+      arrIn(j, 'unreadable text', 3);
+      const type = j[1];
+      if (type !== 'decimal' && type !== 'datetime' && type !== 'duration' && type !== 'ipaddr') return corrupt('unreadable text of no known type');
+      return new UnreadableValue(type, strIn(j[2], 'unreadable text')) as unknown as Value;
+    }
     default: return corrupt('unknown value tag');
   }
 }
