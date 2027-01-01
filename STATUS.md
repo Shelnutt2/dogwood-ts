@@ -3,7 +3,7 @@
 Maintained by the orchestrator. Every number here was produced by running the
 command next to it; anything not run is listed under "Untested".
 
-Last updated: 2027-01-01, after pull request #7 and the independent security review (build-out in progress).
+Last updated: 2027-01-01, after pull request #9 (build-out in progress).
 
 ## Conformance
 
@@ -89,18 +89,23 @@ to confirm or change (proposals, not measurements):
 | D | History store interface, in-memory store, Postgres store | merged (#7) |
 | E | Benchmark suite; incremental evaluation | suite: rebasing and re-measuring; incremental evaluation: in progress |
 | F | Differential, property and fuzz testing; depth limits | in progress |
-| G | Independent security review of CI and engine | review done; fixes in progress (I, J, E) |
+| G | Independent security review of CI and engine | review done; CI fixes merged (#9); engine fixes in progress (I, E); re-test by the reviewer to follow |
 | H | Audit of every load-time diagnostic of the reference | in progress |
-| I | Fixes for the review's engine, store and package findings | in progress |
-| J | Fixes for the review's CI and release findings | in progress |
+| I | Fixes for the review's engine, store and package findings | written; being rebased onto #9, then verified by the orchestrator |
+| J | Fixes for the review's CI and release findings | merged (#9) |
 
 ## Independent security review (workstream G)
 
 Reviewed `main` at `75e8ec8` on 2027-01-01, by an agent that wrote none of
 the code. Result: 0 critical, 1 high, 7 medium, 14 low, 3 informational. The
 full findings, with reproducers, land as `docs/security-review.md` together
-with the fixes, after the reviewer has re-tested each one. All findings are
-open on `main` today.
+with the fixes, after the reviewer has re-tested each one. On `main` today:
+G-18 to G-22 and the CI parts of G-05, G-24 and G-25 are fixed by #9 (the
+orchestrator reran its acceptance test: all nineteen of the reviewer's
+workflow-checker bypass fixtures now fail the checker, and two clean builds
+give one SHA-256); the reviewer has not re-tested them yet. G-01 to G-04 and
+G-06 to G-17 are still open. The name on npm (G-18) stays unreserved until
+Seth reserves it, and the agent-session credential (G-05) is unchanged.
 
 The orchestrator reran four reproducers: G-03, G-04 and G-07 reproduce as
 described; G-01 was run only at a small size, where the decision finished in
@@ -167,6 +172,14 @@ required.
   (`js/redos`); it was replaced before merge.
 - #7: a `postgres` job in `ci.yml`, added to the `CI passed` gate; one comment
   in `dependabot.yml`.
+- #9: `release.yml` rewritten (a second, independent `rebuild` job; `publish`
+  refuses unless both digests and the tarball agree, and ends in `npm stage
+  publish`); `ci.yml` (`tarball` and `reproducible` jobs, exact Node pins);
+  `workflow-lint.yml` (exact Node pin); `codeql.yml` (both caches off);
+  comments in `dependency-review.yml`, `CODEOWNERS` and `dependabot.yml`.
+  CodeQL flagged five warnings in two new release scripts on the first run
+  (package names encoded into URLs by single replacement); one strict name
+  check replaced them before merge. No alert was dismissed.
 
 ## Decisions made by Seth
 
@@ -195,25 +208,24 @@ required.
 
 ## Cannot be done by the orchestrator
 
-All of these need Seth's npm login and 2FA. `docs/releasing.md` is being
-rewritten by workstream J as one ordered checklist for staged publishing;
-wait for that pull request before following it.
+All of these need Seth's npm login and 2FA. `docs/releasing.md` is the
+ordered checklist (steps A1 to A4, then one section per release).
 
 - Reserve the package name and create the package on npm (a staged
   placeholder, then reject it; needs npm 11.15.0 or later locally).
+- Set "Require two-factor authentication and disallow tokens" on the
+  package, straight after reserving it.
 - Configure the trusted publisher (`Shelnutt2`, `dogwood-ts`, `release.yml`,
   environment `npm-publish`, stage-only), no more than two days before the
   first release tag.
-- After the first release, set "Require two-factor authentication and
-  disallow tokens" on the package.
 - For each release: approve the `npm-publish` environment on GitHub, then
   approve the staged version on npmjs.com.
 
 ## Untested
 
-- The release workflow has never run: the artifact hand-off, the OIDC
-  exchange, provenance, the environment gate and staged publishing are
-  unexercised.
+- The release workflow has never run: the two builds agreeing on a runner,
+  the artifact hand-off, the OIDC exchange, provenance, the environment gate
+  and staged publishing are unexercised, as is everything on npmjs.com.
 - No benchmark result is committed.
 - Incremental evaluation, differential and fuzz testing, the validator audit
   and the security fixes have not landed.
