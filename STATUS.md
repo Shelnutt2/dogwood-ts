@@ -3,7 +3,7 @@
 Maintained by the orchestrator. Every number here was produced by running the
 command next to it; anything not run is listed under "Untested".
 
-Last updated: 2027-01-01, after pull request #5 (build-out in progress).
+Last updated: 2027-01-01, after pull request #7 and the independent security review (build-out in progress).
 
 ## Conformance
 
@@ -63,8 +63,14 @@ reference CLI and are fixed on `main` (#5), each with a recorded case:
 
 ## Performance
 
-No benchmark has been run yet. Proposed latency targets, for Seth to confirm
-or change (they are proposals, not measurements):
+No benchmark result is committed on `main` yet. The benchmark suite exists on
+a branch; its agent is rebasing it onto `main`, re-measuring there and adding
+Postgres scenarios. Its first baseline was taken on the imported prototype,
+before the history stores, and has not been rerun by the orchestrator, so no
+figure from it is quoted here.
+
+The reference states no decision-latency target. Proposed targets, for Seth
+to confirm or change (proposals, not measurements):
 
 | Scenario | Proposed target |
 |---|---|
@@ -80,11 +86,54 @@ or change (they are proposals, not measurements):
 | A | Packaging, repo docs, CI security | merged (#2) |
 | B | Information providers and provider corpora | merged (#3) |
 | C | Cedar type checking, validator parity, fail-closed checks | merged (#5) |
-| D | History store interface, in-memory store, Postgres store | verified on its branch; rebasing onto #2, #3 and #5 |
-| E | Benchmark suite (baseline), then incremental evaluation | baseline in progress |
+| D | History store interface, in-memory store, Postgres store | merged (#7) |
+| E | Benchmark suite; incremental evaluation | suite: rebasing and re-measuring; incremental evaluation: in progress |
 | F | Differential, property and fuzz testing; depth limits | in progress |
-| G | Independent security review of CI and engine | not started |
+| G | Independent security review of CI and engine | review done; fixes in progress (I, J, E) |
 | H | Audit of every load-time diagnostic of the reference | in progress |
+| I | Fixes for the review's engine, store and package findings | in progress |
+| J | Fixes for the review's CI and release findings | in progress |
+
+## Independent security review (workstream G)
+
+Reviewed `main` at `75e8ec8` on 2027-01-01, by an agent that wrote none of
+the code. Result: 0 critical, 1 high, 7 medium, 14 low, 3 informational. The
+full findings, with reproducers, land as `docs/security-review.md` together
+with the fixes, after the reviewer has re-tested each one. All findings are
+open on `main` today.
+
+The orchestrator reran four reproducers: G-03, G-04 and G-07 reproduce as
+described; G-01 was run only at a small size, where the decision finished in
+0.1 s with no budget error, so the long run times are the reviewer's numbers.
+
+| | Severity | Finding | Fix owner |
+|---|---|---|---|
+| G-01 | high | The step budget does not bound a decision: work outside the window, and set comparisons, are not counted. The reviewer measured one decision at 466 s. | E |
+| G-02 | medium | `PostgresEngine.process` checks the event at call time but stores and decides what the object holds later; reusing one object gave a wrong allow and a row under another key. | I |
+| G-03 | medium | `onPolicyError: 'skip'` also skips a `forbid` when an engine limit trips, where the reference denies. | I |
+| G-04 | medium | A refused history-only event is only `recorded: false`, and the time check is global, so a later `forbid` gated on the lost fact does not fire. | I |
+| G-05 | medium | One GitHub credential can push a release tag and approve the release environment. | J, and Seth |
+| G-06 | medium | An idempotency-key replay returns a stored allow after a policy change or where a fresh decision denies. | I |
+| G-07 | medium | The in-memory history limit is global: one principal can fill it and every principal is denied until restart. | I |
+| G-08 | medium | The Postgres store has no byte bound; large events on one key exhaust the heap. | I |
+| G-09 to G-17 | low | Trace reader and value checks laxer than the reference; unbounded async queue; macro expansion not bounded; options read through the prototype chain; test-only hooks present in `dist/`; two Postgres edge cases. | I |
+| G-18 to G-22 | low | Package name not reserved; bypasses of the workflow-invariant checker (ten pass the checker, zizmor and actionlint together); the publish job trusts the build job's own digest; any ancestor of `main` can be tagged; Node floats in the publish job. | J |
+| G-23 to G-25 | informational | Depth limits incomplete (F); stale or overstated documentation. | F, I, J |
+
+Against BRIEF.md "CI security", the reviewer found 34 sub-clauses met, 3
+partly met and none unmet. The three: the tag-on-default-branch check runs
+only inside the workflow the tag itself supplies; the environment approval can
+be given by the token agent sessions hold; code-owner review is not required
+(Seth's decision).
+
+Held under attack, per the reviewer: fork pull requests cannot reach a secret,
+an OIDC token or the release; no allow without a confirmed COMMIT in 96
+Postgres fault-injection cases; SQL injection and partition-key confusion
+attempts failed; no late provider result was accepted.
+
+Not reviewed: the release workflow has never run; the npm account is not
+visible; the type checker and validator files were not read line by line;
+no real failover, PgBouncer, or PostgreSQL other than 16.
 
 ## Repository settings applied
 
@@ -116,39 +165,61 @@ required.
 - #2: every workflow, `dependabot.yml`, `CODEOWNERS`, `scripts/check-workflows.mjs`.
   CodeQL flagged one regular expression in the checker on the first run
   (`js/redos`); it was replaced before merge.
+- #7: a `postgres` job in `ci.yml`, added to the `CI passed` gate; one comment
+  in `dependabot.yml`.
+
+## Decisions made by Seth
+
+- 2027-01-01: required code-owner review on `.github/` stays off for now.
+- 2027-01-01: releases use npm staged publishing (a second approval on
+  npmjs.com with 2FA). Workstream J is making it the only release path.
+- 2027-01-01: a partition key with a known gap in its history (a refused
+  history-only event) denies every decision until the gap ages out past
+  `max_horizon` or is acknowledged, by default, with an option to fall back
+  to report-only. Workstream I is implementing it.
 
 ## Decisions for Seth
 
-1. Confirm or change the proposed latency targets above. The reference states
-   no decision-latency target; the benchmark agent is timing the reference on
-   the same workloads.
+1. Confirm or change the proposed latency targets above.
 2. Absent provider argument paths. When `context.input.note` is absent, the
    reference interpreter passes a top-level `context.note` if there is one;
    its Lean specification passes "absent". `main` follows the specification,
    which changes verdicts on some policy sets the reference accepts. BRIEF.md
    says to follow the interpreter. `REFERENCE_CONTEXT_FALLBACK` in
    `src/providers.ts` switches it.
-3. `npm publish` directly, or npm staged publishing, which adds a second
-   approval on npmjs.com that a GitHub-only compromise cannot pass. The
-   release workflow publishes directly today. See `docs/releasing.md`.
+3. The package name on npm. `dogwood-ts` is free and is the orchestrator's
+   recommendation; `@shelnutt2/dogwood-ts` is the scoped alternative.
+4. A narrower GitHub credential for agent sessions, so the token that opens
+   pull requests cannot also push release tags or approve the release
+   environment (G-05). The orchestrator has not and will not do either.
 
 ## Cannot be done by the orchestrator
 
-- Creating the `dogwood-ts` package on npm and configuring its trusted
-  publisher (needs Seth's npm login). npm only lets a trusted publisher be
-  configured on a package that exists, and a new configuration expires unless
-  its first publish happens within two days. The checklist is in
-  `docs/releasing.md`.
-- Approving the `npm-publish` environment for a release (Seth's approval by design).
+All of these need Seth's npm login and 2FA. `docs/releasing.md` is being
+rewritten by workstream J as one ordered checklist for staged publishing;
+wait for that pull request before following it.
+
+- Reserve the package name and create the package on npm (a staged
+  placeholder, then reject it; needs npm 11.15.0 or later locally).
+- Configure the trusted publisher (`Shelnutt2`, `dogwood-ts`, `release.yml`,
+  environment `npm-publish`, stage-only), no more than two days before the
+  first release tag.
+- After the first release, set "Require two-factor authentication and
+  disallow tokens" on the package.
+- For each release: approve the `npm-publish` environment on GitHub, then
+  approve the staged version on npmjs.com.
 
 ## Untested
 
 - The release workflow has never run: the artifact hand-off, the OIDC
-  exchange, provenance and the environment gate are unexercised.
+  exchange, provenance, the environment gate and staged publishing are
+  unexercised.
 - No benchmark result is committed.
-- History stores, incremental evaluation, differential and fuzz testing, and
-  the independent security review have not landed.
+- Incremental evaluation, differential and fuzz testing, the validator audit
+  and the security fixes have not landed.
 - The reference refuses expression nesting deeper than 32; dogwood-ts does not
   apply that limit yet (workstream F).
+- Postgres store: no real failover or network partition, no connection
+  pooler, no PostgreSQL version other than 16.
 - Entity tags and `null` attributes in supplied entities have no case checked
   against the reference.
