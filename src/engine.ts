@@ -1,5 +1,6 @@
 /** The authorizer: load policies once, then `process` events in the order observed. */
 import type { Cond, Expr, Macro, NamedArg, Policy, Term } from './ast.ts';
+import { parseCedarSchema } from './cedar-schema.ts';
 import { evaluate, isIn, type Ctx } from './cedar.ts';
 import { DEFAULT_MACROS } from './default-macros.ts';
 import { DogwoodError } from './lexer.ts';
@@ -8,8 +9,10 @@ import { parse } from './parser.ts';
 import { validateProviders } from './provider-validate.ts';
 import { DEFAULT_TIMEOUT_MS, ProviderRun, ProviderSuspend, exportEnums, loadImplementations, parseDeclarations, renameEnumLiterals, requireImplementations, resolveProviders, type Declarations, type ProviderOptions, type ProviderSet } from './providers.ts';
 import { DEFAULT_EVENT_SCHEMA, conforms, parseEventSchema, parseSchema, recordConforms, resolve, type ActionDecl, type EventDecl, type EventSchema, type FieldSpec, type Pin, type Schema, type Type } from './schema.ts';
+import { UNVALIDATED } from './internal/unvalidated.ts';
 import { Monitor, field, requestEnv } from './temporal.ts';
 import type { EntityData, Event } from './trace.ts';
+import { assertWellTyped } from './typecheck.ts';
 import { validate, type ValidateOptions } from './validate.ts';
 import { entity, equals, uid, type Value } from './values.ts';
 
@@ -22,16 +25,11 @@ export interface Options extends ValidateOptions {
   /**
    * `deny` (default): any evaluation error denies the request.
    * `skip`: Cedar's behaviour, where an erroring policy is ignored. That can
-   * drop a `forbid`, and this port has no Cedar type checker to rule it out.
+   * drop a `forbid`; the type checker rules out type errors, not every run-time error.
    */
   onPolicyError?: 'deny' | 'skip';
   /** Reject events whose timestamp goes backwards. Default true. */
   monotonicTime?: boolean;
-  /**
-   * Load policies without static validation. For conformance testing only:
-   * validation is what rejects policies that can silently never match.
-   */
-  unsafeSkipValidation?: boolean;
   /**
    * Most events kept. When full, new events are refused (and requests denied)
    * rather than silently forgetting history. Default 100000. Declare
@@ -79,8 +77,11 @@ export class Engine {
   /** What loading accepted but the reference deprecates (an unknown `paramType` in a provider declaration). */
   readonly warnings: string[] = [];
 
-  /** Throws if anything fails to parse or validate. Do not serve requests without an Engine. */
-  constructor(options: Options) {
+  /**
+   * Throws if anything fails to parse or validate. Do not serve requests without an Engine.
+   * `internal` is for this package's conformance tests; see `internal/unvalidated.ts`.
+   */
+  constructor(options: Options, internal?: typeof UNVALIDATED) {
     this.options = options;
     this.schema = parseSchema(options.schema);
     this.events = parseEventSchema(options.eventSchema ?? DEFAULT_EVENT_SCHEMA);
@@ -102,8 +103,9 @@ export class Engine {
     const timeoutMs = options.providers?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     if (!(timeoutMs > 0)) throw new DogwoodError('providers.timeoutMs must be a positive number');
     this.providers = { decls: declared, names, sites: resolved.sites, implementations: loadImplementations(options.providers, declared), timeoutMs, mode: options.providers?.evaluation ?? 'all' };
-    if (!options.unsafeSkipValidation) {
+    if (internal !== UNVALIDATED) {
       this.warnings = validateProviders(this.policies, this.providers, this.schema);
+      assertWellTyped(this.policies, parseCedarSchema(options.schema));
       validate(this.policies, this.schema, this.events, options);
     }
     // Checked last, so a policy set is refused for what is wrong with it before for what is not wired up.

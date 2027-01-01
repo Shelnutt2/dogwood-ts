@@ -123,6 +123,7 @@ export function parseSchema(src: string): Schema {
           if (!c.is('}')) c.expect(',');
         }
       }
+      if (c.eat('attributes')) { c.expect('{'); c.expect('}'); }
       c.expect(';');
       for (const n of names) s.actions.set(uid({ type: join(ns, 'Action'), id: n }), decl);
       return;

@@ -285,7 +285,8 @@ export function validate(policies: Policy[], schema: Schema, events: EventSchema
         return;
       }
       if (e.t === 'method' && !METHODS.has(e.name)) fail(`unknown method '${e.name}'`);
-      if (e.t === 'ext' && (e.args.length !== 1 || e.args[0]!.t === 'lit')) fail(`invalid ${e.name}() literal`);
+      // Extension constructors are checked by the type checker (typecheck.ts), which, like Cedar's,
+      // reports a malformed literal only where the expression can be reached.
       for (const v of Object.values(e)) {
         for (const x of Array.isArray(v) ? v.flat() : [v]) if (x && typeof x === 'object' && 't' in x) walk(x as Expr);
       }

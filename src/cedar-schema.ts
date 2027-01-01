@@ -1,0 +1,458 @@
+/**
+ * The Cedar schema (`.cedarschema`, Cedar syntax) as the type checker needs
+ * it: every entity type with its attribute record, descendants, tags and enum
+ * ids, and every action with its `appliesTo` and ancestors.
+ *
+ * `schema.ts` keeps the smaller view the engine uses at run time. This parser
+ * follows Cedar's own grammar (`cedar_schema/grammar.lalrpop`, Cedar 4.16) and
+ * its name-resolution rules (RFC 24 / RFC 70), and rejects what Cedar rejects:
+ * undeclared types, duplicate declarations, cycles, an `appliesTo` without a
+ * principal or resource.
+ *
+ * Not modelled, and rejected by name instead of being skipped: `external`
+ * declarations (RFC 116) and the JSON schema format.
+ */
+import { DogwoodError, lex } from './lexer.ts';
+
+/** A Cedar validator type. `bool.v` is the singleton `True`/`False` type when set. */
+export type Ty =
+  | { k: 'never' | 'long' | 'string' | 'anyEntity' }
+  | { k: 'bool'; v?: boolean }
+  | { k: 'entity'; name: string }
+  | { k: 'set'; of?: Ty }
+  | { k: 'record'; attrs: Map<string, Attr>; open: boolean }
+  | { k: 'ext'; name: ExtName };
+export type ExtName = 'ipaddr' | 'decimal' | 'datetime' | 'duration';
+export interface Attr { ty: Ty; required: boolean }
+
+export interface EntityTypeInfo {
+  name: string;
+  attrs: Map<string, Attr>;
+  /** Every entity type that can be a member (transitively) of this one. */
+  descendants: Set<string>;
+  tags?: Ty;
+  /** The permitted ids, for an enumerated entity type. */
+  enum?: string[];
+}
+export interface ActionInfo {
+  uid: string;
+  /** e.g. `Ns::Action` */
+  type: string;
+  id: string;
+  /** Empty when the action has no `appliesTo`: it then applies to nothing. */
+  principals: string[];
+  resources: string[];
+  context: Ty;
+  /** Uids of every action that is (transitively) `in` this one. */
+  descendants: Set<string>;
+}
+export interface CedarSchema {
+  entityTypes: Map<string, EntityTypeInfo>;
+  actions: Map<string, ActionInfo>;
+}
+
+export const BOOL: Ty = { k: 'bool' };
+export const LONG: Ty = { k: 'long' };
+export const STRING: Ty = { k: 'string' };
+export const actionUid = (type: string, id: string): string => `${type}::${JSON.stringify(id)}`;
+/** Cedar treats any entity type whose base name is `Action` as an action type. */
+export const isActionType = (type: string): boolean => type === 'Action' || type.endsWith('::Action');
+
+const fail = (m: string): never => { throw new DogwoodError(`schema: ${m}`); };
+const RESERVED = new Set(['true', 'false', 'if', 'then', 'else', 'in', 'is', 'like', 'has', '__cedar']);
+const RESERVED_TYPE_NAMES = new Set(['Bool', 'Boolean', 'Entity', 'Extension', 'Long', 'Record', 'Set', 'String']);
+const BUILTINS: Record<string, Ty> = {
+  Bool: BOOL, Long: LONG, String: STRING,
+  ipaddr: { k: 'ext', name: 'ipaddr' }, decimal: { k: 'ext', name: 'decimal' },
+  datetime: { k: 'ext', name: 'datetime' }, duration: { k: 'ext', name: 'duration' },
+};
+/** Nesting of `Set<...>` / `{...}` / alias chains before the schema is refused. */
+const MAX_DEPTH = 200;
+
+// ---------------------------------------------------------------- tokens
+
+interface Tok { k: 'id' | 'num' | 'str' | 'punct' | 'eof'; v: string; pos: number }
+const PUNCT = ['::', ',', ';', ':', '{', '}', '[', ']', '<', '>', '=', '?', '@', '(', ')'];
+
+function tokenize(src: string): Tok[] {
+  const out: Tok[] = [];
+  const id = /[_a-zA-Z][_a-zA-Z0-9]*/y, num = /[0-9]+/y, str = /"(?:\\[\s\S]|[^"\\])*"/y, ws = /\s+/y;
+  let i = 0;
+  const take = (re: RegExp): string | null => { re.lastIndex = i; return re.exec(src)?.[0] ?? null; };
+  while (i < src.length) {
+    const w = take(ws);
+    if (w) { i += w.length; continue; }
+    if (src.startsWith('//', i)) {
+      while (i < src.length && src[i] !== '\n' && src[i] !== '\r') i++;
+      continue;
+    }
+    const pos = i;
+    let m: string | null;
+    if ((m = take(id))) out.push({ k: 'id', v: m, pos });
+    else if ((m = take(num))) out.push({ k: 'num', v: m, pos });
+    else if ((m = take(str))) {
+      // Same escape grammar as policy strings; `\*` is only legal in a `like` pattern.
+      const t = lex(m)[0]!;
+      if (t.k !== 'string' || t.stars) fail(`invalid string literal at offset ${pos}`);
+      out.push({ k: 'str', v: t.v, pos });
+    } else if ((m = PUNCT.find((p) => src.startsWith(p, i)) ?? null)) out.push({ k: 'punct', v: m, pos });
+    else return fail(`unexpected character ${JSON.stringify(src[i])} at offset ${pos}`);
+    i += m!.length;
+  }
+  out.push({ k: 'eof', v: '', pos: src.length });
+  return out;
+}
+
+// ---------------------------------------------------------------- syntax tree
+
+type RawType =
+  | { t: 'name'; path: string[] }
+  | { t: 'set'; of: RawType }
+  | { t: 'record'; attrs: [string, { type: RawType; required: boolean }][] };
+interface RawEntity { ns: string; name: string; memberOf: string[][]; attrs: RawType; tags?: RawType; enum?: string[] }
+interface RawAction {
+  ns: string; id: string;
+  parents: { type?: string[]; id: string }[];
+  applies?: { principals: string[][]; resources: string[][]; context?: RawType };
+}
+interface RawCommon { ns: string; name: string; def: RawType }
+
+class Parser {
+  i = 0;
+  toks: Tok[];
+  entities: RawEntity[] = [];
+  actions: RawAction[] = [];
+  commons: RawCommon[] = [];
+  constructor(src: string) { this.toks = tokenize(src); }
+
+  peek(o = 0): Tok { return this.toks[Math.min(this.i + o, this.toks.length - 1)]!; }
+  at(v: string, o = 0): boolean { const t = this.peek(o); return (t.k === 'punct' || t.k === 'id') && t.v === v; }
+  eat(v: string): boolean { if (this.at(v)) { this.i++; return true; } return false; }
+  expect(v: string): void { if (!this.eat(v)) this.bad(`expected '${v}'`); }
+  bad(m: string): never { const t = this.peek(); return fail(`${m}, found '${t.v || 'end of input'}' at offset ${t.pos}`); }
+
+  ident(): string {
+    const t = this.peek();
+    if (t.k !== 'id') this.bad('expected an identifier');
+    if (RESERVED.has(t.v)) this.bad(`'${t.v}' is a reserved identifier`);
+    this.i++;
+    return t.v;
+  }
+  str(): string { const t = this.peek(); if (t.k !== 'str') this.bad('expected a string'); this.i++; return t.v; }
+  name(): string { return this.peek().k === 'str' ? this.str() : this.ident(); }
+  /** `builtin`: a type reference may start with `__cedar`, the namespace of the built-in types. */
+  path(builtin = false): string[] {
+    const parts = [builtin && this.at('__cedar') ? this.toks[this.i++]!.v : this.ident()];
+    while (this.at('::') && this.peek(1).k === 'id') { this.i++; parts.push(this.ident()); }
+    return parts;
+  }
+  annotations(): void {
+    const seen = new Set<string>();
+    while (this.eat('@')) {
+      const t = this.peek();
+      if (t.k !== 'id') this.bad('expected an annotation name');
+      this.i++;
+      if (seen.has(t.v)) fail(`duplicate annotation @${t.v}`);
+      seen.add(t.v);
+      if (this.eat('(')) { this.str(); this.expect(')'); }
+    }
+  }
+  entTypes(): string[][] {
+    if (!this.eat('[')) return [this.path()];
+    const out: string[][] = [];
+    while (!this.eat(']')) { out.push(this.path()); if (!this.at(']')) this.expect(','); }
+    return out;
+  }
+  type(depth: number): RawType {
+    if (depth > MAX_DEPTH) fail('type nesting is too deep');
+    if (this.at('Set') && this.at('<', 1)) {
+      this.i += 2;
+      const of = this.type(depth + 1);
+      this.expect('>');
+      return { t: 'set', of };
+    }
+    if (this.at('{')) return this.record(depth + 1);
+    return { t: 'name', path: this.path(true) };
+  }
+  record(depth: number): RawType {
+    const attrs: [string, { type: RawType; required: boolean }][] = [];
+    this.expect('{');
+    while (!this.eat('}')) {
+      this.annotations();
+      const name = this.name();
+      const required = !this.eat('?');
+      this.expect(':');
+      attrs.push([name, { type: this.type(depth), required }]);
+      if (!this.at('}')) this.expect(',');
+    }
+    return { t: 'record', attrs };
+  }
+
+  decl(ns: string): void {
+    if (this.at('external') && (this.at('entity', 1) || this.at('action', 1))) fail('`external` declarations (Cedar RFC 116) are not supported');
+    if (this.eat('entity')) {
+      const names = [this.ident()];
+      while (this.eat(',')) names.push(this.ident());
+      const e: Omit<RawEntity, 'name'> = { ns, memberOf: [], attrs: { t: 'record', attrs: [] } };
+      if (this.eat('enum')) {
+        this.expect('[');
+        e.enum = [this.str()];
+        while (!this.eat(']')) { this.expect(','); if (!this.at(']')) e.enum.push(this.str()); }
+      } else {
+        if (this.eat('in')) e.memberOf = this.entTypes();
+        if (this.at('=') || this.at('{')) { this.eat('='); e.attrs = this.record(1); }
+        if (this.eat('tags')) e.tags = this.type(1);
+      }
+      this.expect(';');
+      for (const name of names) this.entities.push({ ...e, name });
+      return;
+    }
+    if (this.eat('action')) {
+      const ids = [this.name()];
+      while (this.eat(',')) ids.push(this.name());
+      const a: Omit<RawAction, 'id'> = { ns, parents: [] };
+      if (this.eat('in')) {
+        const one = (): { type?: string[]; id: string } => {
+          if (this.peek().k === 'str') return { id: this.str() };
+          const parts = [this.ident()];
+          while (this.eat('::')) {
+            if (this.peek().k === 'str') return { type: parts, id: this.str() };
+            parts.push(this.ident());
+          }
+          if (parts.length > 1) this.bad('expected an action id');
+          return { id: parts[0]! };
+        };
+        if (this.eat('[')) {
+          a.parents.push(one());
+          while (!this.eat(']')) { this.expect(','); if (!this.at(']')) a.parents.push(one()); }
+        } else a.parents.push(one());
+      }
+      if (this.eat('appliesTo')) {
+        this.expect('{');
+        let principals: string[][] | undefined, resources: string[][] | undefined, context: RawType | undefined;
+        let n = 0;
+        while (!this.eat('}')) {
+          n++;
+          const key = this.peek().v;
+          if (this.eat('principal') || this.eat('resource')) {
+            this.expect(':');
+            const list = this.entTypes();
+            if (key === 'principal' ? principals : resources) fail(`duplicate \`${key}\` declaration in action ${JSON.stringify(ids[0])}`);
+            if (!list.length) fail(`for action ${JSON.stringify(ids[0])}, the \`${key}\` list is empty`);
+            if (key === 'principal') principals = list; else resources = list;
+          } else if (this.eat('context')) {
+            this.expect(':');
+            if (context) fail(`duplicate context declaration in action ${JSON.stringify(ids[0])}`);
+            context = this.at('{') ? this.record(1) : { t: 'name', path: this.path(true) };
+          } else this.bad("expected 'principal', 'resource' or 'context'");
+          if (!this.at('}')) this.expect(',');
+        }
+        if (!n) this.bad("expected 'principal', 'resource' or 'context'");
+        if (!principals || !resources) fail(`for action ${JSON.stringify(ids[0])}, \`appliesTo\` needs both a principal and a resource`);
+        a.applies = { principals: principals!, resources: resources!, context };
+      }
+      if (this.eat('attributes')) { this.expect('{'); this.expect('}'); }
+      this.expect(';');
+      for (const id of ids) this.actions.push({ ...a, id });
+      return;
+    }
+    if (this.eat('type')) {
+      const name = this.ident();
+      this.expect('=');
+      const def = this.type(1);
+      this.expect(';');
+      this.commons.push({ ns, name, def });
+      return;
+    }
+    this.bad('expected a schema declaration');
+  }
+
+  parse(): void {
+    const namespaces = new Set<string>();
+    while (this.peek().k !== 'eof') {
+      this.annotations();
+      if (this.at('namespace') && !this.at('=', 1)) {
+        this.i++;
+        const path = this.path();
+        if (path.includes('__cedar')) fail('use of the reserved `__cedar` namespace');
+        const ns = path.join('::');
+        if (namespaces.has(ns)) fail(`duplicate namespace \`${ns}\``);
+        namespaces.add(ns);
+        this.expect('{');
+        while (!this.eat('}')) { this.annotations(); this.decl(ns); }
+      } else this.decl('');
+    }
+  }
+}
+
+// ---------------------------------------------------------------- resolution
+
+const qualify = (ns: string, name: string): string => (ns ? `${ns}::${name}` : name);
+
+export function parseCedarSchema(src: string): CedarSchema {
+  const p = new Parser(src);
+  p.parse();
+
+  const entityDecls = new Map<string, RawEntity>();
+  for (const e of p.entities) {
+    const q = qualify(e.ns, e.name);
+    if (e.name === 'Action') fail(`entity type \`${q}\` may not be named \`Action\``);
+    if (entityDecls.has(q)) fail(`entity type \`${q}\` is declared twice`);
+    entityDecls.set(q, e);
+  }
+  const commonDecls = new Map<string, RawCommon>();
+  for (const c of p.commons) {
+    const q = qualify(c.ns, c.name);
+    if (RESERVED_TYPE_NAMES.has(c.name)) fail(`this uses a reserved schema keyword: \`${c.name}\``);
+    if (commonDecls.has(q)) fail(`common type \`${q}\` is declared twice`);
+    commonDecls.set(q, c);
+  }
+
+  // RFC 70: a definition in a namespace may not shadow one in the empty namespace.
+  const global = new Set([...entityDecls, ...commonDecls].filter(([, d]) => !d.ns).map(([q]) => q));
+  for (const [q, d] of [...entityDecls, ...commonDecls]) {
+    if (d.ns && global.has(d.name)) fail(`definition of \`${q}\` illegally shadows the existing definition of \`${d.name}\``);
+  }
+  const globalActions = new Set(p.actions.filter((a) => !a.ns).map((a) => a.id));
+  for (const a of p.actions) {
+    if (a.ns && globalActions.has(a.id)) fail(`definition of \`${actionUid(qualify(a.ns, 'Action'), a.id)}\` illegally shadows the existing definition of \`${actionUid('Action', a.id)}\``);
+  }
+  // The `Action` type of a namespace that declares actions is an entity type an attribute may have.
+  const actionTypes = new Set(p.actions.map((a) => qualify(a.ns, 'Action')));
+
+  const resolved = new Map<string, Ty>();
+  const visiting = new Set<string>();
+  const common = (q: string, depth: number): Ty => {
+    const done = resolved.get(q);
+    if (done) return done;
+    if (visiting.has(q)) fail(`cycle in common type references containing \`${q}\``);
+    visiting.add(q);
+    const c = commonDecls.get(q)!;
+    const t = type(c.def, c.ns, depth + 1);
+    visiting.delete(q);
+    resolved.set(q, t);
+    return t;
+  };
+  const entityRef = (path: string[], ns: string): string => {
+    const name = path.join('::');
+    for (const q of path.length === 1 && ns ? [qualify(ns, name), name] : [name]) {
+      if (entityDecls.has(q)) return q;
+      // Actions are neither members of entity types nor principals or resources.
+      if (actionTypes.has(q)) fail(`undeclared entity type: ${q}`);
+    }
+    return fail(`failed to resolve type: ${name}`);
+  };
+  function type(t: RawType, ns: string, depth: number): Ty {
+    if (depth > MAX_DEPTH) fail('type nesting is too deep');
+    if (t.t === 'set') return { k: 'set', of: type(t.of, ns, depth + 1) };
+    if (t.t === 'record') {
+      return { k: 'record', open: false, attrs: new Map(t.attrs.map(([n, a]) => [n, { ty: type(a.type, ns, depth + 1), required: a.required }])) };
+    }
+    const name = t.path.join('::');
+    if (t.path[0] === '__cedar') {
+      const b = t.path.length === 2 ? BUILTINS[t.path[1]!] : undefined;
+      return b ?? fail(`failed to resolve type: ${name}`);
+    }
+    // In priority order: the current namespace, then the empty one; a common type before an entity type.
+    for (const q of t.path.length === 1 && ns ? [qualify(ns, name), name] : [name]) {
+      if (commonDecls.has(q)) return common(q, depth);
+      if (entityDecls.has(q) || actionTypes.has(q)) return { k: 'entity', name: q };
+    }
+    if (t.path.length === 1 && Object.hasOwn(BUILTINS, name)) return BUILTINS[name]!;
+    return fail(`failed to resolve type: ${name}`);
+  }
+
+  // Every common type is resolved, used or not: a cycle among them is an error wherever it is.
+  for (const q of commonDecls.keys()) common(q, 0);
+
+  const s: CedarSchema = { entityTypes: new Map(), actions: new Map() };
+  const parents = new Map<string, string[]>();
+  for (const [q, e] of entityDecls) {
+    const attrs = type(e.attrs, e.ns, 1);
+    if (attrs.k !== 'record') return fail(`the shape of \`${q}\` is not a record`);
+    const info: EntityTypeInfo = { name: q, attrs: attrs.attrs, descendants: new Set() };
+    if (e.tags) info.tags = type(e.tags, e.ns, 1);
+    if (e.enum) {
+      info.enum = e.enum;
+    }
+    s.entityTypes.set(q, info);
+    parents.set(q, e.memberOf.map((m) => entityRef(m, e.ns)));
+  }
+  closeDescendants(parents, (q) => s.entityTypes.get(q)!.descendants);
+
+  const actionParents = new Map<string, string[]>();
+  const declared = new Set(p.actions.map((a) => actionUid(qualify(a.ns, 'Action'), a.id)));
+  if (declared.size !== p.actions.length) fail('an action is declared twice');
+  for (const a of p.actions) {
+    const type_ = qualify(a.ns, 'Action');
+    const uid = actionUid(type_, a.id);
+    const info: ActionInfo = { uid, type: type_, id: a.id, principals: [], resources: [], context: { k: 'record', attrs: new Map(), open: false }, descendants: new Set() };
+    if (a.applies) {
+      info.principals = [...new Set(a.applies.principals.map((x) => entityRef(x, a.ns)))];
+      info.resources = [...new Set(a.applies.resources.map((x) => entityRef(x, a.ns)))];
+      if (a.applies.context) {
+        const c = type(a.applies.context, a.ns, 1);
+        if (c.k !== 'record') fail(`the context of action ${JSON.stringify(a.id)} is declared with a type other than a record`);
+        info.context = c;
+      }
+    }
+    s.actions.set(uid, info);
+    actionParents.set(uid, a.parents.map((par) => {
+      const candidates = !par.type ? [type_] : par.type.length === 1 && a.ns ? [qualify(a.ns, par.type[0]!), par.type[0]!] : [par.type.join('::')];
+      const hit = candidates.map((t) => actionUid(t, par.id)).find((u) => declared.has(u));
+      return hit ?? fail(`undeclared action ${actionUid(candidates.at(-1)!, par.id)} in the \`in\` list of ${uid}`);
+    }));
+  }
+  if (hasCycle(actionParents)) fail('cycle in action hierarchy');
+  closeDescendants(actionParents, (u) => s.actions.get(u)!.descendants);
+  return s;
+}
+
+/** Fill each node's set of transitive descendants from a child -> parents map. */
+function closeDescendants(parents: Map<string, string[]>, descendants: (node: string) => Set<string>): void {
+  for (const child of parents.keys()) {
+    const seen = new Set<string>();
+    const todo = [...parents.get(child)!];
+    while (todo.length) {
+      const x = todo.pop()!;
+      if (seen.has(x)) continue;
+      seen.add(x);
+      if (x !== child) descendants(x).add(child);
+      todo.push(...(parents.get(x) ?? []));
+    }
+  }
+}
+function hasCycle(parents: Map<string, string[]>): boolean {
+  const state = new Map<string, 1 | 2>();
+  for (const start of parents.keys()) {
+    if (state.has(start)) continue;
+    const stack: [string, number][] = [[start, 0]];
+    state.set(start, 1);
+    while (stack.length) {
+      const top = stack.at(-1)!;
+      const next = parents.get(top[0])![top[1]++];
+      if (next === undefined) { state.set(top[0], 2); stack.pop(); continue; }
+      if (state.get(next) === 1) return true;
+      if (!state.has(next)) { state.set(next, 1); stack.push([next, 0]); }
+    }
+  }
+  return false;
+}
+
+/** A type as Cedar prints it in diagnostics. */
+export function showType(t: Ty): string {
+  switch (t.k) {
+    case 'never': return '__cedar::internal::Never';
+    case 'bool': return t.v === undefined ? 'Bool' : t.v ? '__cedar::internal::True' : '__cedar::internal::False';
+    case 'long': return 'Long';
+    case 'string': return 'String';
+    case 'anyEntity': return '__cedar::internal::AnyEntity';
+    case 'entity': return t.name;
+    case 'set': return t.of ? `Set<${showType(t.of)}>` : 'Set<__cedar::internal::Any>';
+    case 'record': {
+      const keys = [...t.attrs.keys()].sort();
+      return `${t.open ? '__cedar::internal::OpenRecord' : ''}{${keys.map((k) => `${k}${t.attrs.get(k)!.required ? '' : '?'}: ${showType(t.attrs.get(k)!.ty)},`).join('')}}`;
+    }
+    case 'ext': return t.name;
+  }
+}

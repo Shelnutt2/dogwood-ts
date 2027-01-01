@@ -12,17 +12,24 @@ Measured against Dogwood's own test corpora at commit `51a1647`:
 
 | Corpus | Result |
 |---|---|
-| Temporal (589 cases) | 579 pass; 10 more give the right verdicts but are policies this engine's validator refuses to load (see below) |
+| Temporal (589 cases) | 579 pass; 10 more give the right verdicts but are policy sets that both this validator and the reference's reject (see below) |
 | Macros (155) | 155 pass |
-| Mixed Cedar + temporal (28) | 24 pass, 4 right-but-refused |
+| Mixed Cedar + temporal (28) | 24 pass, 4 right verdicts on sets both validators reject |
 | Documentation examples (59) | 59 pass |
 | Provider-only (94) | 94 pass |
-| Policies that must be rejected (262) | 259 rejected, 3 accepted |
+| Policies that must be rejected (262) | 262 rejected, 0 accepted |
 | Cedar's integration corpus (7,467 policy sets, 59,736 requests) | all agree, on both the decision and which policies determined it |
+| Validation of Cedar's corpus (7,467 policy sets) | same accept/reject as the reference validator on every set: 5,247 load, 2,220 are refused. Of the refused, Cedar itself rejects 1,502; the other 718 break a rule Dogwood adds to Cedar's (715 have a policy that is false for every request, 3 call a built-in with the wrong number of arguments) |
+| Validator differential against the reference `dogwood validate` (9,019 policy sets) | 0 accept/reject disagreements on the 8,853 sets compared; 166 need information providers |
 
 No case produces a wrong verdict. Reproduce with:
 
     DOGWOOD_REPO=/path/to/dogwood npm run conformance
+    DOGWOOD_REPO=/path/to/dogwood DOGWOOD_BIN=/path/to/dogwood/target/release/dogwood node test/validator-parity.ts
+
+The second command needs the reference CLI built from that checkout. It runs
+the reference validator and this one over every corpus above, over the
+hand-written cases in `test/typecheck-cases.ts`, and prints every difference.
 
 ## Install
 
@@ -74,20 +81,25 @@ how the provider corpora are checked.
 
 ## Not supported
 
-- **Cedar's type checker.** Temporal conditions are type-checked against the
-  schema; plain Cedar `when { ... }` expressions are not. The three must-reject
-  cases still accepted are all of this kind (for example comparing an entity
-  attribute with `5`).
 - **Policy templates** (`?principal`), and the formatter, LSP and CLI.
+- **Two Cedar schema features.** The JSON schema format and `external`
+  declarations are refused by name; write the schema in Cedar syntax.
 
 ## Deliberate differences from the reference
 
 - **A policy that errors denies the request.** Cedar skips an erroring policy,
-  which can silently drop a `forbid`; Cedar's type checker normally rules that
-  out, and this engine has none. Set `onPolicyError: 'skip'` for Cedar's behaviour.
+  which can silently drop a `forbid`. The type checker rules out type errors,
+  but not every error a request can cause (an integer overflow, a missing
+  entity). Set `onPolicyError: 'skip'` for Cedar's behaviour.
 - **Validation always runs.** The reference lets you authorize against an
-  unvalidated policy set; here the constructor refuses. That is why 14 corpus
-  cases are "right but refused": the reference's own validator rejects them too.
+  unvalidated policy set; here the constructor refuses, and no option turns
+  that off. 14 corpus cases are policy sets the reference's own validator
+  rejects but its test harness replays anyway. The conformance run replays
+  them the same way, through a path only the tests can reach, and reports
+  them separately.
+- **Diagnostics.** A policy set is refused exactly when the reference refuses
+  it, but the text can differ: Cedar type errors are reported before temporal
+  ones, and they follow Cedar's wording, not the reference's source spans.
 - **Timestamps may not go backwards**, history is capped (`historyLimit`), and
   evaluation has a step budget. Each one fails closed and is reported.
 

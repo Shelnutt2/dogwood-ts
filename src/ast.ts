@@ -1,7 +1,8 @@
 import type { Value } from './values.ts';
 
 export type Expr =
-  | { t: 'lit'; v: Value }
+  /** `ext` is the source form (`[constructor, argument]`) of a folded extension literal such as `decimal("1.0")`. */
+  | { t: 'lit'; v: Value; ext?: [string, string] }
   | { t: 'var'; name: 'principal' | 'action' | 'resource' | 'context' }
   | { t: 'slot'; name: string }
   | { t: 'or' | 'and'; l: Expr; r: Expr }
@@ -9,7 +10,8 @@ export type Expr =
   | { t: 'bin'; op: string; l: Expr; r: Expr }
   | { t: 'attr'; e: Expr; name: string }
   | { t: 'has'; e: Expr; path: string[] }
-  | { t: 'like'; e: Expr; matches: (s: string) => boolean }
+  /** `pattern` and `stars` (offsets of literal `\\*`) are the source pattern, kept for the type checker. */
+  | { t: 'like'; e: Expr; matches: (s: string) => boolean; pattern?: string; stars?: number[] }
   | { t: 'is'; e: Expr; type: string; in?: Expr }
   | { t: 'if'; c: Expr; a: Expr; b: Expr }
   | { t: 'set'; items: Expr[] }
