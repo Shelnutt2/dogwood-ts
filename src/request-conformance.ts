@@ -234,7 +234,7 @@ function eachConforms(schema: Schema, entities: ReadonlyMap<string, EntityData>)
  * (check 2), for the reason `why`. A missing principal or resource is
  * reported first, as the reference orders the two.
  */
-export function nonconformingDecisionEvent(ev: Event, why: string): string[] {
+export function nonconformingDecisionEvent(ev: Pick<Event, 'principal' | 'resource'>, why: string): string[] {
   const scope = !ev.principal ? ['decision event has no principal in scope'] : !ev.resource ? ['decision event has no resource in scope'] : [];
   return [...scope, `nonconforming decision event: ${why}`];
 }

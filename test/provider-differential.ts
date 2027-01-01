@@ -17,7 +17,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Engine, parseTrace } from '../src/index.ts';
-import { UNVALIDATED } from '../src/internal/unvalidated.ts';
+import { unvalidated } from '../src/internal/unvalidated.ts';
 import { corpusProviders } from './rhai-providers.ts';
 
 export interface Case {
@@ -310,10 +310,11 @@ export const CASES: Case[] = [
 export function ours(c: Case): { output: string; unsupported: string[] } {
   const json = JSON.stringify(c.providers);
   const corpus = corpusProviders('/nonexistent', json);
-  const engine = new Engine({
+  const build = () => new Engine({
     policies: c.policies, schema: c.schema ?? SCHEMA,
     providers: { declarations: json, implementations: corpus.implementations },
-  }, c.skipValidation ? UNVALIDATED : undefined);
+  });
+  const engine = c.skipValidation ? unvalidated(build) : build();
   const lines: string[] = [];
   parseTrace(c.trace.join('\n')).forEach((ev, i) => {
     const d = engine.process(ev).decision;

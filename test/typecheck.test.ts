@@ -4,7 +4,7 @@ import type { Expr, Policy } from '../src/ast.ts';
 import { parseCedarSchema, showType } from '../src/cedar-schema.ts';
 import { DogwoodError, Engine } from '../src/index.ts';
 import * as api from '../src/index.ts';
-import { UNVALIDATED } from '../src/internal/unvalidated.ts';
+import { unvalidated, validationIsOff } from '../src/internal/unvalidated.ts';
 import { parse } from '../src/parser.ts';
 import { MAX_EXPR_DEPTH, TypecheckError, assertWellTyped, isHoistedName, isSubtype, leastUpperBound, typecheckPolicies } from '../src/typecheck.ts';
 import { FAMILIES } from './typecheck-cases.ts';
@@ -142,7 +142,16 @@ test('validation cannot be switched off through the public interface', () => {
   // The option the prototype had is gone: an object that still carries it is validated like any other.
   assert.throws(() => new Engine({ ...options, unsafeSkipValidation: true } as typeof options), TypecheckError);
   // Nothing exported from the entry point is, or leads to, the key the test harness uses.
-  assert.equal(Object.values(api).includes(UNVALIDATED as never), false);
-  assert.throws(() => new Engine(options, Symbol('dogwood-ts unvalidated load') as never), TypecheckError);
-  assert.doesNotThrow(() => new Engine(options, UNVALIDATED));
+  assert.equal(Object.values(api).includes(unvalidated as never), false);
+  assert.equal(Object.values(api).includes(validationIsOff as never), false);
+  // The constructor takes one argument: nothing passed after the options is a switch.
+  const extra = Engine as unknown as new (...args: unknown[]) => Engine;
+  for (const second of [Symbol('dogwood-ts unvalidated load'), Symbol.for('dogwood-ts unvalidated load'), true, { unvalidated: true }]) assert.throws(() => new extra(options, second), TypecheckError);
+  // The test harness's way in is a module of `src/internal` that the published build replaces with a stub (scripts/build.mjs).
+  assert.doesNotThrow(() => unvalidated(() => new Engine(options)));
+  // It is off again as soon as the callback returns, or throws.
+  assert.equal(validationIsOff(), false);
+  assert.throws(() => unvalidated(() => { throw new Error('inside'); }), /inside/);
+  assert.equal(validationIsOff(), false);
+  assert.throws(() => new Engine(options), TypecheckError);
 });

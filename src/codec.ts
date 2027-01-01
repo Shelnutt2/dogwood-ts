@@ -139,7 +139,8 @@ export function decodeEvent(text: string, ts: number): Event {
   const keys = Object.keys(j).sort().join();
   if (keys !== 'action,context,entities,kind,logged,ns,principal,resource,v') return corrupt('unexpected fields');
   if (j['v'] !== EVENT_FORMAT) return corrupt(`unknown format version ${JSON.stringify(j['v'])}`);
-  const ev: Event = {
+  // No prototype, as for an event copied at the boundary: an event without a principal has no `principal` at all.
+  const ev: Event = Object.assign(Object.create(null) as Event, {
     ts,
     ns: strIn(j['ns'], 'namespace'),
     action: strIn(j['action'], 'action'),
@@ -147,7 +148,7 @@ export function decodeEvent(text: string, ts: number): Event {
     logged: fieldsIn(j['logged'], 0),
     context: fieldsIn(j['context'], 0),
     entities: new Map(),
-  };
+  });
   if (j['principal'] !== null) ev.principal = uidIn(j['principal']);
   if (j['resource'] !== null) ev.resource = uidIn(j['resource']);
   for (const item of arrIn(j['entities'], 'entities')) {

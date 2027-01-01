@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { Engine, parseTrace, type Options } from '../src/index.ts';
-import { UNVALIDATED } from '../src/internal/unvalidated.ts';
+import { unvalidated } from '../src/internal/unvalidated.ts';
 import { corpusProviders, type CorpusProviders } from './rhai-providers.ts';
 
 const repo = process.argv[2] ?? process.env['DOGWOOD_REPO'];
@@ -34,23 +34,26 @@ function providers(dir: string, stubs = false): { options: Pick<Options, 'provid
  * `unvalidated`: verdicts match with validation off, but the reference
  * validator accepts the set: this validator is stricter, which is a defect.
  * `gaps`: the reference validator rejects the set and this one loads it: a defect too.
+ * `gapDenied`: cases in which the default `onHistoryGap: 'deny'` denies a
+ * request that the reference (and `'report'`) allows.
  */
-interface Tally { pass: number; bothReject: string[]; unvalidated: string[]; wrong: string[]; unsupported: string[]; gaps: string[]; scriptErrors: string[]; calls: number }
+interface Tally { pass: number; bothReject: string[]; unvalidated: string[]; wrong: string[]; unsupported: string[]; gaps: string[]; scriptErrors: string[]; calls: number; gapDenied: string[] }
 /** Cases of the passing corpora the reference validator rejects, as recorded (and re-checked) by validator-parity.ts. */
 const referenceRejects = new Set(Object.keys((JSON.parse(readFileSync(join(import.meta.dirname, 'reference-validator-rejections.json'), 'utf8')) as { rejections: Record<string, string[]> }).rejections));
 export function run(root: string, cases: string[], options: (dir: string) => Options, traces: (dir: string) => [string, string, string][], lenient = true, corpus = ''): Tally {
-  const t: Tally = { pass: 0, bothReject: [], unvalidated: [], wrong: [], unsupported: [], gaps: [], scriptErrors: [], calls: 0 };
+  const t: Tally = { pass: 0, bothReject: [], unvalidated: [], wrong: [], unsupported: [], gaps: [], scriptErrors: [], calls: 0, gapDenied: [] };
   for (const name of cases) {
     const dir = join(root, name);
     let opts: Options;
     let relaxed = '';
     const provided = providers(dir);
     try {
-      opts = { ...options(dir), ...provided.options };
+      // The reference reports a refused history event and carries on: that is `onHistoryGap: 'report'`.
+      opts = { ...options(dir), ...provided.options, onHistoryGap: 'report' };
       try { new Engine(opts); } catch (e) {
         // The reference's corpus harness does not run validation; retry the same way.
         if (!lenient) throw e;
-        new Engine(opts, UNVALIDATED);
+        unvalidated(() => new Engine(opts));
         relaxed = `${name}${existsSync(join(dir, 'skip_validation.txt')) ? ' (marked skip_validation.txt by the corpus)' : ''}: ${(e as Error).message.split('\n')[0]}`;
       }
     } catch (e) {
@@ -59,7 +62,10 @@ export function run(root: string, cases: string[], options: (dir: string) => Opt
     }
     let bad = '';
     for (const [label, log, expected] of traces(dir)) {
-      const engine = relaxed ? new Engine(opts, UNVALIDATED) : new Engine(opts);
+      const engine = relaxed ? unvalidated(() => new Engine(opts)) : new Engine(opts);
+      // The same trace under the default, `onHistoryGap: 'deny'`, with providers of its own so that no call is counted twice.
+      const byDefault: Options = { ...options(dir), ...providers(dir).options };
+      const strict = relaxed ? unvalidated(() => new Engine(byDefault)) : new Engine(byDefault);
       const got: string[] = [], why: string[] = [];
       const examples = /ALLOW|DENY/.test(expected);
       const lines = expected.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -69,12 +75,19 @@ export function run(root: string, cases: string[], options: (dir: string) => Opt
       try { events = parseTrace(log); } catch (e) { bad = `${name}/${label}: trace: ${(e as Error).message}`; break; }
       events.forEach((ev, i) => {
         const d = engine.process(ev).decision;
+        const s = strict.process(ev).decision;
+        // The default may differ from the reference's behaviour in one way only: a denial that names a gap.
+        if (JSON.stringify(s) !== JSON.stringify(d)) {
+          if (s?.code !== 'history-gap' || s.allowed) bad ||= `${name}/${label}: event ${i}: under the default onHistoryGap the decision is ${JSON.stringify(s)}, under 'report' ${JSON.stringify(d)}`;
+          else if (d?.allowed && !t.gapDenied.includes(`${corpus || 'examples'}/${name}`)) t.gapDenied.push(`${corpus || 'examples'}/${name}`);
+        }
         if (!d) return;
         got.push(`@${ev.ts} (time point ${examples ? n++ : i}): ${examples ? (d.allowed ? 'ALLOW' : 'DENY') : d.allowed}`);
         why.push(d.errors.join('; '));
         // Where the expected output gives a decision's errors, ours must be the same ones.
         if (wantErrors.has(got.length - 1)) for (const e of d.errors) { got.push(`error: ${e}`); why.push(''); }
       });
+      if (bad) break;
       const want = expected.split('\n').map((l) => l.replace(/\s*\[rules.*$/, '').trim()).filter(Boolean);
       if (got.join('\n') !== want.join('\n')) {
         const k = want.findIndex((w, j) => w !== got[j]);
@@ -153,8 +166,17 @@ for (const [name, t] of Object.entries(results)) {
 console.log(`must-reject: ${refused} rejected, ${accepted.length} accepted`);
 console.log('   ', accepted.slice(0, show).join(' '));
 
+// The verdicts above are with `onHistoryGap: 'report'`, the reference's behaviour. Under the default the same traces
+// differ only where a request is denied for a gap, and the cases in which that turns an allow into a deny are recorded.
+const byDesign = Object.keys((JSON.parse(read(join(import.meta.dirname, 'fixtures/history-gap-differences.json'))) as { cases: Record<string, string> }).cases).sort();
+const gapDenied = Object.values(results).flatMap((t) => t.gapDenied).sort();
+const unrecorded = gapDenied.filter((c) => !byDesign.includes(c)), stale = byDesign.filter((c) => !gapDenied.includes(c));
+console.log(`history gaps: under the default (onHistoryGap: 'deny') ${gapDenied.length} cases deny a request the reference allows after a refused history event; ${gapDenied.length - unrecorded.length} of them are recorded as by design, ${unrecorded.length} are not, ${stale.length} recorded cases no longer differ`);
+for (const c of unrecorded) console.log('    not recorded in test/fixtures/history-gap-differences.json:', c);
+for (const c of stale) console.log('    recorded, but no longer differs:', c);
+
 // 1: a wrong verdict, a must-reject case that loads, or a policy set on which this validator and the
 // reference's disagree. 2: a case that did not load was not checked, which is a failure too.
 const count = (f: (t: Tally) => string[]) => Object.values(results).reduce((n, t) => n + f(t).length, 0);
-if (count((t) => t.wrong) + count((t) => t.unvalidated) + count((t) => t.gaps) + accepted.length) process.exitCode = 1;
+if (count((t) => t.wrong) + count((t) => t.unvalidated) + count((t) => t.gaps) + accepted.length + unrecorded.length + stale.length) process.exitCode = 1;
 else if (count((t) => t.unsupported)) process.exitCode = 2;

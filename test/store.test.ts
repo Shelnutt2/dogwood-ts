@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { decodeEvent, encodeEvent } from '../src/codec.ts';
 import { engineCore } from '../src/engine.ts';
-import { DogwoodError, Engine, MemoryStore, type Event, type HistoryStore, type HistoryWindow, type Options, type RecordRequest, type RecordResult, type Value } from '../src/index.ts';
+import { DogwoodError, Engine, MemoryStore, type Event, type HistoryGap, type HistoryStore, type HistoryWindow, type Options, type Outcome, type RecordRequest, type RecordResult, type Retention, type Value } from '../src/index.ts';
 import { KeyedQueue } from '../src/keyed-queue.ts';
 import { storeDefinition } from '../src/postgres-store.ts';
 import { canonical, cloneEvent, partitionKey } from '../src/store.ts';
@@ -16,23 +16,44 @@ import { approve, approved, base, pay, paid, pinned, policies, randomEvent, rand
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 /**
- * The prototype's algorithm, kept as an oracle: one array, filtered by key on
- * every decision, spliced on eviction. Slow and obviously right.
+ * The store's rules written the slow and obvious way, kept as an oracle: one
+ * array, filtered by key on every decision and on eviction. Time, limits,
+ * eviction and gaps are all per partition key.
  */
 class NaiveStore implements HistoryStore {
   history: { key: string; ev: Event }[] = [];
+  clock = new Map<string, number>();
+  open = new Map<string, { cause: string; at: number | undefined; count: number }>();
+  private view(key: string, retention: Retention): HistoryGap | undefined {
+    const g = this.open.get(key);
+    if (!g) return undefined;
+    const horizon = retention.maxHorizon && retention.monotonicTime ? retention.maxHorizon : undefined;
+    return { key, cause: g.cause, count: g.count, ...(g.at === undefined ? {} : { at: g.at }), ...(g.at === undefined || horizon === undefined ? {} : { clearsAt: g.at + horizon + 1 }) };
+  }
   record({ key, event: ev, decide, retention }: RecordRequest): RecordResult {
-    const last = this.history.at(-1);
-    if (retention.monotonicTime && last && ev.ts < last.ev.ts) return { recorded: false, reason: 'timestamp went backwards', nonconforming: true };
-    if (retention.maxHorizon && retention.monotonicTime) {
-      let drop = 0;
-      while (drop < this.history.length && this.history[drop]!.ev.ts < ev.ts - retention.maxHorizon) drop++;
-      if (drop) this.history.splice(0, drop);
-    }
-    if (this.history.length >= retention.historyLimit) return { recorded: false, reason: 'history is full' };
+    const last = this.clock.get(key);
+    if (retention.monotonicTime && last !== undefined && ev.ts < last) return { recorded: false, reason: 'timestamp went backwards', nonconforming: true };
+    const horizon = retention.maxHorizon && retention.monotonicTime ? retention.maxHorizon : undefined;
+    const expired = (h: { key: string; ev: Event }) => h.key === key && horizon !== undefined && h.ev.ts < ev.ts - horizon;
+    if (this.history.filter((h) => h.key === key && !expired(h)).length >= retention.historyLimit) return { recorded: false, reason: 'history is full' };
+    this.history = this.history.filter((h) => !expired(h));
     this.history.push({ key, ev: structuredClone(ev) });
+    this.clock.set(key, ev.ts);
+    const g = this.open.get(key);
+    if (g) {
+      g.at ??= ev.ts;
+      if (horizon !== undefined && ev.ts > g.at + horizon) this.open.delete(key);
+    }
     if (!decide) return { recorded: true };
-    return { recorded: true, decision: decide({ events: this.history.filter((h) => h.key === key).map((h) => h.ev), start: 0 }, ev) };
+    const window = { events: this.history.filter((h) => h.key === key).map((h) => h.ev), start: 0 };
+    const gap = this.view(key, retention);
+    return { recorded: true, decision: gap ? decide(window, ev, gap) : decide(window, ev) };
+  }
+  openGap(key: string, cause: string, at: number | undefined, retention: Retention): HistoryGap {
+    const g = this.open.get(key);
+    const times = [at, this.clock.get(key), g?.at].filter((t): t is number => t !== undefined);
+    this.open.set(key, { cause, at: times.length ? Math.max(...times) : undefined, count: (g?.count ?? 0) + 1 });
+    return this.view(key, retention)!;
   }
 }
 
@@ -45,22 +66,26 @@ class Spy implements HistoryStore {
     const decide = request.decide;
     return this.inner.record({
       ...request,
-      decide: decide && ((window: HistoryWindow, ev: Event) => {
+      decide: decide && ((window: HistoryWindow, ev: Event, gap?: HistoryGap) => {
         this.windows.push({ key: request.key, seen: window.events.slice(window.start) });
-        return decide(window, ev);
+        return decide(window, ev, gap);
       }),
     });
   }
+  openGap(key: string, cause: string, at: number | undefined, retention: Retention): HistoryGap { return this.inner.openGap!(key, cause, at, retention); }
 }
 
 test('the in-memory store gives the verdicts of the naive single-array algorithm', () => {
-  let decisions = 0, allowed = 0, refused = 0, offsets = 0;
+  let decisions = 0, allowed = 0, refused = 0, offsets = 0, gapDenied = 0;
   for (let seed = 1; seed <= 12; seed++) {
     for (const [name, options] of [
       ['pinned', base],
+      ['pinned, gaps reported', { ...base, onHistoryGap: 'report' }],
       ['unpinned', { ...base, eventSchema: unpinned() }],
       ['no horizon', { ...base, eventSchema: pinned('') }],
+      ['no horizon, gaps reported', { ...base, eventSchema: pinned(''), onHistoryGap: 'report' }],
       ['small limit', { ...base, historyLimit: 25 }],
+      ['small limit, gaps reported', { ...base, historyLimit: 25, onHistoryGap: 'report' }],
       ['unordered', { ...base, monotonicTime: false }],
     ] as const) {
       const spy = new Spy(new MemoryStore());
@@ -69,14 +94,14 @@ test('the in-memory store gives the verdicts of the naive single-array algorithm
       randomTrace(rng(seed), 250).forEach((ev, i) => {
         const got = fast.process(ev), want = slow.process(ev);
         assert.deepEqual(got, want, `seed ${seed}, ${name}, event ${i}`);
-        if (got.decision) { decisions++; if (got.decision.allowed) allowed++; }
+        if (got.decision) { decisions++; if (got.decision.allowed) allowed++; if (got.decision.code === 'history-gap') gapDenied++; }
         if (!got.recorded) refused++;
       });
       offsets += spy.windows.length;
     }
   }
-  // The comparison is only worth something if both verdicts and refusals actually occur.
-  assert.ok(decisions > 5000 && allowed > 500 && allowed < decisions - 500 && refused > 100, `${decisions} decisions, ${allowed} allowed, ${refused} refused`);
+  // The comparison is only worth something if verdicts, refusals and gap denials all actually occur.
+  assert.ok(decisions > 5000 && allowed > 500 && allowed < decisions - 500 && refused > 50 && gapDenied > 100, `${decisions} decisions, ${allowed} allowed, ${refused} refused, ${gapDenied} denied for a gap`);
   assert.ok(offsets > 0);
 });
 
@@ -105,26 +130,47 @@ test('a decision sees its own key and nothing else', () => {
   assert.equal(g.process(pay(1, 'a', 1)).decision!.allowed, true);
 });
 
-test('eviction follows max_horizon across keys and compactions, and idle keys disappear', () => {
+test('eviction follows max_horizon per key, across compactions, and idle keys are pruned on request', () => {
   const store = new MemoryStore();
   const e = new Engine({ ...base, store });
+  const keyOf = (who: string) => partitionKey([{ k: 'entity', type: 'Ops::Agent', id: who }]);
   // 2h horizon. One event a second for three hours, alternating two agents; a third writes once at the start.
   e.process(approved(0, 'idle'));
   for (let t = 1; t <= 3 * 3600; t++) {
     assert.equal(e.process(approved(t, t % 2 ? 'a' : 'b')).recorded, true);
-    // Everything with ts >= t - 7200 is held, and nothing else.
-    assert.equal(store.size, Math.min(t + 1, 7201), `at ${t}`);
+    // Each key holds what is within the horizon of its own last event, and the idle key still holds its one.
+    const a = t % 2 ? t : t - 1, b = t % 2 ? t - 1 : t;
+    const held = (last: number, first: number) => (last < first ? 0 : Math.floor((last - Math.max(first, last - 7200 + ((last - 7200 - first) % 2 ? 1 : 0))) / 2) + 1);
+    assert.equal(store.size, 1 + held(a, 1) + held(b, 2), `at ${t}`);
   }
-  assert.equal(store.keyCount, 2, 'the idle key is gone once its last event expired');
-  const a = store.events(partitionKey([{ k: 'entity', type: 'Ops::Agent', id: 'a' }]));
-  assert.equal(a.length, 3600);
-  assert.equal(a[0]!.ts, 3601);
+  assert.equal(store.keyCount, 3, 'nobody else\'s clock expires the idle key\'s event');
+  assert.equal(store.events(keyOf('idle')).length, 1);
+  const a = store.events(keyOf('a'));
+  assert.equal(a.length, 3601);
+  assert.equal(a[0]!.ts, 3599);
   assert.equal(a.at(-1)!.ts, 10799);
   assert.ok(a.every((ev, i) => i === 0 || ev.ts === a[i - 1]!.ts + 2));
-  // A jump beyond the horizon empties everything but the new event.
-  e.process(approved(1_000_000, 'c'));
-  assert.equal(store.size, 1);
-  assert.equal(store.keyCount, 1);
+  // The host says what time it is: the idle key's event has expired, and the others lose what that time expires.
+  assert.deepEqual(e.prune(10800), { events: 2, keys: 0 });
+  assert.equal(store.keyCount, 2);
+  assert.deepEqual(store.events(keyOf('idle')), []);
+  assert.equal(store.events(keyOf('a'))[0]!.ts, 3601);
+  // Pruning moved every key's clock to that time: an event from before it is late, on any key.
+  assert.deepEqual(e.process(approve(10799, 'idle')).reason, 'timestamp went backwards');
+  assert.equal(e.process(approved(10800, 'idle')).recorded, true);
+  // A jump beyond the horizon on one key empties that key and no other.
+  e.process(approved(1_000_000, 'a'));
+  assert.equal(store.events(keyOf('a')).length, 1);
+  assert.equal(store.events(keyOf('b')).length, 3601);
+  // Forgetting empty keys is a separate request, and forgets their clocks with them.
+  assert.deepEqual(e.prune(2_000_000, { dropEmptyKeys: true }), { events: 3603, keys: 3 });
+  assert.equal(store.size, 0);
+  assert.equal(store.lastTimestampOf(keyOf('a')), undefined);
+  // Pruning needs a time, and does nothing without a horizon.
+  assert.throws(() => e.prune(NaN), /current time/);
+  const forever = new Engine({ ...base, eventSchema: pinned('') });
+  forever.process(approved(0, 'a'));
+  assert.deepEqual(forever.prune(1_000_000_000), { events: 0, keys: 0 });
   // An event exactly on the horizon is kept; one second older is not.
   const s2 = new MemoryStore();
   const e2 = new Engine({ ...base, store: s2 });
@@ -134,7 +180,7 @@ test('eviction follows max_horizon across keys and compactions, and idle keys di
   assert.equal(s2.size, 3);
   e2.process(approved(7201, 'a'));
   assert.equal(s2.size, 3);
-  assert.deepEqual(s2.events(partitionKey([{ k: 'entity', type: 'Ops::Agent', id: 'a' }])).map((ev) => ev.ts), [1, 7200, 7201]);
+  assert.deepEqual(s2.events(keyOf('a')).map((ev) => ev.ts), [1, 7200, 7201]);
 });
 
 test('eviction costs what it evicts, not what is held', () => {
@@ -143,7 +189,7 @@ test('eviction costs what it evicts, not what is held', () => {
   const run = (maxHorizon: number) => {
     const store = new MemoryStore();
     const ev = approved(0, 'a');
-    const retention = { maxHorizon, historyLimit: 1_000_000, monotonicTime: true };
+    const retention = { maxHorizon, historyLimit: 1_000_000, monotonicTime: true, maxWindowBytes: Infinity };
     const started = performance.now();
     for (let t = 0; t < 300_000; t++) {
       ev.ts = t;
@@ -179,33 +225,55 @@ test('the store\'s copy of an event is deep and exact', () => {
   assert.deepStrictEqual(cloneEvent(odd), structuredClone(odd));
 });
 
-test('time is monotonic over the whole store, and a full store refuses instead of forgetting', () => {
-  const e = new Engine(base);
+test('time is monotonic per partition key, and a full key refuses instead of forgetting', () => {
+  const e = new Engine({ ...base, onHistoryGap: 'report' });
   assert.equal(e.process(approved(10, 'a')).recorded, true);
-  const late = e.process(approved(9, 'b'));
-  assert.deepEqual(late, { recorded: false, reason: 'timestamp went backwards' }, 'another key is still the same ordered history');
+  // One key's clock is not another's: an event stamped ahead on `a` does not make `b`'s events late.
+  assert.deepEqual(e.process(approved(9, 'b')), { recorded: true });
+  assert.deepEqual(e.process(approved(9, 'a')), { recorded: false, reason: 'timestamp went backwards' });
   // For a decision kind, the event is at fault and the deny says so, as for any event that does not conform.
-  assert.deepEqual(e.process(pay(9, 'b', 1)), { recorded: false, reason: 'timestamp went backwards', decision: { allowed: false, rules: [], errors: ['nonconforming decision event: timestamp went backwards'] } });
+  assert.deepEqual(e.process(pay(9, 'a', 1)), { recorded: false, reason: 'timestamp went backwards', decision: { allowed: false, rules: [], errors: ['nonconforming decision event: timestamp went backwards'] } });
   // A store that cannot take a good event is not the event's fault: the reason as it is.
   const tiny = new Engine({ ...base, historyLimit: 1 });
   tiny.process(pay(0, 'a', 1));
   assert.deepEqual(tiny.process(pay(1, 'a', 1)), { recorded: false, reason: 'history is full', decision: { allowed: false, rules: [], errors: ['history is full'] } });
-  assert.equal(e.process(approved(10, 'b')).recorded, true, 'equal timestamps are fine');
+  assert.equal(e.process(approved(10, 'a')).recorded, true, 'equal timestamps are fine');
 
-  // The limit counts every key.
+  // The limit is per key: a full key refuses its own events and nobody else's.
   const store = new MemoryStore();
-  const full = new Engine({ ...base, historyLimit: 3, store });
-  full.process(approved(0, 'a'));
-  full.process(approved(1, 'b'));
-  full.process(approved(2, 'c'));
-  assert.deepEqual(full.process(approved(3, 'd')), { recorded: false, reason: 'history is full' });
+  const full = new Engine({ ...base, historyLimit: 3, store, onHistoryGap: 'report' });
+  for (let t = 0; t < 3; t++) assert.equal(full.process(approved(t, 'a')).recorded, true);
+  assert.deepEqual(full.process(approved(3, 'a')), { recorded: false, reason: 'history is full' });
   const denied = full.process(pay(3, 'a', 1));
   assert.equal(denied.recorded, false);
   assert.deepEqual(denied.decision, { allowed: false, rules: [], errors: ['history is full'] });
   assert.equal(store.size, 3, 'nothing was dropped to make room');
+  for (const who of ['b', 'c', 'd']) assert.equal(full.process(approved(3, who)).recorded, true, `${who} is not affected`);
+  assert.equal(full.process(pay(4, 'b', 1)).decision!.allowed, true);
+  // A refused event changes nothing: not the key's clock, and not what it holds.
+  assert.deepEqual(full.process(approved(7000, 'a')), { recorded: false, reason: 'history is full' });
+  assert.equal(store.lastTimestampOf(partitionKey([{ k: 'entity', type: 'Ops::Agent', id: 'a' }])), 2);
+  assert.equal(full.process(approved(3, 'a')).recorded, false);
   // Room appears only when max_horizon expires something.
-  assert.equal(full.process(approved(7201, 'd')).recorded, true);
-  assert.equal(store.size, 3);
+  assert.equal(full.process(approved(7201, 'a')).recorded, true);
+  assert.deepEqual(store.events(partitionKey([{ k: 'entity', type: 'Ops::Agent', id: 'a' }])).map((ev) => ev.ts), [1, 2, 7201]);
+
+  // The store as a whole is capped too, as a guard on memory: then every key is refused, and says which cap.
+  const capped = new MemoryStore({ maxEvents: 3 });
+  const c = new Engine({ ...base, store: capped, onHistoryGap: 'report' });
+  for (const who of ['a', 'b', 'c']) assert.equal(c.process(approved(0, who)).recorded, true);
+  assert.deepEqual(c.process(approved(1, 'd')), { recorded: false, reason: 'the history store is full (maxEvents: 3 events over all keys)' });
+  assert.equal(c.process(pay(1, 'a', 1)).decision!.allowed, false);
+  assert.equal(capped.size, 3);
+  // What expires on the writing key makes room.
+  assert.equal(c.process(approved(7201, 'a')).recorded, true);
+  const bytes = new MemoryStore({ maxBytes: 1000 });
+  const byBytes = new Engine({ ...base, store: bytes, onHistoryGap: 'report' });
+  assert.equal(byBytes.process(approved(0, 'a')).recorded, true);
+  assert.ok(bytes.byteSize > 500 && bytes.byteSize < 1000, `${bytes.byteSize}`);
+  assert.deepEqual(byBytes.process(approved(1, 'b')), { recorded: false, reason: 'the history store is full (maxBytes: 1000 bytes over all keys)' });
+  for (const bad of [-1, 1.5, NaN, '3']) assert.throws(() => new MemoryStore({ maxEvents: bad as number }), /maxEvents must be/);
+  for (const bad of [-1, 1.5, NaN, '3']) assert.throws(() => new Engine({ ...base, historyLimit: bad as number }), /historyLimit must be/);
 
   // Without max_horizon nothing is ever dropped.
   const forever = new MemoryStore();
@@ -243,7 +311,10 @@ test('a store that throws or refuses is a deny, never an allow', () => {
   const broken: HistoryStore = { record: () => { throw new Error('disk on fire'); } };
   const e = new Engine({ ...base, store: broken });
   assert.deepEqual(e.process(pay(0, 'a', 1)), { recorded: false, reason: 'disk on fire', decision: { allowed: false, rules: [], errors: ['disk on fire'] } });
-  assert.deepEqual(e.process(approved(0, 'a')), { recorded: false, reason: 'disk on fire' });
+  // A refused history event leaves a gap, and a store that cannot record one makes the outcome say so.
+  const lost: Outcome = { recorded: false, reason: 'disk on fire', gapError: { key: '[{"entity":["Ops::Agent","a"]}]', cause: 'disk on fire', error: 'the history store does not track gaps' } };
+  assert.deepEqual(e.process(approved(0, 'a')), lost);
+  assert.deepEqual(new Engine({ ...base, store: broken, onHistoryGap: 'report' }).process(approved(0, 'a')), { recorded: false, reason: 'disk on fire' });
   const refusing: HistoryStore = { record: () => ({ recorded: false, reason: 'no' }) };
   assert.equal(new Engine({ ...base, policies: threshold(3), store: refusing }).process(pay(0, 'a', 1)).decision!.allowed, false);
   // An asynchronous store passed by mistake, or one that answers with nonsense: a deny with a reason, never an allow.
@@ -308,19 +379,21 @@ test('events round-trip through the codec exactly', () => {
     const text = encodeEvent(ev);
     assert.match(text, /^[\u0020-\u007e]*$/, 'printable ASCII: storable as Postgres text whatever the strings held');
     const back = decodeEvent(text, ev.ts);
-    assert.deepStrictEqual(back, ev);
+    // A decoded event has no prototype (a missing principal is missing, whatever Object.prototype holds); its fields are the event's.
+    assert.equal(Object.getPrototypeOf(back), null);
+    assert.deepStrictEqual({ ...back }, ev);
     // Order is part of "exactly": deepStrictEqual does not look at it for Maps.
     assert.deepStrictEqual([...back.logged.keys()], [...ev.logged.keys()]);
     assert.deepStrictEqual([...back.entities.keys()], [...ev.entities.keys()]);
     assert.equal(encodeEvent(back), text);
   }
   // The trace parser's own events too.
-  for (const ev of randomTrace(rng(4), 200)) assert.deepStrictEqual(decodeEvent(encodeEvent(ev), ev.ts), ev);
+  for (const ev of randomTrace(rng(4), 200)) assert.deepStrictEqual({ ...decodeEvent(encodeEvent(ev), ev.ts) }, ev);
   // 64-bit integers beyond 2^53, field order with integer-like names, and hostile names.
   const ev = pay(1, 'a', 1);
   ev.logged.set('big', { k: 'record', fields: new Map([['10', { k: 'long', v: 2n ** 63n - 1n }], ['2', { k: 'long', v: -(2n ** 63n) }], ['__proto__', { k: 'decimal', v: 9007199254740993n }]]) });
   const back = decodeEvent(encodeEvent(ev), 1);
-  assert.deepStrictEqual(back, ev);
+  assert.deepStrictEqual({ ...back }, ev);
   const big = back.logged.get('big') as { fields: Map<string, { v: bigint }> };
   assert.deepStrictEqual([...big.fields.keys()], ['10', '2', '__proto__']);
   assert.equal(big.fields.get('10')!.v, 9223372036854775807n);
@@ -461,15 +534,16 @@ test('package.json: a separate postgres entry, pg optional, no runtime dependenc
 
 test('the test-only clock is not reachable from the public Postgres entry point', async () => {
   const entry = await import('../src/postgres.ts');
-  const internal = await import('../src/postgres-store.ts');
+  const internal = await import('../src/internal/test-hooks.ts');
   assert.equal(typeof internal.unsafeSetTestHooks, 'function');
+  assert.equal('unsafeSetTestHooks' in (await import('../src/postgres-store.ts')), false);
   assert.equal('unsafeSetTestHooks' in entry, false);
   for (const [name, value] of Object.entries(entry)) assert.notEqual(value, internal.unsafeSetTestHooks, name);
   // Nor from the constructor: unknown options are not a way in.
   const pool = { connect: () => Promise.reject(new Error('never')) };
   const store = new entry.PostgresStore({ pool, definition: 'x', now: () => 5, hooks: { now: () => 5 } } as never);
   assert.deepEqual(Object.keys(store).filter((k) => /hook|now|clock/i.test(k)), []);
-  assert.doesNotMatch(readFileSync(join(root, 'src/postgres.ts'), 'utf8'), /unsafeSetTestHooks|TestHooks/);
+  assert.doesNotMatch(readFileSync(join(root, 'src/postgres.ts'), 'utf8'), /unsafeSetTestHooks|TestHooks|test-hooks/);
 });
 
 test('policies', () => {

@@ -1,11 +1,23 @@
 /**
- * The key to loading a policy set without validation. It exists for the
- * conformance tests only: the reference's corpus harness replays some policy
- * sets its own validator rejects, and comparing verdicts on those needs the
- * same path.
+ * Loading a policy set without validation. It exists for the conformance
+ * tests only: the reference's corpus harness replays some policy sets its own
+ * validator rejects, and comparing verdicts on those needs the same path.
  *
- * Nothing re-exports this module. The package's `exports` map names only the
- * entry point, so code that depends on the package cannot import the key, and
- * without the key an `Engine` always validates.
+ * `unvalidated(() => new Engine(options))` turns validation off for the
+ * engines constructed, synchronously, inside the callback.
+ *
+ * This file is not part of the published package. `scripts/build.mjs`
+ * replaces it in `dist/` with a stub in which `validationIsOff` is always
+ * false and `unvalidated` throws, so a published `Engine` always validates
+ * and nothing in the tarball can turn that off, by any import path.
  */
-export const UNVALIDATED: unique symbol = Symbol('dogwood-ts unvalidated load');
+let depth = 0;
+
+/** Is an `unvalidated` callback running? Read by the `Engine` constructor. */
+export const validationIsOff = (): boolean => depth > 0;
+
+/** Run `build` with validation off. Tests only. */
+export function unvalidated<T>(build: () => T): T {
+  depth++;
+  try { return build(); } finally { depth--; }
+}

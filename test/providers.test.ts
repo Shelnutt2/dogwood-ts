@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DogwoodError, Engine, decimal, parseTraceLine, type Options, type ProviderData, type ProviderImplementation, type ProviderOptions } from '../src/index.ts';
 import type { ProviderArgExpr } from '../src/ast.ts';
-import { UNVALIDATED } from '../src/internal/unvalidated.ts';
+import { unvalidated } from '../src/internal/unvalidated.ts';
 import { REFERENCE_CONTEXT_FALLBACK, resolveArg } from '../src/providers.ts';
 import { CASES, compare, recorded } from './provider-differential.ts';
 
@@ -315,7 +315,7 @@ test('a policy set that cannot work is rejected at load', () => {
     assert.throws(() => engine(policies, implementations, {}, options), (e) => e instanceof DogwoodError && reason.test(e.message), `${policies} should be rejected for ${reason}`);
   // Undeclared provider, with and without validation.
   rejects(`permit (${READ}) when { Risk::Nope(context.input.document).ok };`, ok, /provider `Risk::Nope` is not present in the provider declarations/);
-  assert.throws(() => new Engine({ policies: `permit (${READ}) when { Risk::Nope(context.input.document).ok };`, schema, providers: { declarations, implementations: ok } }, UNVALIDATED),
+  assert.throws(() => unvalidated(() => new Engine({ policies: `permit (${READ}) when { Risk::Nope(context.input.document).ok };`, schema, providers: { declarations, implementations: ok } })),
     (e) => e instanceof DogwoodError && /provider `Risk::Nope` has no implementation/.test(e.message));
   // Undeclared method, wrong arity, wrong argument type.
   rejects(`permit (${READ}) when { Risk::Score(context.input.document).nope() };`, ok, /provider `Risk::Score`: method `nope` is not declared \(declared methods on `Risk::Score` are: above, level\)/);

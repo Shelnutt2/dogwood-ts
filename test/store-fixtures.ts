@@ -87,7 +87,8 @@ export function randomTrace(r: Rng, length: number, agents = ['a', 'b', 'c']): E
   let ts = r.int(100);
   for (let i = 0; i < length; i++) {
     ts += r.pick([0, 0, 0, 1, 1, 5, 30, 60, 300, 600, 1800, 3600, 3601, 7200, 7201, 9000]);
-    const at = r.int(40) === 0 ? ts - r.int(50) - 1 : ts; // now and then, a timestamp that goes backwards
+    // Now and then, a timestamp that goes backwards: by a little, or by enough to be behind the same agent's last event.
+    const at = r.int(40) === 0 ? ts - r.int(50) - 1 : r.int(40) === 0 ? ts - r.int(8000) - 1 : ts;
     const who = r.pick(agents), invoice = r.pick(['inv1', 'inv2']);
     const make = r.pick([
       () => pay(at, who, r.pick([1, 200, 600, 1001]), invoice),

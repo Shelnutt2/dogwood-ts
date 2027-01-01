@@ -95,8 +95,9 @@ test('an event waiting on its key is not refused because other keys moved on in 
   g.release('slow');
   assert.deepEqual(await second, { recorded: true, decision: ALLOW }, 'it was recorded, in call order, at its own time');
   assert.deepEqual(await first, { recorded: true, decision: ALLOW });
-  // The store's clock is the whole store's all the same: a call that arrives late is refused.
-  assert.deepEqual(await e.processAsync(pay(499, 'alice', 1, 'fast')), { recorded: false, reason: 'timestamp went backwards', decision: { allowed: false, rules: [], errors: ['nonconforming decision event: timestamp went backwards'] } });
+  // A key's clock is its own: bob's 500 does not make alice's 12 late, but her own 11 makes her 10 late.
+  assert.equal((await e.processAsync(pay(12, 'alice', 1, 'fast'))).recorded, true);
+  assert.deepEqual(await e.processAsync(pay(10, 'alice', 1, 'fast')), { recorded: false, reason: 'timestamp went backwards', decision: { allowed: false, rules: [], errors: ['nonconforming decision event: timestamp went backwards'] } });
 });
 
 test('a waiting decision keeps the history it arrived to, through eviction and compaction', async () => {
@@ -112,8 +113,8 @@ test('a waiting decision keeps the history it arrived to, through eviction and c
   const waitingOnKey = e.processAsync(pay(301, 'alice', 1, 'later'));
   assert.equal(store.size, 203);
   // Far beyond max_horizon: everything alice has is evicted, and her log is gone.
-  assert.equal(e.process(approved(1_000_000, 'bob')).recorded, true);
-  assert.equal(store.size, 1);
+  assert.deepEqual(e.prune(1_000_000), { events: 203, keys: 0 });
+  assert.equal(store.size, 0);
   assert.deepEqual(store.events(keyOf('alice')), []);
   g.release('slow');
   assert.deepEqual((await waitingOnProvider).decision, ALLOW, 'the approval it arrived to is still what it is decided against');

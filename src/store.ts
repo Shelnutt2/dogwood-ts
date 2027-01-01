@@ -5,7 +5,9 @@
  * History is partitioned by key (the values of the pins shared by every event
  * kind; one global key when there are none). A decision sees its own key's
  * events and nothing else, so a store indexes by key and a decision never
- * touches another key's events.
+ * touches another key's events. Everything a store keeps about time, limits
+ * and gaps is kept per key as well: what happens on one key cannot refuse,
+ * evict or deny anything on another.
  *
  * A store owns the whole "record, then decide" step so that it can make it
  * atomic: the in-memory store by being synchronous, the Postgres store by
@@ -13,6 +15,7 @@
  */
 import type { Decision } from './engine.ts';
 import { DogwoodError } from './lexer.ts';
+import { own } from './own.ts';
 import type { Event } from './trace.ts';
 import type { Value } from './values.ts';
 
@@ -28,9 +31,40 @@ export interface HistoryWindow {
 }
 
 /**
+ * A known hole in one key's history: a history-only event of that key was
+ * refused, so a fact that policies may depend on is missing. While a key has
+ * an open gap, an engine with `onHistoryGap: 'deny'` (the default) denies
+ * every decision on it. See docs/stores.md, "Gaps".
+ */
+export interface HistoryGap {
+  /** The partition key (`partitionKey`, `Engine.keyOf`). */
+  key: string;
+  /** Why the most recent refused event was refused. */
+  cause: string;
+  /**
+   * A timestamp, in seconds, no earlier than the most recent lost event: the
+   * later of that event's own timestamp and the key's clock when it was
+   * refused. Absent only in the in-memory store, when the event had no usable
+   * timestamp and the key no history; it is then the timestamp of the next
+   * event recorded on the key.
+   */
+  at?: number;
+  /**
+   * The first timestamp at which the gap no longer matters: `at` plus
+   * `max_horizon` plus one, when the event schema declares a `max_horizon`.
+   * The gap clears by itself when the key's clock gets there. Absent: only
+   * `acknowledgeGap` clears it.
+   */
+  clearsAt?: number;
+  /** History events refused on the key since the gap opened. */
+  count: number;
+}
+
+/**
  * The decision step: the verdict for `event`, which is the last event of
  * `window`. Supplied by the engine; does not throw (the engine turns an
- * evaluation error into a deny before it gets here).
+ * evaluation error into a deny before it gets here). `gap` is the key's open
+ * gap, if the store tracks gaps and the key has one.
  *
  * Under `Engine.processAsync` the verdict may have to wait for an
  * asynchronous information provider. A synchronous store cannot wait, so
@@ -38,25 +72,36 @@ export interface HistoryWindow {
  * verdict after `record` has returned, over its own copy of the window. A
  * store must therefore not keep or act on the `Decision` it gets here.
  */
-export type DecideFn = (window: HistoryWindow, event: Event) => Decision;
+export type DecideFn = (window: HistoryWindow, event: Event, gap?: HistoryGap) => Decision;
 /**
  * As `DecideFn`, for stores that hold a key while the decision waits for
  * information providers: the promise settles with the final verdict.
  */
-export type AsyncDecideFn = (window: HistoryWindow, event: Event) => Decision | Promise<Decision>;
+export type AsyncDecideFn = (window: HistoryWindow, event: Event, gap?: HistoryGap) => Decision | Promise<Decision>;
+
+/** Default for `Options.historyLimit`: events kept per partition key. */
+export const DEFAULT_HISTORY_LIMIT = 100_000;
+/** Default for `Options.maxEventBytes`: 1 MiB. */
+export const DEFAULT_MAX_EVENT_BYTES = 1024 * 1024;
+/** Default for `Options.maxWindowBytes`: 64 MiB. */
+export const DEFAULT_MAX_WINDOW_BYTES = 64 * 1024 * 1024;
 
 /** How much history is kept. Derived by the engine from its options and event schema. */
 export interface Retention {
   /**
    * Seconds, from `max_horizon` in the event schema. Events older than this,
-   * counted back from the event being recorded, are dropped and are never
-   * visible to a decision. Absent: nothing is ever dropped.
+   * counted back from the event being recorded on the same key, are dropped
+   * and are never visible to a decision. Absent: nothing is ever dropped.
    */
   maxHorizon?: number;
-  /** Most events kept. When full, the store refuses the event; it never forgets one to make room. */
+  /** Most events kept for one partition key. When the key is full, the store refuses the event; it never forgets one to make room. */
   historyLimit: number;
-  /** Refuse an event whose timestamp is earlier than the last recorded one. */
+  /** Refuse an event whose timestamp is earlier than the last one recorded on the same key. */
   monotonicTime: boolean;
+  /** Largest event a store takes, in bytes of its stored form. Default `DEFAULT_MAX_EVENT_BYTES`. */
+  maxEventBytes?: number;
+  /** Most bytes of events kept for one partition key, which is also the most a decision loads. Default `DEFAULT_MAX_WINDOW_BYTES`. */
+  maxWindowBytes?: number;
 }
 
 export interface RecordRequest<D = DecideFn> {
@@ -67,6 +112,14 @@ export interface RecordRequest<D = DecideFn> {
   /** Null for history-only event kinds. */
   decide: D | null;
   retention: Retention;
+  /** The event's estimated size in bytes, when the caller measured it (the engine does, as it copies the event). */
+  bytes?: number;
+  /**
+   * `event` is the store's to keep: nothing else holds a reference to it or
+   * to anything inside it. The engine sets this (its event is a private
+   * snapshot); without it a store must copy the event before keeping it.
+   */
+  owned?: boolean;
 }
 
 export type RecordResult =
@@ -91,14 +144,34 @@ export type RecordResult =
       nonconforming?: true;
     };
 
+/** What `prune` removed. */
+export interface PruneResult { /** Events deleted. */ events: number; /** Key rows deleted. */ keys: number }
+
 /**
  * A synchronous store. `record` must be atomic: either the event is in
  * history and `decide` (if any) ran over a window that ends with it, or
  * nothing changed and the result says why. Throwing counts as a refusal; the
  * store must then be unchanged.
+ *
+ * The optional methods are how a store takes part in gap tracking
+ * (`onHistoryGap`). A store without them tracks no gaps: the engine then
+ * reports a refused history event and says it could not record the gap.
  */
 export interface HistoryStore {
   record(request: RecordRequest): RecordResult;
+  /** Open a gap on `key`, or add to the one it has. `at` is the refused event's timestamp, when it had a usable one. */
+  openGap?(key: string, cause: string, at: number | undefined, retention: Retention): HistoryGap;
+  /** Clear the key's gap. Returns what was cleared, or null when it had none. */
+  acknowledgeGap?(key: string): HistoryGap | null;
+  /** Every open gap. */
+  gaps?(): HistoryGap[];
+  /** The open gap of one key, or null. */
+  gap?(key: string): HistoryGap | null;
+  /**
+   * Drop what `max_horizon` has expired as of `now` (seconds, in the epoch
+   * of event timestamps) on keys that are not being written to.
+   */
+  prune?(now: number, retention: Retention, options?: { dropEmptyKeys?: boolean }): PruneResult;
 }
 
 /**
@@ -212,41 +285,125 @@ export function cloneEvent(ev: Event): Event {
   }
 }
 
-/** A FIFO of one key's events: `events[head..]` are live. */
-interface KeyLog { events: Event[]; head: number }
+/**
+ * An event's estimated size in bytes: one per string character and 16 per
+ * value, the measure `maxEventBytes` and `maxWindowBytes` use in this store.
+ * The engine measures exactly this as it copies an event (`snapshot.ts`);
+ * this is for callers that hand a store an event directly.
+ */
+export function estimateBytes(ev: Event): number {
+  // The event and its scalar fields.
+  let values = 8, chars = ev.ns.length + ev.action.length + ev.kind.length;
+  const uid = (u: { type: string; id: string }): void => { values += 3; chars += u.type.length + u.id.length; };
+  const value = (v: Value): void => {
+    if (typeof v === 'string') { values++; chars += v.length; return; }
+    if (typeof v !== 'object' || v === null) { values++; return; }
+    if (v.k === 'entity') { values += 4; chars += v.type.length + v.id.length; }
+    else if (v.k === 'set') { values++; for (const x of v.items) value(x); }
+    else if (v.k === 'record') { values++; fields(v.fields); }
+    else values++;
+  };
+  const fields = (m: Map<string, Value>): void => { for (const [k, v] of m) { chars += k.length; value(v); } };
+  if (ev.principal) uid(ev.principal);
+  if (ev.resource) uid(ev.resource);
+  fields(ev.logged);
+  fields(ev.context);
+  for (const [id, e] of ev.entities) {
+    values += 6;
+    chars += id.length;
+    for (const p of e.parents) uid(p);
+    fields(e.attrs);
+    if (e.tags) { values++; fields(e.tags); }
+  }
+  return chars + 16 * values;
+}
+
+/** One key: its live events (`events[head..]`), their sizes, its clock and its gap. */
+interface KeyLog {
+  events: Event[];
+  /** `sizes[i]` is the estimated size of `events[i]`. */
+  sizes: number[];
+  head: number;
+  /** Estimated bytes of the live events. */
+  bytes: number;
+  /** Timestamp of the last event recorded on this key: its clock. Kept when the key's events have all expired. */
+  last: number | undefined;
+  gap?: { cause: string; at: number | undefined; clearsAt: number | undefined; count: number };
+}
 
 /** Drop a dead prefix once it is at least this long and at least half the array, so compaction is amortized O(1) per dropped entry. */
 const COMPACT_AT = 64;
+
+export interface MemoryStoreOptions {
+  /**
+   * Most events held over all partition keys. When reached, every new event
+   * is refused until events expire (`max_horizon`) or are pruned. Default
+   * 1,000,000. The per-key limit is the engine's `historyLimit`.
+   */
+  maxEvents?: number;
+  /** Most estimated bytes of events held over all partition keys. Default 1 GiB. */
+  maxBytes?: number;
+}
+export interface MemoryPruneOptions {
+  /**
+   * Also forget a key that has no events left and no open gap. That forgets
+   * its clock, so an event stamped before `now` would then be accepted on it
+   * with its expired history gone: turn this on only if no event older than
+   * `now` can still arrive. Default false.
+   */
+  dropEmptyKeys?: boolean;
+}
+
+const limit = (n: unknown, fallback: number, what: string): number => {
+  if (n === undefined) return fallback;
+  if (typeof n !== 'number' || Number.isNaN(n) || n < 0 || (n !== Infinity && !Number.isSafeInteger(n))) throw new DogwoodError(`${what} must be a non-negative integer or Infinity`);
+  return n;
+};
 
 /**
  * The default store: everything in this process's memory, nothing shared,
  * nothing persisted.
  *
  * - Events are indexed by partition key; a decision reads only its key's log.
- * - `monotonicTime` is global, as in the reference's live authorizer: one
- *   store is one ordered history, so an event may not be earlier than the
- *   last event recorded under any key.
- * - `max_horizon` eviction is global and costs O(evicted): because time is
- *   monotonic, the oldest event overall is the head of a queue, and it is
- *   also the head of its own key's log. (With `monotonicTime` off nothing is
- *   evicted, as before.)
- * - `historyLimit` counts events over all keys, after eviction. When it is
- *   reached the event is refused; nothing is forgotten to make room.
+ * - Time is per key. With `monotonicTime`, an event may not be earlier than
+ *   the last event recorded on the same key; what other keys have recorded
+ *   does not matter. (The reference's live authorizer keeps one clock for the
+ *   whole instance. Here one key's clock cannot refuse another key's events.)
+ * - `max_horizon` eviction is per key and costs O(evicted): recording an
+ *   event drops that key's events that are older than the horizon, counted
+ *   back from it. A key that is not written to keeps its last events until
+ *   `prune(now)` is called. (With `monotonicTime` off nothing is evicted.)
+ * - Limits are per key first: `historyLimit` events and `maxWindowBytes`
+ *   bytes. A full key refuses its own events and nobody else's. The store as
+ *   a whole is capped too (`maxEvents`, `maxBytes`), as a guard on the
+ *   process's memory. Nothing is ever forgotten to make room.
+ * - Gaps are per key (`openGap`, `acknowledgeGap`, `gaps`).
  */
 export class MemoryStore implements HistoryStore {
   private logs = new Map<string, KeyLog>();
-  /** The key of every live event, in arrival order. */
-  private order: string[] = [];
-  private orderHead = 0;
   private count = 0;
+  private bytes = 0;
+  private nonEmpty = 0;
   private last: number | undefined;
+  private maxEvents: number;
+  private maxBytes: number;
+
+  constructor(options: MemoryStoreOptions = {}) {
+    const has = (k: keyof MemoryStoreOptions) => (options !== null && typeof options === 'object' && Object.hasOwn(options, k) ? options[k] : undefined);
+    this.maxEvents = limit(has('maxEvents'), 1_000_000, 'maxEvents');
+    this.maxBytes = limit(has('maxBytes'), 1024 * 1024 * 1024, 'maxBytes');
+  }
 
   /** Events currently held, over all keys. */
   get size(): number { return this.count; }
+  /** Estimated bytes of the events currently held, over all keys. */
+  get byteSize(): number { return this.bytes; }
   /** Partition keys that currently hold at least one event. */
-  get keyCount(): number { return this.logs.size; }
-  /** Timestamp of the most recently recorded event. */
+  get keyCount(): number { return this.nonEmpty; }
+  /** Timestamp of the most recently recorded event, on any key. */
   get lastTimestamp(): number | undefined { return this.last; }
+  /** The clock of one key: the timestamp of the last event recorded on it. */
+  lastTimestampOf(key: string): number | undefined { return this.logs.get(key)?.last; }
 
   /** The live events of one key, oldest first (a copy). */
   events(key: string): Event[] {
@@ -256,36 +413,166 @@ export class MemoryStore implements HistoryStore {
 
   record(request: RecordRequest): RecordResult {
     const { key, event: ev, decide, retention } = request;
-    if (retention.monotonicTime && this.last !== undefined && ev.ts < this.last) return { recorded: false, reason: 'timestamp went backwards', nonconforming: true };
-    // No policy the schema accepts can look further back than max_horizon.
-    if (retention.maxHorizon && retention.monotonicTime) this.evict(ev.ts - retention.maxHorizon);
-    if (this.count >= retention.historyLimit) return { recorded: false, reason: 'history is full' };
-
-    const stored = cloneEvent(ev);
+    // Read once: everything below uses this number, whatever `ev` is.
+    const ts = ev.ts;
+    if (typeof ts !== 'number' || !Number.isSafeInteger(ts)) return { recorded: false, reason: 'timestamp is not an integer', nonconforming: true };
     let log = this.logs.get(key);
-    if (!log) this.logs.set(key, (log = { events: [], head: 0 }));
+    if (retention.monotonicTime && log?.last !== undefined && ts < log.last) return { recorded: false, reason: 'timestamp went backwards', nonconforming: true };
+    // Optional fields are read as own properties: a request or a retention object that lacks one lacks it.
+    const maxHorizon = own(retention, 'maxHorizon');
+    const bytes = own(request, 'bytes') ?? estimateBytes(ev);
+    const maxEventBytes = own(retention, 'maxEventBytes') ?? DEFAULT_MAX_EVENT_BYTES;
+    if (!(bytes <= maxEventBytes)) return { recorded: false, reason: `the event is larger than maxEventBytes (about ${bytes} bytes; the limit is ${maxEventBytes})` };
+
+    // What max_horizon has expired on this key, counted back from this event. Nothing is dropped yet:
+    // a refused event changes nothing.
+    const maxWindowBytes = own(retention, 'maxWindowBytes') ?? DEFAULT_MAX_WINDOW_BYTES;
+    const cutoff = maxHorizon && retention.monotonicTime ? ts - maxHorizon : undefined;
+    let expired = 0, expiredBytes = 0;
+    if (log && cutoff !== undefined && Number.isSafeInteger(cutoff)) {
+      for (let i = log.head; i < log.events.length && log.events[i]!.ts < cutoff; i++) { expired++; expiredBytes += log.sizes[i]!; }
+    }
+    const held = log ? log.events.length - log.head - expired : 0;
+    const heldBytes = log ? log.bytes - expiredBytes : 0;
+    if (held >= retention.historyLimit) return { recorded: false, reason: 'history is full' };
+    if (!(heldBytes + bytes <= maxWindowBytes)) return { recorded: false, reason: `history is full: the key's events would take more than maxWindowBytes (${maxWindowBytes} bytes)` };
+    if (this.count - expired >= this.maxEvents) return { recorded: false, reason: `the history store is full (maxEvents: ${this.maxEvents} events over all keys)` };
+    if (!(this.bytes - expiredBytes + bytes <= this.maxBytes)) return { recorded: false, reason: `the history store is full (maxBytes: ${this.maxBytes} bytes over all keys)` };
+
+    // Accepted. No policy the schema accepts can look further back than max_horizon.
+    if (log && cutoff !== undefined) this.evict(log, cutoff);
+    if (log) this.settleGap(log, ts, retention);
+
+    const stored = own(request, 'owned') === true ? ev : cloneEvent(ev);
+    // The timestamp that was checked is the one that is stored.
+    if (stored.ts !== ts) stored.ts = ts;
+    if (!log) this.logs.set(key, (log = { events: [], sizes: [], head: 0, bytes: 0, last: undefined }));
+    if (log.events.length === log.head) this.nonEmpty++;
     log.events.push(stored);
-    this.order.push(key);
+    log.sizes.push(bytes);
+    log.bytes += bytes;
+    log.last = ts;
     this.count++;
-    this.last = ev.ts;
+    this.bytes += bytes;
+    this.last = ts;
     if (!decide) return { recorded: true };
-    return { recorded: true, decision: decide({ events: log.events, start: log.head }, ev) };
+    const gap = log.gap ? view(key, log.gap) : undefined;
+    return { recorded: true, decision: gap ? decide({ events: log.events, start: log.head }, stored, gap) : decide({ events: log.events, start: log.head }, stored) };
   }
 
-  /** Drop the oldest events while they are older than `cutoff`. Stops at the first that is not. */
-  private evict(cutoff: number): void {
-    while (this.orderHead < this.order.length) {
-      const key = this.order[this.orderHead]!;
-      const log = this.logs.get(key)!;
-      if (log.events[log.head]!.ts >= cutoff) break;
+  /** Drop one key's oldest events while they are older than `cutoff`. Stops at the first that is not. Returns how many went. */
+  private evict(log: KeyLog, cutoff: number): number {
+    // A cutoff that is not a number in range evicts nothing: `ts >= NaN` is never true, and would drop everything.
+    if (!Number.isSafeInteger(cutoff)) return 0;
+    const from = log.head;
+    while (log.head < log.events.length && log.events[log.head]!.ts < cutoff) {
       // Release the reference now; the slot itself goes at the next compaction.
       log.events[log.head] = undefined as unknown as Event;
+      const size = log.sizes[log.head]!;
+      log.bytes -= size;
+      this.bytes -= size;
       log.head++;
-      this.orderHead++;
-      this.count--;
-      if (log.head === log.events.length) this.logs.delete(key);
-      else if (log.head >= COMPACT_AT && log.head * 2 >= log.events.length) { log.events.splice(0, log.head); log.head = 0; }
     }
-    if (this.orderHead >= COMPACT_AT && this.orderHead * 2 >= this.order.length) { this.order.splice(0, this.orderHead); this.orderHead = 0; }
+    const dropped = log.head - from;
+    if (dropped === 0) return 0;
+    this.count -= dropped;
+    if (log.head === log.events.length) {
+      // The key stays, empty: its clock and its gap outlive its events.
+      this.nonEmpty--;
+      log.events = [];
+      log.sizes = [];
+      log.head = 0;
+      log.bytes = 0;
+    } else if (log.head >= COMPACT_AT && log.head * 2 >= log.events.length) {
+      log.events.splice(0, log.head);
+      log.sizes.splice(0, log.head);
+      log.head = 0;
+    }
+    return dropped;
   }
+
+  /** Date a gap that has no time yet, and clear one the key's clock has passed. `ts` is the clock the key is about to have. */
+  private settleGap(log: KeyLog, ts: number, retention: Retention): void {
+    const gap = log.gap;
+    if (!gap) return;
+    if (gap.at === undefined) {
+      gap.at = ts;
+      gap.clearsAt = clearsAt(ts, retention);
+    }
+    // The same edge as eviction: an event at `at` is visible to a decision at `ts` while `at >= ts - max_horizon`.
+    if (gap.clearsAt !== undefined && ts >= gap.clearsAt) delete log.gap;
+  }
+
+  openGap(key: string, cause: string, at: number | undefined, retention: Retention): HistoryGap {
+    let log = this.logs.get(key);
+    if (!log) this.logs.set(key, (log = { events: [], sizes: [], head: 0, bytes: 0, last: undefined }));
+    // No earlier than the lost event: the later of its own timestamp and the key's clock.
+    const given = typeof at === 'number' && Number.isSafeInteger(at) ? at : undefined;
+    let when = given === undefined ? log.last : log.last === undefined ? given : Math.max(given, log.last);
+    if (log.gap?.at !== undefined) when = when === undefined ? log.gap.at : Math.max(when, log.gap.at);
+    log.gap = { cause, at: when, clearsAt: when === undefined ? undefined : clearsAt(when, retention), count: (log.gap?.count ?? 0) + 1 };
+    return view(key, log.gap);
+  }
+
+  acknowledgeGap(key: string): HistoryGap | null {
+    const log = this.logs.get(key);
+    if (!log?.gap) return null;
+    const cleared = view(key, log.gap);
+    delete log.gap;
+    return cleared;
+  }
+
+  /** The open gap of one key, or null. */
+  gap(key: string): HistoryGap | null {
+    const log = this.logs.get(key);
+    if (!log?.gap) return null;
+    if (log.gap.clearsAt !== undefined && log.last !== undefined && log.last >= log.gap.clearsAt) { delete log.gap; return null; }
+    return view(key, log.gap);
+  }
+
+  gaps(): HistoryGap[] {
+    const out: HistoryGap[] = [];
+    for (const key of this.logs.keys()) {
+      const g = this.gap(key);
+      if (g) out.push(g);
+    }
+    return out;
+  }
+
+  /**
+   * Tell the store what time it is, in the unit and epoch of event
+   * timestamps, so that keys nobody writes to can let go of what
+   * `max_horizon` has expired. Every key's clock moves up to `now` (an event
+   * stamped earlier is then refused on it), its expired events are dropped,
+   * and a gap its clock has passed is cleared. Does nothing without a
+   * `max_horizon`, or with `monotonicTime` off.
+   */
+  prune(now: number, retention: Retention, options: MemoryPruneOptions = {}): PruneResult {
+    if (typeof now !== 'number' || !Number.isSafeInteger(now)) throw new DogwoodError('prune needs the current time as an integer number of seconds');
+    const result: PruneResult = { events: 0, keys: 0 };
+    const maxHorizon = own(retention, 'maxHorizon');
+    if (!maxHorizon || !retention.monotonicTime) return result;
+    const drop = options !== null && typeof options === 'object' && Object.hasOwn(options, 'dropEmptyKeys') && options.dropEmptyKeys === true;
+    for (const [key, log] of this.logs) {
+      if (log.last === undefined || log.last < now) log.last = now;
+      result.events += this.evict(log, log.last - maxHorizon);
+      this.settleGap(log, log.last, retention);
+      if (drop && log.events.length === log.head && !log.gap) { this.logs.delete(key); result.keys++; }
+    }
+    return result;
+  }
+}
+
+/** When a gap at `at` stops mattering, under `retention`. */
+function clearsAt(at: number, retention: Retention): number | undefined {
+  const maxHorizon = own(retention, 'maxHorizon');
+  if (!maxHorizon || !retention.monotonicTime) return undefined;
+  const t = at + maxHorizon + 1;
+  return Number.isSafeInteger(t) ? t : undefined;
+}
+function view(key: string, gap: NonNullable<KeyLog['gap']>): HistoryGap {
+  const out: HistoryGap = { key, cause: gap.cause, count: gap.count };
+  if (gap.at !== undefined) out.at = gap.at;
+  if (gap.clearsAt !== undefined) out.clearsAt = gap.clearsAt;
+  return out;
 }
