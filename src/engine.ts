@@ -8,9 +8,11 @@ import { parse } from './parser.ts';
 import { assertWellTypedWithProviders } from './provider-typecheck.ts';
 import { validateProviders } from './provider-validate.ts';
 import { DEFAULT_TIMEOUT_MS, ProviderRun, ProviderSuspend, exportEnums, loadImplementations, parseDeclarations, renameEnumLiterals, requireImplementations, resolveProviders, type Declarations, type ProviderOptions, type ProviderSet } from './providers.ts';
+import { KeyedQueue } from './keyed-queue.ts';
 import { failsClosed, nonconformingDecisionEvent } from './request-conformance.ts';
 import { checkTemporalValidity } from './temporal-validity.ts';
 import { DEFAULT_EVENT_SCHEMA, conforms, parseEventSchema, parseSchema, resolve, type ActionDecl, type EventDecl, type EventSchema, type FieldSpec, type Pin, type Schema, type Type } from './schema.ts';
+import { MemoryStore, partitionKey, type HistoryStore, type HistoryWindow, type RecordResult, type Retention } from './store.ts';
 import { UNVALIDATED } from './internal/unvalidated.ts';
 import { Monitor, field, requestEnv } from './temporal.ts';
 import type { EntityData, Event } from './trace.ts';
@@ -35,8 +37,12 @@ export interface Options extends ValidateOptions {
    * Most events kept. When full, new events are refused (and requests denied)
    * rather than silently forgetting history. Default 100000. Declare
    * `max_horizon` in the event schema so old events can be dropped safely.
+   * The in-memory store counts events over all partition keys; the Postgres
+   * store counts per key (see docs/stores.md).
    */
   historyLimit?: number;
+  /** Where history lives. Default: a new in-memory `MemoryStore`, private to this engine. */
+  store?: HistoryStore;
   /** Upper bound on temporal evaluation steps per request. */
   stepBudget?: number;
   /** Information providers: their declarations and implementations. See docs/providers.md. */
@@ -68,13 +74,12 @@ export class Engine {
   private events: EventSchema;
   /** Pins shared by every event kind; history is partitioned by them. */
   private partition: Pin[];
-  private history: Event[] = [];
+  private store: HistoryStore;
+  private retention: Retention;
   private options: Options;
   private providers: ProviderSet;
-  /** `processAsync` calls run one at a time, in call order: each starts when this settles. */
-  private queue: Promise<unknown> = Promise.resolve();
-  /** How many `processAsync` calls have not finished. */
-  private inFlight = 0;
+  /** `processAsync` decisions that have to wait: one at a time per partition key, in call order. */
+  private queue = new KeyedQueue();
   /** What loading accepted but the reference deprecates (an unknown `paramType` in a provider declaration). */
   readonly warnings: string[] = [];
 
@@ -86,6 +91,8 @@ export class Engine {
     this.options = options;
     this.schema = parseSchema(options.schema);
     this.events = parseEventSchema(options.eventSchema ?? DEFAULT_EVENT_SCHEMA);
+    this.store = options.store ?? new MemoryStore();
+    this.retention = { maxHorizon: this.events.maxHorizon, historyLimit: options.historyLimit ?? 100_000, monotonicTime: options.monotonicTime !== false };
     const declared: Declarations = options.providers ? parseDeclarations(options.providers.declarations) : { providers: new Map(), enums: new Map() };
     const file = parse(options.policies);
     const macros = new Map<string, Macro>();
@@ -118,6 +125,13 @@ export class Engine {
     this.partition = (decls[0]?.pins ?? []).filter((p) => symmetric(p) && decls.every((d) => d.pins.some((q) => same(p, q))));
     // Conjoin each kind's pins onto every predicate over that kind.
     this.policies = this.policies.map((p) => ({ ...p, conditions: p.conditions.map((c) => ({ ...c, expr: this.pin(c.expr) })) }));
+    CORES.set(this, {
+      events: this.events,
+      partition: this.partition,
+      retention: this.retention,
+      admit: (ev) => this.admit(ev),
+      decide: (window, ev) => this.decideAsync(window, ev),
+    });
   }
 
   private pin<T>(node: T): T {
@@ -157,13 +171,15 @@ export class Engine {
     return out;
   }
 
-  /** Why an event may not enter history, or null. Follows the reference's `Event.Conforms`. */
+  /**
+   * Why an event may not enter history, or null. Follows the reference's
+   * `Event.Conforms`. Order in time is the store's to check, under whatever
+   * makes its append atomic.
+   */
   private nonconformance(ev: Event, decl: EventDecl): string | null {
     const action = this.schema.actions.get(uid({ type: ev.ns, id: ev.action }));
     if (!action) return `unknown action ${ev.ns}::"${ev.action}"`;
     if (!Number.isSafeInteger(ev.ts)) return 'timestamp is not an integer';
-    const last = this.history.at(-1);
-    if (this.options.monotonicTime !== false && last && ev.ts < last.ts) return 'timestamp went backwards';
 
     for (const leaf of this.leaves(action, decl.fields)) {
       const v = field(ev, leaf.path);
@@ -207,28 +223,24 @@ export class Engine {
   }
 
   /**
-   * Check an event and append it to history. Returns the outcome, unless the
-   * event is a recorded decision event, whose verdict is still to be reached.
+   * The gate every front end shares: an event that is of an unknown kind or
+   * does not conform is refused here, before any store sees it.
    */
-  private admit(ev: Event): Outcome | undefined {
+  private admit(ev: Event): Admission {
     const decl = this.events.kinds.get(ev.kind);
     const reject = (reason: string): Outcome =>
       !decl || decl.decision ? { recorded: false, reason, decision: { allowed: false, rules: [], errors: [reason] } } : { recorded: false, reason };
-    if (!decl) return reject(`unknown event kind '${ev.kind}'`);
+    if (!decl) return { refused: reject(`unknown event kind '${ev.kind}'`) };
     let why: string | null;
-    try { why = this.nonconformance(ev, decl); } catch (e) { why = e instanceof Error ? e.message : String(e); }
+    try { why = this.nonconformance(ev, decl); } catch (e) { why = message(e); }
     // A decision event that does not conform is not recorded, and its decision fails closed.
-    if (why) return decl.decision ? { recorded: false, reason: why, decision: { allowed: false, rules: [], errors: nonconformingDecisionEvent(ev, why) } } : reject(why);
-    // No policy the schema accepts can look further back than max_horizon.
-    const horizon = this.events.maxHorizon;
-    if (horizon && this.options.monotonicTime !== false) {
-      let drop = 0;
-      while (drop < this.history.length && this.history[drop]!.ts < ev.ts - horizon) drop++;
-      if (drop) this.history.splice(0, drop);
-    }
-    if (this.history.length >= (this.options.historyLimit ?? 100_000)) return reject('history is full');
-    this.history.push(structuredClone(ev));
-    return decl.decision ? undefined : { recorded: true };
+    const nonconforming = (reason: string): Outcome =>
+      decl.decision ? { recorded: false, reason, decision: { allowed: false, rules: [], errors: nonconformingDecisionEvent(ev, reason) } } : reject(reason);
+    if (why) return { refused: nonconforming(why) };
+    let key: string;
+    try { key = partitionKey(this.partition.map((pin) => field(ev, pin.path))); } catch (e) { return { refused: nonconforming(message(e)) }; }
+    // What a store refuses is either the event's own fault (its timestamp) or the store's.
+    return { key, decision: decl.decision, reject: (reason, eventAtFault = false) => (eventAtFault ? nonconforming(reason) : reject(reason)) };
   }
 
   /**
@@ -244,72 +256,69 @@ export class Engine {
    * reason). Use `processAsync` for those.
    */
   process(ev: Event): Outcome {
-    const early = this.admit(ev);
-    if (early) return early;
+    const a = this.admit(ev);
+    if ('refused' in a) return a.refused;
     try {
-      return { recorded: true, decision: this.decide(ev, this.visible(ev), this.run(ev, false)) };
+      const r = answered(this.store.record({ key: a.key, event: ev, decide: a.decision ? (window, e) => this.decide(window, e) : null, retention: this.retention }));
+      if (!r.recorded) return a.reject(r.reason, r.nonconforming);
+      return r.decision ? { recorded: true, decision: r.decision } : { recorded: true };
     } catch (e) {
-      return { recorded: true, decision: { allowed: false, rules: [], errors: [e instanceof Error ? e.message : String(e)] } };
+      return a.reject(message(e));
     }
   }
 
   /**
-   * `process` for policy sets whose providers are asynchronous. Calls are
-   * serialized: each event is appended and decided before the next one is
-   * looked at, so history has the order of the calls. Never rejects.
+   * `process` for policy sets whose providers are asynchronous. Never rejects.
    *
-   * The event is appended once, then the decision is evaluated against the
-   * history as it stood at that moment. When evaluation needs a provider
-   * result that is not in yet, it stops, waits for that call (up to its time
-   * budget) and starts over with every result so far kept, so no provider is
-   * asked twice and Cedar's evaluation order is exactly that of `process`.
+   * The event is checked and appended before this returns, so history has
+   * the order of the calls, whichever of `process` and `processAsync` made
+   * them. What may wait is the verdict. It is evaluated against its own
+   * partition key's history as it stood when the event was appended. When
+   * evaluation needs a provider result that is not in yet, it stops, waits
+   * for that call (up to its time budget) and starts over with every result
+   * so far kept, so no provider is asked twice and Cedar's evaluation order
+   * is exactly that of `process`.
    *
-   * `process` itself never waits. Called while `processAsync` calls are
-   * outstanding, it is recorded after the one being decided and before those
-   * still queued behind it; send every event through `processAsync` when the
-   * order of the calls must be the order of history.
+   * Decisions of one partition key are reached one at a time, in call order:
+   * while one is waiting for a provider, later `processAsync` decisions on
+   * the same key wait behind it, and their providers are not asked until
+   * their turn. Different keys do not wait for each other.
+   *
+   * `process` itself never waits: called on a key with decisions outstanding,
+   * its event is appended in call order like any other and decided at once,
+   * before theirs.
    */
   processAsync(ev: Event): Promise<Outcome> {
-    return this.serialize(async () => {
-      try {
-        const early = this.admit(ev);
-        if (early) return early;
-        let history = this.visible(ev);
-        const run = this.run(ev, true);
-        for (;;) {
-          try {
-            return { recorded: true, decision: this.decide(ev, history, run) };
-          } catch (e) {
-            if (!(e instanceof ProviderSuspend)) throw e;
-            // History may grow or be trimmed while waiting; keep deciding against what it was on arrival.
-            if (history === this.history) history = history.slice();
-            await e.pending;
-          }
+    const a = this.admit(ev);
+    if ('refused' in a) return Promise.resolve(a.refused);
+    try {
+      // Set by `decide` when the verdict has to wait: what reaching it later needs.
+      let waiting: { window: HistoryWindow; run?: ProviderRun; pending?: Promise<void> } | undefined;
+      const busy = this.queue.busy(a.key);
+      const decide = (window: HistoryWindow): Decision => {
+        // The store's own arrays are only good until it is next written to.
+        const kept = (): HistoryWindow => ({ events: window.events.slice(window.start), start: 0 });
+        if (busy) { waiting = { window: kept() }; return pendingVerdict(); }
+        // The stored copy, not the caller's object: the caller may change that while this waits.
+        const event = window.events[window.events.length - 1]!;
+        const run = this.run(event, true);
+        try { return this.evaluate(window, event, run); } catch (e) {
+          if (!(e instanceof ProviderSuspend)) return denied(e);
+          waiting = { window: kept(), run, pending: e.pending };
+          return pendingVerdict();
         }
-      } catch (e) {
-        return { recorded: true, decision: { allowed: false, rules: [], errors: [e instanceof Error ? e.message : String(e)] } };
-      }
-    });
-  }
-
-  /**
-   * Run `task` after every task queued before it. One queue for the engine;
-   * this is the seam for ordering per partition key instead.
-   */
-  private serialize<T>(task: () => Promise<T>): Promise<T> {
-    // With nothing outstanding the task starts now, so its event is in history when this returns.
-    const next = this.inFlight === 0 ? task() : this.queue.then(task);
-    this.inFlight++;
-    this.queue = next.then(() => undefined, () => undefined).finally(() => { this.inFlight--; });
-    return next;
-  }
-
-  /** The history a decision on `ev` may see. Under a pin shared by every event kind, only its own key's. */
-  private visible(ev: Event): readonly Event[] {
-    if (!this.partition.length) return this.history;
-    const key = (e: Event) => this.partition.map((pin) => field(e, pin.path));
-    const mine = key(ev);
-    return this.history.filter((h) => key(h).every((v, i) => v !== undefined && mine[i] !== undefined && equals(v, mine[i]!)));
+      };
+      const r = answered(this.store.record({ key: a.key, event: ev, decide: a.decision ? decide : null, retention: this.retention }));
+      if (!r.recorded) return Promise.resolve(a.reject(r.reason, r.nonconforming));
+      if (!waiting) return Promise.resolve(r.decision ? { recorded: true, decision: r.decision } : { recorded: true });
+      const { window, run, pending } = waiting;
+      const event = window.events[window.events.length - 1]!;
+      return this.queue
+        .run(a.key, async (): Promise<Outcome> => ({ recorded: true, decision: await this.resume(window, event, pending ? run : this.run(event, true), pending) }))
+        .catch((e: unknown): Outcome => ({ recorded: true, decision: denied(e) }));
+    } catch (e) {
+      return Promise.resolve(a.reject(message(e)));
+    }
   }
 
   /** The provider results of one decision, when the policy set calls providers at all. */
@@ -318,11 +327,48 @@ export class Engine {
   }
 
   /**
-   * The verdict for `ev`, the last event of `visible`. A pure function of its
-   * arguments: it may be evaluated again once more provider results are in
-   * (it throws `ProviderSuspend` while one it needs is pending).
+   * The verdict for `ev`, the last event of `window`, when nothing may be
+   * waited for: a provider that returns a promise is a failed provider. An
+   * evaluation error is a deny.
    */
-  private decide(ev: Event, visible: readonly Event[], run: ProviderRun | undefined): Decision {
+  private decide(window: HistoryWindow, ev: Event): Decision {
+    try { return this.evaluate(window, ev, this.run(ev, false)); } catch (e) { return denied(e); }
+  }
+
+  /**
+   * As `decide`, waiting for asynchronous providers (each for at most its
+   * time budget). `window` must stay as it is until the promise settles.
+   * Never rejects.
+   */
+  private decideAsync(window: HistoryWindow, ev: Event): Promise<Decision> {
+    let run: ProviderRun | undefined;
+    try { run = this.run(ev, true); } catch (e) { return Promise.resolve(denied(e)); }
+    return this.resume(window, ev, run);
+  }
+
+  /** Evaluate, wait for the provider calls evaluation stopped at, and evaluate again, until there is a verdict. */
+  private async resume(window: HistoryWindow, ev: Event, run: ProviderRun | undefined, pending?: Promise<void>): Promise<Decision> {
+    try {
+      if (pending) await pending;
+      for (;;) {
+        try { return this.evaluate(window, ev, run); } catch (e) {
+          if (!(e instanceof ProviderSuspend)) throw e;
+          await e.pending;
+        }
+      }
+    } catch (e) {
+      return denied(e);
+    }
+  }
+
+  /**
+   * The verdict for `ev`, the last event of `window`: the request's own
+   * partition key's history and nothing else. A pure function of its
+   * arguments and the loaded policies: it may be evaluated again once more
+   * provider results are in (it throws `ProviderSuspend` while one it needs
+   * is pending).
+   */
+  private evaluate(window: HistoryWindow, ev: Event, run: ProviderRun | undefined): Decision {
     const closed = failsClosed(this.schema, ev);
     if (closed !== null) return { allowed: false, rules: [], errors: [closed] };
     if (run) {
@@ -333,12 +379,12 @@ export class Engine {
       }
     }
     const env = requestEnv(ev);
-    const monitor = new Monitor(visible, this.options.stepBudget);
+    const monitor = new Monitor(window.events, this.options.stepBudget, window.start);
     const entities: Map<string, EntityData> = ev.entities;
     const parents = (id: string) => this.schema.actions.get(id)?.parents ?? (entities.get(id)?.parents ?? []).map(uid);
     const cx: Ctx = {
       event: ev, entities, parents,
-      temporal: (e: Extract<Expr, { t: 'temporal' }>) => monitor.holds(visible.length - 1, env, e.cond),
+      temporal: (e: Extract<Expr, { t: 'temporal' }>) => monitor.holds(window.events.length - 1, env, e.cond),
       ...(run ? { provider: (call) => run.value(call) } : {}),
     };
     const decision = authorize(this.policies, cx, this.options.onPolicyError === 'skip');
@@ -348,6 +394,62 @@ export class Engine {
     const failures = run.failures;
     return { allowed: false, rules: [], errors: [...failures, ...decision.errors.filter((e) => !failures.some((f) => e.endsWith(f)))] };
   }
+}
+
+const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+/** A store's answer, if it is one. A promise (an asynchronous store passed as `store`) or anything else is a refusal. */
+function answered(r: RecordResult): RecordResult {
+  const ok = typeof r === 'object' && r !== null && (r.recorded === true || (r.recorded === false && typeof r.reason === 'string'));
+  if (!ok) throw new DogwoodError('the history store did not answer synchronously with a result; `Options.store` takes a synchronous store');
+  return r;
+}
+const denied = (e: unknown): Decision => ({ allowed: false, rules: [], errors: [message(e)] });
+/**
+ * What a synchronous store is handed for a decision that `processAsync` has
+ * still to reach. A deny, so that nothing which mistakes it for the verdict
+ * can act on it.
+ */
+const pendingVerdict = (): Decision => ({ allowed: false, rules: [], errors: ['the decision is still waiting for its providers'] });
+
+/** What `admit` found: a refusal, or what a store needs to record the event. */
+export type Admission =
+  | { refused: Outcome }
+  | {
+      key: string;
+      /** Is this a decision kind? */
+      decision: boolean;
+      /**
+       * The refusal Outcome for this event's kind. With `eventAtFault`, the
+       * refusal of an event that does not conform (a store found its
+       * timestamp out of order), worded as the engine's own such refusals.
+       */
+      reject: (reason: string, eventAtFault?: boolean) => Outcome;
+    };
+
+/**
+ * The parts of an engine that an asynchronous front end (the Postgres engine)
+ * is built from. Internal: not exported from the package entry points.
+ */
+export interface EngineCore {
+  readonly events: EventSchema;
+  /** Pins shared by every event kind, in key order. */
+  readonly partition: readonly Pin[];
+  readonly retention: Retention;
+  /** Kind and conformance checks, and the event's partition key. Does not look at history. */
+  admit(ev: Event): Admission;
+  /**
+   * The decision step over one key's window, waiting for asynchronous
+   * information providers (each for at most its time budget). The window
+   * must not change until the promise settles. Never rejects.
+   */
+  decide(window: HistoryWindow, ev: Event): Promise<Decision>;
+}
+const CORES = new WeakMap<Engine, EngineCore>();
+/** @internal */
+export function engineCore(engine: Engine): EngineCore {
+  const core = CORES.get(engine);
+  if (!core) throw new DogwoodError('not an Engine');
+  return core;
 }
 
 /**

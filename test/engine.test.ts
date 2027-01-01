@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DogwoodError, Engine, parseTraceLine, type Options } from '../src/index.ts';
+import { DogwoodError, Engine, MemoryStore, parseTraceLine, type Options } from '../src/index.ts';
 
 const schema = `
 namespace Ops {
@@ -104,10 +104,12 @@ test('a policy that errors denies by default; Cedar-style skipping is opt-in', (
 });
 
 test('events older than max_horizon are dropped', () => {
-  const e = new Engine(base);
+  const store = new MemoryStore();
+  const e = new Engine({ ...base, store });
   for (let i = 0; i < 50; i++) e.process(approved(i, 'b'));
+  assert.equal(store.size, 50);
   e.process(approved(100_000, 'b'));
-  assert.equal((e as unknown as { history: unknown[] }).history.length, 1);
+  assert.equal(store.size, 1);
 });
 
 test('policies that can never work are rejected at load', () => {

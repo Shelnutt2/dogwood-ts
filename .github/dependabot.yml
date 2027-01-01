@@ -37,7 +37,8 @@ updates:
         dependency-type: development
     ignore:
       # TypeScript 7 ships as per-platform native binaries. Staying on the 6.x
-      # line keeps the dev install to three plain-JavaScript packages. Move
+      # line keeps the dev install to plain-JavaScript packages (typescript,
+      # @types/node, and pg with its types for the Postgres tests). Move
       # deliberately, not by bot.
       - dependency-name: typescript
         update-types:

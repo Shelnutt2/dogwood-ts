@@ -9,8 +9,8 @@ Then read README.md for current status and limits.
 
 ## Run
 
-    npm ci --ignore-scripts                # two pinned dev dependencies: typescript, @types/node
-    npm run typecheck                      # src, then src + test, then scripts
+    npm ci --ignore-scripts                # four pinned dev dependencies: typescript, @types/node, pg, @types/pg
+    npm run typecheck                      # the core, the Postgres entry, src + test, then scripts
     npm test                               # every test/**/*.test.ts, with node --test
     npm run build && npm run pack:check    # dist/, then inspect and exercise the npm tarball
     npm run lint:workflows                 # CI security invariants (scripts/check-workflows.mjs)
@@ -19,6 +19,14 @@ Then read README.md for current status and limits.
     DOGWOOD_REPO=../dogwood DOGWOOD_BIN=../dogwood/target/release/dogwood node test/validator-parity.ts
 
 Conformance must stay at zero wrong verdicts. `SHOW=100` prints every case.
+
+The Postgres store has its own tests, which need a server (PostgreSQL 14+
+binaries installed; no Docker):
+
+    export "$(scripts/pg-test-cluster.sh start | tail -1)"    # throwaway cluster, unix socket only
+    npm run test:postgres                                     # test/postgres/*.pgtest.ts
+    DOGWOOD_REPO=../dogwood node test/postgres/conformance-pg.ts   # every corpus through Postgres: 0 differ
+    scripts/pg-test-cluster.sh stop
 
 ## Layout
 
@@ -32,8 +40,15 @@ Conformance must stay at zero wrong verdicts. `SHOW=100` prints every case.
 - src/cedar.ts: Cedar expression evaluator
 - src/temporal.ts: past-time evaluation over a history array (naive rescans)
 - src/schema.ts: the run-time view of the Cedar schema (derived from cedar-schema.ts) and Dogwood event schemas
-- src/engine.ts: `Engine.process(event)`, `processAsync`; event conformance, pins, decision rule
+- src/engine.ts: `Engine.process(event)`, `processAsync`; event conformance, pins, decision rule;
+  `engineCore` (internal) is what the Postgres engine is built from
 - src/request-conformance.ts: what fails a decision closed before policies run (scope, request, supplied entities)
+- src/store.ts: the history store interface, partition keys, `MemoryStore` (the default)
+- src/keyed-queue.ts: per-partition-key serialization inside one process
+- src/postgres.ts: the `dogwood-ts/postgres` entry point, `PostgresEngine` (docs/stores.md)
+- src/postgres-store.ts, src/codec.ts: the Postgres store (one transaction per event, key lock,
+  database clock, retention, idempotency keys) and the exact event encoding. Internal, with the
+  test-only hooks; not reachable through the package's `exports`
 - src/providers.ts, src/provider-validate.ts: information providers (docs/providers.md)
 - src/provider-typecheck.ts: provider calls typed by the Cedar type checker, with their declared output types
 - test/conformance.ts, test/cedar-corpus.ts: replay Dogwood's and Cedar's corpora
@@ -43,11 +58,17 @@ Conformance must stay at zero wrong verdicts. `SHOW=100` prints every case.
 - test/reference-differential.ts, test/fixtures/replay-reference.json: fail-closed and name-resolution cases against recorded reference `replay` output
 - test/reference-validator-rejections.json: what the reference validator rejects in the passing corpora
   (regenerate with `UPDATE=1` on the differential; conformance reads it)
+- test/store.test.ts, test/store-async.test.ts: the store interface, the in-memory store, `processAsync` ordering
+- test/postgres/: the Postgres tests (`*.pgtest.ts`, not run by `npm test`) and `conformance-pg.ts`
+- scripts/pg-test-cluster.sh: a throwaway local PostgreSQL cluster for them
 
 ## Known gaps in this prototype (BRIEF.md has the full scope)
 
-1. History store interface, then a Postgres implementation: append and decide
-   in one transaction, ordered per partition key, replay on start.
+1. (Done: docs/stores.md.) History store interface, in-memory store and a
+   Postgres store: append and decide in one transaction, serialized per
+   partition key, stamped by the database, no replay on start. Open there: a
+   per-key window cache (every Postgres decision reads its key's whole
+   window), a real failover test, PostgreSQL versions other than 16.
 2. (Done: docs/providers.md.) Information providers are TypeScript functions
    behind the reference's `providers.json`.
 3. (Done: src/typecheck.ts.) Cedar type checking for scopes and plain `when { ... }`.
@@ -63,5 +84,13 @@ Conformance must stay at zero wrong verdicts. `SHOW=100` prints every case.
   test/validator-parity.ts; a new rule gets cases in test/typecheck-cases.ts.
 - A decision fails closed where the reference's does. A change to request-conformance.ts or to
   what engine.ts records gets a case in test/reference-differential.ts, recorded from the reference.
+  test/postgres/reference.pgtest.ts runs the same cases through the Postgres store: every store
+  records and refuses the same events.
 - Evaluation semantics follow the reference interpreter
   (dogwood-language/src/interpreter/eval.rs); check there before changing them.
+- The core (everything `src/index.ts` reaches) imports nothing: no package and
+  no Node built-in. Only `src/postgres.ts` and `src/postgres-store.ts` may use
+  Node (`node:crypto`), and nothing may import `pg`: the caller hands in a pool.
+- The Postgres store may return `allowed: true` only after a confirmed COMMIT,
+  and takes its timestamps from the database. The one way to feed it a clock is
+  `unsafeSetTestHooks`, for tests; never export it.

@@ -1,4 +1,5 @@
 export { Engine, type Decision, type Options, type Outcome } from './engine.ts';
+export { MemoryStore, type AsyncDecideFn, type AsyncHistoryStore, type DecideFn, type HistoryStore, type HistoryWindow, type RecordRequest, type RecordResult, type Retention } from './store.ts';
 export { parseTrace, parseTraceLine, type Event, type EntityUid } from './trace.ts';
 export { DogwoodError } from './lexer.ts';
 export { DEFAULT_EVENT_SCHEMA } from './schema.ts';

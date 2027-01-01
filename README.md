@@ -73,7 +73,9 @@ example (separation of duty plus an hourly spending cap).
 
 `Ns::Fn(...)` calls in Cedar conditions (and `guardrails` that call them) are
 answered by TypeScript functions you register, declared by the reference's
-`providers.json`. Asynchronous ones need `engine.processAsync(event)`. A
+`providers.json`. Asynchronous ones need `engine.processAsync(event)`, which
+appends events in call order and reaches the decisions of one partition key
+one at a time (the Postgres engine's `process` waits for them as it is). A
 provider that throws, times out or returns something other than its declared
 type denies the request. [docs/providers.md](docs/providers.md) has the API,
 the rules, the differences from the reference (which runs Rhai scripts), and
@@ -152,29 +154,53 @@ of these in full, under the same numbers.
 
 ## Before relying on it
 
-- History lives in memory, in one process. After a restart, replay your stored
-  events through `process` before serving requests: with an empty history a
-  `permit` gated on the past denies, but a `forbid` gated on the past does not fire.
-- Evaluation rescans the window on every request. Fine for thousands of events
-  per key; not yet built for millions. Declare `max_horizon` in the event schema
-  so old events are dropped.
-- Two engines do not share history. Several gateway replicas need one shared,
-  ordered store, which this does not provide yet.
+- By default history lives in memory, in one process (`MemoryStore`), and is
+  gone after a restart: with an empty history a `permit` gated on the past
+  denies, but a `forbid` gated on the past does not fire. Either replay your
+  stored events through `process` before serving requests, or use the Postgres
+  store.
+- `dogwood-ts/postgres` keeps history in PostgreSQL, so replicas share one
+  history and a restart loses nothing: each `process` call records the event
+  and decides in one transaction, decisions on one partition key are
+  serialized across processes, and the database stamps the events. You supply
+  the `pg` pool (`pg` is an optional peer dependency; the core has none).
+  Read [docs/stores.md](docs/stores.md) before deploying it: it needs
+  PostgreSQL 14+, connections to the primary, bounded lock waits, and a
+  periodic `prune()`; and it has not been through a real failover test.
+- With the Postgres store, information providers are asked inside the
+  transaction while the partition key is locked: a slow provider holds up
+  every other decision on that key, in every process, for up to its time
+  budget. Set `providers.timeoutMs` and `lockTimeoutMs` with that in mind.
+- If a commit's outcome is unknown (the connection died with COMMIT in
+  flight) the caller is told no and `commitUnknown`. A retry records the event
+  a second time unless you pass the same `idempotencyKey` both times.
+- A decision reads only its own partition key's events, but it still rescans
+  that key's window on every request. Fine for thousands of events per key;
+  not yet built for millions. Declare `max_horizon` in the event schema so old
+  events are dropped.
 - It has been tested against the corpora above and has had no independent
   security review.
 
 ## Build and test
 
     npm ci --ignore-scripts
-    npm run typecheck        # src/ alone, then src/ and test/ with Node's types, then scripts/
+    npm run typecheck        # the core alone, the Postgres entry with Node's types, src/ and test/, then scripts/
     npm test                 # every test/**/*.test.ts, with node --test
     npm run build            # compiled ESM and .d.ts files in dist/
     DOGWOOD_REPO=/path/to/dogwood npm run conformance
     npm run pack:check       # inspects, installs and exercises the npm tarball
     npm run lint:workflows   # CI security invariants, with their own tests
 
-The only dev dependencies are `typescript` and `@types/node`, pinned to exact
-versions. `CONTRIBUTING.md` has the rules for changes, `docs/releasing.md` the
+    # The Postgres store, against a throwaway local cluster (needs PostgreSQL 14+ binaries):
+    export "$(scripts/pg-test-cluster.sh start | tail -1)"
+    npm run test:postgres
+    DOGWOOD_REPO=/path/to/dogwood node test/postgres/conformance-pg.ts
+    scripts/pg-test-cluster.sh stop
+
+The dev dependencies are `typescript`, `@types/node`, and `pg` with
+`@types/pg` for the Postgres tests, pinned to exact versions. The package has
+no runtime dependencies; `pg` is an optional peer dependency that only
+`dogwood-ts/postgres` users need. `CONTRIBUTING.md` has the rules for changes, `docs/releasing.md` the
 release procedure, and `docs/repo-settings.md` the GitHub settings the CI
 design relies on.
 

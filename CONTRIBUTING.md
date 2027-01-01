@@ -29,11 +29,13 @@ run anything from them.
 
 | Command | What it proves |
 |---|---|
-| `npm run typecheck` | `src/` compiles with no ambient types; `src/` and `test/` compile with Node's types; the build and check scripts in `scripts/` type-check too. |
+| `npm run typecheck` | The core in `src/` compiles with no ambient types; the Postgres entry point compiles with Node's types; `src/` and `test/` compile with Node's types; the build and check scripts in `scripts/` type-check too. |
 | `npm test` | Every `test/**/*.test.ts` file, with Node's built-in test runner. |
 | `npm run build` | `dist/` is rebuilt from scratch: ESM and declarations. |
 | `DOGWOOD_REPO=../dogwood npm run conformance` | Every reference corpus is replayed. The wrong-verdict count must be 0. |
-| `npm run pack:check` | The tarball has only the allowlisted files, installs with no scripts and no dependencies, runs, and type-checks for a consumer. Run `npm run build` first. |
+| `npm run pack:check` | The tarball has only the allowlisted files, imports no package, installs with no scripts and no dependencies, runs (both entry points, without `pg`), hides its internals, and type-checks for a consumer. Run `npm run build` first. |
+| `npm run test:postgres` | The Postgres store's guarantees, against a real server. Needs `DOGWOOD_PG_URL`; see below. |
+| `DOGWOOD_REPO=../dogwood node test/postgres/conformance-pg.ts` | Every reference corpus replayed through the Postgres store gives the in-memory engine's outcomes and the expected verdicts. Needs `DOGWOOD_PG_URL`. |
 | `npm run lint:workflows` | The workflows obey the security invariants, and the checker's own tests pass. |
 | `npm publish --dry-run --ignore-scripts` | What npm would publish. It publishes nothing. |
 
@@ -43,6 +45,19 @@ CI runs all of these on every supported Node line. It also runs
 you change a workflow.
 
 New test files need no registration: name them `test/<anything>.test.ts`.
+
+The Postgres tests need a server, so they are not part of `npm test` and are
+named `test/postgres/<anything>.pgtest.ts`. Without `DOGWOOD_PG_URL` they
+fail; they do not skip. `scripts/pg-test-cluster.sh` makes a throwaway local
+cluster from installed PostgreSQL 14+ binaries (unix socket only, no Docker):
+
+    export "$(scripts/pg-test-cluster.sh start | tail -1)"
+    npm run test:postgres
+    DOGWOOD_REPO=../dogwood node test/postgres/conformance-pg.ts
+    scripts/pg-test-cluster.sh stop
+
+CI runs these in the `postgres` job. [docs/stores.md](docs/stores.md) says
+what each test file proves.
 
 ## Rules for every change
 
@@ -61,8 +76,11 @@ New test files need no registration: name them `test/<anything>.test.ts`.
    is now allowed, or the reverse, say so in the pull request and in
    CHANGELOG.md.
 6. **Zero runtime dependencies.** The core package has none and will not gain
-   one. A new dev dependency needs a reason in the pull request; there are
-   currently two (`typescript`, `@types/node`), pinned to exact versions.
+   one. `pg` is an optional peer dependency of the `dogwood-ts/postgres`
+   entry point, which takes the caller's pool and never imports it. A new dev
+   dependency needs a reason in the pull request; there are currently four
+   (`typescript`, `@types/node`, and `pg` with `@types/pg` for the Postgres
+   tests), pinned to exact versions.
 7. **Tests come with the change.** A bug fix includes a test that fails
    without it.
 
@@ -72,7 +90,11 @@ New test files need no registration: name them `test/<anything>.test.ts`.
   TypeScript syntax (no enums, namespaces or parameter properties), because
   Node runs them directly. Type-only imports use `import type`.
 - `src/` compiles with `"types": []`: the core does not depend on Node's
-  globals or modules.
+  globals or modules. The two exceptions are `src/postgres.ts` and
+  `src/postgres-store.ts`, which use `node:crypto`; `tsconfig.json` leaves
+  them out and `tsconfig.postgres.json` checks them with Node's types. A core
+  file that imported either would stop compiling, and `npm run pack:check`
+  lists the only Node built-in any shipped file may import.
 - An export that is not public API gets a `/** @internal */` comment; the
   build leaves it out of the published declarations.
 - Do not edit `dist/`; it is build output and is not committed.
