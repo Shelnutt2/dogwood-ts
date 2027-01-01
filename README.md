@@ -20,7 +20,7 @@ Measured against Dogwood's own test corpora at commit `51a1647`:
 | Policies that must be rejected (262) | 262 rejected, 0 accepted |
 | Cedar's integration corpus (7,467 policy sets, 59,736 requests) | all agree, on both the decision and which policies determined it |
 | Validation of Cedar's corpus (7,467 policy sets) | same accept/reject as the reference validator on every set: 5,247 load, 2,220 are refused. Of the refused, Cedar itself rejects 1,502; the other 718 break a rule Dogwood adds to Cedar's (715 have a policy that is false for every request, 3 call a built-in with the wrong number of arguments) |
-| Validator differential against the reference `dogwood validate` (9,084 policy sets, provider cases included) | 0 accept/reject disagreements |
+| Validator differential against the reference `dogwood validate` (9,095 policy sets, provider cases included) | 0 accept/reject disagreements |
 
 No case produces a wrong verdict. Reproduce with:
 
