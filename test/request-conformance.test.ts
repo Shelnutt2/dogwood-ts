@@ -16,7 +16,12 @@ test('the reference and this implementation decide the recorded fail-closed and 
       byDesign.push(c.name);
     }
   }
-  assert.deepEqual(byDesign, ['names: where the built-in of that name is then not accepted']);
+  assert.deepEqual(byDesign, [
+    'names: where the built-in of that name is then not accepted',
+    'time: a response stamped one second behind its own key\'s last event',
+    'trace: ts 2^53',
+    'trace: ts 2^53+1',
+  ]);
 });
 
 const schema = `

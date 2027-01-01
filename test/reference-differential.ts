@@ -13,6 +13,10 @@
  *
  * Most cases end with a request whose verdict shows whether the event before
  * it entered history: a `forbid` that fires only if it did.
+ *
+ * Two more groups: `time:` (events out of order in time, within a key and
+ * across keys) and `trace:` (58 spellings of one trace line, to hold the
+ * trace reader to the reference's).
  */
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -271,7 +275,117 @@ const NAMES: Case[] = [
     '@0 scope(principal: B::U::"u", resource: B::U::"u") request_context(c: A::Color::"blue") B::Action::"a"::request(requestId: "r")'),
 ];
 
-export const CASES: Case[] = [...FAIL_CLOSED, ...NAMES];
+// ---------------------------------------------------------------- time, and history that was refused
+
+const TIMED = `namespace App { entity User; entity Doc;
+ action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { document?: String } } };
+ action "Write" appliesTo { principal: [User], resource: [Doc], context: { input: { document?: String } } };
+}`;
+/** Rule 1 denies a Write once a Read response is in history. */
+const AFTER_READ = `permit (principal, action, resource);
+forbid (principal, action == App::Action::"Write", resource)
+when temporal { formerly within 1h App::Action::"Read"::response{} };`;
+const at = (ts: number, action: string, kind: string, who = 'alice') => `@${ts} scope(principal: App::User::"${who}", resource: App::Doc::"d1") ${kind === 'request' ? 'request_context(input: { }) ' : ''}App::Action::"${action}"::${kind}(input: { }, callerPrincipal: App::User::"${who}", callerResource: App::Doc::"d1", requestId: "r", sessionId: "s")`;
+const timed = (what: string, trace: string[], differsByDesign?: Case['differsByDesign']): Case =>
+  ({ name: `time: ${what}`, schema: TIMED, policies: AFTER_READ, trace, ...(differsByDesign ? { differsByDesign } : {}) });
+const GAP = 'The reference\'s `replay` takes the out-of-order response into history, and the `forbid` fires. Here the response is refused (a key\'s time does not run backwards) and leaves a gap on its key, and the request is denied for the gap: the same verdict for another reason. With `onHistoryGap: \'report\'` the request would be allowed.';
+const TIME: Case[] = [
+  timed('a response stamped one second behind its own key\'s last event', [at(10, 'Read', 'request'), at(9, 'Read', 'response'), at(11, 'Write', 'request')], {
+    output: '@10 (time point 0): ALLOW  [rules: 0]\n@11 (time point 1): DENY\n    error: the history of this partition key has a gap: a history event was refused at 10 (timestamp went backwards); decisions on the key are denied until the gap is acknowledged (acknowledgeGap)',
+    why: GAP,
+  }),
+  timed('a response stamped behind another key\'s event only', [at(10, 'Read', 'request', 'bob'), at(9, 'Read', 'response'), at(11, 'Write', 'request')]),
+  timed('another key stamped two seconds ahead', [at(10, 'Read', 'request'), at(12, 'Read', 'request', 'mallory'), at(11, 'Read', 'response'), at(13, 'Write', 'request')]),
+  timed('another key stamped a year ahead', [at(10 + 365 * 86400, 'Read', 'request', 'mallory'), at(11, 'Read', 'response'), at(13, 'Write', 'request')]),
+  timed('the window boundary', [at(0, 'Read', 'response'), at(3600, 'Write', 'request'), at(3601, 'Write', 'request')]),
+];
+
+// ---------------------------------------------------------------- how a trace line is read
+
+const SPELL = `namespace App { entity User; entity Doc;
+ action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { s?: String, n?: Long, d?: decimal, b?: Bool, set?: Set<Long> } } };
+}`;
+/** One permit per observable property: the rules of the decision show how the value was read. */
+const SPELL_POLICIES = `permit (principal, action, resource) when { context.input has s && context.input.s == "A" };
+permit (principal, action, resource) when { context.input has n && context.input.n > 5 };
+permit (principal, action, resource) when { context.input has n && context.input.n < 0 };
+permit (principal, action, resource) when { context.input has d && context.input.d.greaterThan(decimal("1.0")) };
+permit (principal, action, resource) when { context.input has s };
+permit (principal, action, resource) when { context.input has n };
+permit (principal, action, resource) when { context.input has set && context.input.set.contains(5) };
+permit (principal == App::User::"A", action, resource);`;
+const line = (input: string, who = '"alice"', pre = '', post = '') => `@5${pre} scope(principal: App::User::${who}, resource: App::Doc::"d1") request_context(input: ${input}) App::Action::"Read"::request(input: ${input}, callerPrincipal: App::User::${who}, callerResource: App::Doc::"d1", requestId: "r")${post}`;
+/** Spellings of one trace line, each read by the reference's trace reader (`log_parse.rs`) and by `parseTraceLine`. */
+const SPELLINGS: [string, string][] = [
+  ['s "A"', line('{ s: "A" }')],
+  ['s "\\x41"', line('{ s: "\\x41" }')],
+  ['s "\\u{41}"', line('{ s: "\\u{41}" }')],
+  ['s "\\u{0_041}"', line('{ s: "\\u{0_041}" }')],
+  ['s "\\u0041"', line('{ s: "\\u0041" }')],
+  ['s "\\101"', line('{ s: "\\101" }')],
+  ["s 'A'", line("{ s: 'A' }")],
+  ['s "A" with \\\' escape', line(`{ s: "\\'" }`)],
+  ['s "\\*"', line('{ s: "\\*" }')],
+  ['s "\\a"', line('{ s: "\\a" }')],
+  ['s "\\xff"', line('{ s: "\\xff" }')],
+  ['s raw newline-free tab', line('{ s: "A\tB" }')],
+  ['s 2^63 bare int', line('{ s: 9223372036854775808 }')],
+  ['n 2^63', line('{ n: 9223372036854775808 }')],
+  ['n 2^63-1', line('{ n: 9223372036854775807 }')],
+  ['n -2^63', line('{ n: -9223372036854775808 }')],
+  ['n -2^63-1', line('{ n: -9223372036854775809 }')],
+  ['n 007', line('{ n: 007 }')],
+  ['n - 7 (space)', line('{ n: - 7 }')],
+  ['n --7', line('{ n: --7 }')],
+  ['n +7', line('{ n: +7 }')],
+  ['n 7 with comment after', line('{ n: 7 // x\n }')],
+  ['n 1_000', line('{ n: 1_000 }')],
+  ['n 1e3', line('{ n: 1e3 }')],
+  ['n 0x10', line('{ n: 0x10 }')],
+  ['n 7.0', line('{ n: 7.0 }')],
+  ['d 1.5', line('{ d: 1.5 }')],
+  ['d -1.5', line('{ d: -1.5 }')],
+  ['d - -1.5', line('{ d: --1.5 }')],
+  ['d decimal("1.5")', line('{ d: decimal("1.5") }')],
+  ['d 1.50000', line('{ d: 1.50000 }')],
+  ['d 1 . 5', line('{ d: 1 . 5 }')],
+  ['d 1.5.5', line('{ d: 1.5.5 }')],
+  ['d 922337203685477.5808', line('{ d: 922337203685477.5808 }')],
+  ['b True', line('{ b: True }')],
+  ['set [5,]', line('{ set: [5,] }')],
+  ['set [,5]', line('{ set: [,5] }')],
+  ['set [5 5]', line('{ set: [5 5] }')],
+  ['trailing comma record', line('{ n: 7, }')],
+  ['string key', line('{ "n": 7 }')],
+  ['key true', line('{ true: 7 }')],
+  ['NBSP between tokens', line('{ n:\u00a07 }')],
+  ['BOM inside', line('{ n: \uFEFF7 }')],
+  ['comment tail', line('{ n: 7 }', '"alice"', '', ' // tail')],
+  ['text after', line('{ n: 7 }', '"alice"', '', ' x')],
+  ['principal "\\x41"', line('{ }', '"\\x41"')],
+  ['principal id unicode escape', line('{ }', '"\\u{41}"')],
+  ['two spaces after ts', line('{ n: 7 }', '"alice"', ' ')],
+  ['tab after ts', line('{ n: 7 }', '"alice"', '\t')],
+  ['ts negative', line('{ n: 7 }').replace('@5', '@-5')],
+  ['ts +5', line('{ n: 7 }').replace('@5', '@+5')],
+  ['ts 5.5', line('{ n: 7 }').replace('@5', '@5.5')],
+  ['ts 2^53', line('{ n: 7 }').replace('@5', '@9007199254740992')],
+  ['ts 2^63', line('{ n: 7 }').replace('@5', '@9223372036854775808')],
+  ['ts 2^53+1', line('{ n: 7 }').replace('@5', '@9007199254740993')],
+  ['ts 05', line('{ n: 7 }').replace('@5', '@05')],
+  ['leading space', ' ' + line('{ n: 7 }')],
+  ['CR at end', line('{ n: 7 }') + '\r'],
+  ['lowercase type keyword in entity id', line('{ }', '"alice"').replace('App::Doc::"d1")', 'App::Doc::"d1",)')],
+];
+const BIG_TS = 'The reference keeps a timestamp as a 64-bit integer. Here it is a JavaScript number, exact up to 2^53 - 1 seconds (some 285 million years); a timestamp beyond that is not an integer the engine can order exactly, and the event is refused.';
+const SPELLED: Case[] = SPELLINGS.map(([what, text]) => ({
+  name: `trace: ${what}`, schema: SPELL, policies: SPELL_POLICIES, trace: [text],
+  ...(what === 'ts 2^53' || what === 'ts 2^53+1'
+    ? { differsByDesign: { output: '@9007199254740992 (time point 0): DENY\n    error: nonconforming decision event: timestamp is not an integer', why: BIG_TS } }
+    : {}),
+}));
+
+export const CASES: Case[] = [...FAIL_CLOSED, ...NAMES, ...TIME, ...SPELLED];
 
 // ---------------------------------------------------------------- running and comparing
 
@@ -283,7 +397,9 @@ export function ours(c: Case): string {
     engine = new Engine({ policies: c.policies, schema: c.schema, ...(c.eventSchema === undefined ? {} : { eventSchema: c.eventSchema }) });
   } catch (e) { return `FAILED: ${(e as Error).message}`; }
   let n = 0;
-  for (const ev of parseTrace(c.trace.join('\n'))) {
+  let events;
+  try { events = parseTrace(c.trace.join('\n')); } catch (e) { return `FAILED: trace: ${(e as Error).message}`; }
+  for (const ev of events) {
     const d = engine.process(ev).decision;
     if (!d) continue;
     lines.push(`@${ev.ts} (time point ${n++}): ${d.allowed ? 'ALLOW' : 'DENY'}${d.rules.length ? `  [rules: ${d.rules.join(', ')}]` : ''}`);
@@ -300,7 +416,7 @@ export function ours(c: Case): string {
  * and is left out; every other error is compared in full. A case that does
  * not load on either side is compared as that alone.
  */
-export const comparable = (output: string): string => (/(^|\n)FAILED:/.test(output) ? 'FAILED: the policy set or the schema does not load' : output.split('\n').map((l) => l.trimEnd()
+export const comparable = (output: string): string => (/(^|\n)FAILED:/.test(output) ? 'FAILED: the policy set, the schema or the trace does not load' : output.split('\n').map((l) => l.trimEnd()
   .replace(/\[rules: ([\d, ]+)\]$/, (_, list: string) => `[rules: ${list.split(', ').map(Number).sort((a, b) => a - b).join(', ')}]`)
   // The reference lists the types an action applies to in no fixed order.
   .replace(/\(it applies to (`[^)]*`)\)$/, (_, list: string) => `(it applies to ${list.split(', ').sort().join(', ')})`)

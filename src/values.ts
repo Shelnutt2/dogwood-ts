@@ -10,7 +10,11 @@ export type Value =
   | { k: 'decimal' | 'datetime' | 'duration'; v: bigint }
   | { k: 'ip'; v: bigint; prefix: number; bits: 32 | 128 };
 
-export const long = (v: bigint): Value => ({ k: 'long', v });
+/** A Cedar Long. Throws unless `v` is a `bigint` in the 64-bit signed range: a number, or anything wider, is no Long. */
+export function long(v: bigint): Value {
+  if (typeof v !== 'bigint' || v < -(2n ** 63n) || v >= 2n ** 63n) throw new DogwoodError(typeof v !== 'bigint' ? `a Long is built from a bigint, not a ${typeof v}` : 'a Long is a 64-bit signed integer');
+  return { k: 'long', v };
+}
 export const entity = (type: string, id: string): Value => ({ k: 'entity', type, id });
 /** A Cedar decimal from its text, e.g. `decimal("0.25")`: digits, a point, one to four digits. */
 export const decimal = (text: string): { k: 'decimal'; v: bigint } => extension('decimal', text) as { k: 'decimal'; v: bigint };
