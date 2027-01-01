@@ -5,7 +5,7 @@
  */
 import pg from 'pg';
 import { PostgresEngine } from '../../src/postgres.ts';
-import { unsafeSetTestHooks, type TestHooks } from '../../src/postgres-store.ts';
+import { unsafeSetTestHooks, type TestHooks } from '../../src/internal/test-hooks.ts';
 import { pay, pinned, schema, threshold } from '../store-fixtures.ts';
 
 export interface Setup { type: 'setup'; url: string; prefix: string; k: number; poolSize: number; skipKeyLock: boolean; hash42: boolean }

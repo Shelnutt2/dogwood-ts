@@ -3,9 +3,15 @@
  * the short version:
  *
  * - One `record` call is one READ COMMITTED transaction: take the key's
- *   lock, stamp the event from the database clock, drop what `max_horizon`
- *   has expired, load the key's window, decide, insert the event with its
- *   decision, commit. Anything that throws rolls the whole thing back.
+ *   lock, stamp the event from the database clock (the same statement reads
+ *   what the store is bound to, so that is read with the lock held), drop
+ *   what `max_horizon` has expired, load the key's window, decide, insert
+ *   the event with its decision, commit. Anything that throws rolls the
+ *   whole thing back.
+ * - A key's events are bounded in number (`historyLimit`) and in bytes
+ *   (`maxWindowBytes`), and the window a decision loads is cut off in SQL at
+ *   that many bytes, so a decision's memory is bounded before any of it is
+ *   spent.
  * - The key lock is `pg_advisory_xact_lock` on a 64-bit hash of the canonical
  *   partition key. History is looked up by the full key text, so a hash
  *   collision makes two keys wait for each other and nothing else.
@@ -22,9 +28,14 @@
 import { createHash } from 'node:crypto';
 import { EVENT_FORMAT, decodeEvent, encodeEvent } from './codec.ts';
 import type { Decision, EngineCore } from './engine.ts';
+import { LIMIT_CODES, messageOf, type LimitCode } from './errors.ts';
+import { testHooks } from './internal/test-hooks.ts';
 import { DogwoodError } from './lexer.ts';
-import type { AsyncDecideFn, AsyncHistoryStore, RecordRequest, RecordResult } from './store.ts';
+import { own, ownCopy } from './own.ts';
+import { DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, type AsyncDecideFn, type AsyncHistoryStore, type HistoryGap, type PruneResult, type RecordRequest, type RecordResult, type Retention } from './store.ts';
 import type { Event } from './trace.ts';
+
+export type { PruneResult } from './store.ts';
 
 // ---------------------------------------------------------------- the driver, structurally
 
@@ -87,7 +98,8 @@ export interface PruneOptions {
    */
   dropEmptyKeys?: boolean;
 }
-export interface PruneResult { /** Events deleted. */ events: number; /** Key rows deleted. */ keys: number }
+/** Default for `maxReplayAgeSeconds`: how old a stored allow an idempotency-key replay may still return. */
+export const DEFAULT_MAX_REPLAY_AGE_SECONDS = 300;
 
 /** What `PostgresStore.record` takes: a record request and, optionally, the caller's idempotency key for it. */
 export interface PostgresRecordRequest extends RecordRequest<AsyncDecideFn> {
@@ -95,14 +107,38 @@ export interface PostgresRecordRequest extends RecordRequest<AsyncDecideFn> {
    * Names this event for retries: printable ASCII, 1 to 128 characters,
    * unique per logical event within its partition key. If the key's history
    * already holds an event recorded under it, nothing is recorded or decided
-   * again: the stored timestamp, sequence and decision are returned, with
-   * `replayed`. If that stored event is not this one, the call is refused.
+   * again: the stored timestamp and sequence are returned, with `replayed`.
+   * If that stored event is not this one, the call is refused.
+   *
+   * The stored decision is returned too, with one exception. A stored allow
+   * is returned only if it was made under the same `policy`, no more than
+   * `maxReplayAgeSeconds` ago, and (with `denyOnGap`) the key has no open
+   * gap. Otherwise the replay's decision is a deny with the code
+   * `stale-replay`. Nothing is decided again.
    */
   idempotencyKey?: string;
+  /**
+   * Identifies what the caller decides with (the engine passes a hash of its
+   * policies, schemas and the options that change verdicts). Stored with
+   * every decision and compared on replay.
+   */
+  policy?: string;
+  /** Seconds on the database clock. Default `DEFAULT_MAX_REPLAY_AGE_SECONDS`. */
+  maxReplayAgeSeconds?: number;
+  /** Do not replay a stored allow while the key has an open gap. */
+  denyOnGap?: boolean;
 }
 export type PostgresRecordResult = RecordResult & {
-  /** Nothing was written: this is what an earlier call with the same idempotency key recorded and decided. */
+  /** Nothing was written: this is what an earlier call with the same idempotency key recorded. */
   replayed?: true;
+  /**
+   * The key's clock is this many seconds ahead of the database clock: the
+   * database clock was ahead when an earlier event was stamped and has since
+   * come back. The event was stamped with the key's clock (a key's time never
+   * runs backwards), so the key's time stands still until the database clock
+   * catches up. Present whenever it is more than zero.
+   */
+  clockAheadSeconds?: number;
 };
 
 /** One stored row, as `PostgresStore.read` returns it. */
@@ -123,34 +159,6 @@ export class CommitOutcomeUnknownError extends DogwoodError {}
 export const SCHEMA_VERSION = 1;
 /** Oldest server `migrate()` accepts (PostgreSQL 14.0). */
 export const MIN_SERVER_VERSION = 140000;
-
-// ---------------------------------------------------------------- test hooks
-
-/** TEST ONLY. See `unsafeSetTestHooks`. */
-export interface TestHooks {
-  /**
-   * Replaces the database clock with a value from the client, in seconds.
-   * Called with the event being recorded, or undefined from `prune`. Exists
-   * so that corpora carrying their own timestamps can be replayed, and so
-   * that a clock stepping backwards can be simulated.
-   */
-  now?: (event: Event | undefined) => number;
-  /** Replaces the 64-bit hash of a key (both the lock id and the lookup hash), to force collisions. */
-  hash?: (key: string) => bigint;
-  /** Called inside the transaction at the named point. Throwing injects a failure there. */
-  at?: (point: 'locked' | 'stamped' | 'inserted' | 'committing', client: PgClient) => void | Promise<void>;
-  /** Do not take the key lock: the negative control for the serialization test. */
-  skipKeyLock?: boolean;
-}
-const HOOKS = new WeakMap<PostgresStore, TestHooks>();
-/**
- * TEST ONLY. Deliberately not exported from `dogwood-ts/postgres`: it is the
- * one way to make the store take a timestamp from the client, and a deployed
- * gateway must never be able to reach it.
- */
-export function unsafeSetTestHooks(store: PostgresStore, hooks: TestHooks): void {
-  HOOKS.set(store, hooks);
-}
 
 // ---------------------------------------------------------------- helpers
 
@@ -187,16 +195,37 @@ function one(r: PgResult, what: string): Record<string, unknown> {
   if (r.rows.length !== 1) throw new DogwoodError(`${what}: expected one row, got ${r.rows.length}`);
   return r.rows[0]!;
 }
-const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** A nullable bigint column selected as text. */
+const intOrNull = (v: unknown, what: string): number | null => (v === null || v === undefined ? null : int(v, what));
 
 function decisionIn(v: unknown): Decision | null {
-  if (v === null) return null;
+  if (v === null || v === undefined) return null;
   const j = JSON.parse(text(v, 'decision')) as Decision;
   const ok = typeof j === 'object' && j !== null && typeof j.allowed === 'boolean'
     && Array.isArray(j.rules) && j.rules.every((n) => Number.isSafeInteger(n))
-    && Array.isArray(j.errors) && j.errors.every((s) => typeof s === 'string');
+    && Array.isArray(j.errors) && j.errors.every((s) => typeof s === 'string')
+    && (!Object.hasOwn(j, 'code') || LIMIT_CODES.includes(j.code as LimitCode));
   if (!ok) throw new DogwoodError('stored decision is not valid');
-  return { allowed: j.allowed, rules: j.rules, errors: j.errors };
+  return Object.hasOwn(j, 'code') ? { allowed: j.allowed, rules: j.rules, errors: j.errors, code: j.code } : { allowed: j.allowed, rules: j.rules, errors: j.errors };
+}
+function decisionOut(d: Decision): string {
+  return JSON.stringify(own(d, 'code') === undefined ? { allowed: d.allowed, rules: d.rules, errors: d.errors } : { allowed: d.allowed, rules: d.rules, errors: d.errors, code: d.code });
+}
+
+/** A gap's cause as it is stored: bounded, and nothing Postgres `text` refuses. */
+function causeOut(cause: unknown): string {
+  const s = (typeof cause === 'string' ? cause : messageOf(cause)).replace(/[\u0000-\u001f\u007f\ud800-\udfff]/g, ' ');
+  return s.length > 500 ? `${s.slice(0, 497)}...` : s;
+}
+/** When a gap at `at` clears by itself: the first key time that is more than `maxHorizon` past it. */
+function gapView(key: string, at: number, count: number, cause: string, maxHorizon: number | undefined): HistoryGap {
+  const clearsAt = maxHorizon ? at + maxHorizon + 1 : undefined;
+  return clearsAt !== undefined && Number.isSafeInteger(clearsAt) ? { key, cause, at, clearsAt, count } : { key, cause, at, count };
+}
+
+/** SHA-256 of a string, in hex: how the Postgres engine names what it decides with. */
+export function fingerprintOf(s: string): string {
+  return sha256Hex(s);
 }
 
 /** Whole seconds on the database clock, read when the statement runs (not at transaction start). */
@@ -244,25 +273,31 @@ export class PostgresStore implements AsyncHistoryStore {
   readonly definition: string;
   /** SHA-256 of `definition`. */
   readonly fingerprint: string;
-  private t: { meta: string; keys: string; events: string; keysHashIdx: string; eventsIdemIdx: string };
+  private t: { meta: string; keys: string; events: string; keysHashIdx: string; keysGapIdx: string; eventsIdemIdx: string };
+  /** What the store is bound to, as two columns of whatever statement reads it. */
+  private bound: string;
 
   constructor(options: PostgresStoreOptions) {
-    if (!options || typeof options.pool?.connect !== 'function') throw new DogwoodError('a pg Pool is required');
-    if (typeof options.definition !== 'string' || !options.definition) throw new DogwoodError('a store definition is required');
-    const schemaName = options.schema === undefined ? 'public' : options.schema;
-    const prefix = options.prefix === undefined ? 'dogwood_' : options.prefix;
+    // Own properties only, read once: nothing inherited can pass for an option.
+    const o = ownCopy(options, ['pool', 'definition', 'schema', 'prefix', 'lockTimeoutMs']);
+    if (typeof o.pool?.connect !== 'function') throw new DogwoodError('a pg Pool is required');
+    if (typeof o.definition !== 'string' || !o.definition) throw new DogwoodError('a store definition is required');
+    const schemaName = o.schema === undefined ? 'public' : o.schema;
+    const prefix = o.prefix === undefined ? 'dogwood_' : o.prefix;
     const schema = identifier(schemaName, 'schema', 63);
     identifier(prefix, 'table prefix', 40);
     const table = (suffix: string) => `${schema}.${identifier(prefix + suffix, 'table name', 63)}`;
-    this.t = { meta: table('meta'), keys: table('keys'), events: table('events'), keysHashIdx: identifier(`${prefix}keys_hash_idx`, 'index name', 63), eventsIdemIdx: identifier(`${prefix}events_idem_idx`, 'index name', 63) };
-    if (options.lockTimeoutMs !== undefined) {
-      if (!Number.isSafeInteger(options.lockTimeoutMs) || options.lockTimeoutMs <= 0) throw new DogwoodError('lockTimeoutMs must be a positive integer');
-      this.lockTimeout = `${options.lockTimeoutMs}ms`;
+    const index = (suffix: string) => identifier(`${prefix}${suffix}`, 'index name', 63);
+    this.t = { meta: table('meta'), keys: table('keys'), events: table('events'), keysHashIdx: index('keys_hash_idx'), keysGapIdx: index('keys_gap_idx'), eventsIdemIdx: index('events_idem_idx') };
+    this.bound = `(SELECT fingerprint FROM ${this.t.meta}) AS fingerprint, (SELECT schema_version::text FROM ${this.t.meta}) AS schema_version`;
+    if (o.lockTimeoutMs !== undefined) {
+      if (!Number.isSafeInteger(o.lockTimeoutMs) || o.lockTimeoutMs <= 0) throw new DogwoodError('lockTimeoutMs must be a positive integer');
+      this.lockTimeout = `${o.lockTimeoutMs}ms`;
     }
-    this.pool = options.pool;
+    this.pool = o.pool;
     this.id = `${schemaName}.${prefix}`;
-    this.definition = options.definition;
-    this.fingerprint = sha256Hex(options.definition);
+    this.definition = o.definition;
+    this.fingerprint = sha256Hex(o.definition);
   }
 
   /**
@@ -270,7 +305,7 @@ export class PostgresStore implements AsyncHistoryStore {
    * and the key, so that two stores in one database do not wait on each other.
    */
   private lockId(key: string): string {
-    const custom = HOOKS.get(this)?.hash;
+    const custom = testHooks(this).hash;
     return (custom ? BigInt.asIntN(64, custom(key)) : sha256Int64(`dogwood-ts:lock:${this.id}\n${key}`)).toString();
   }
   /**
@@ -279,8 +314,17 @@ export class PostgresStore implements AsyncHistoryStore {
    * with a comparison of the full key text.
    */
   private keyHash(key: string): string {
-    const custom = HOOKS.get(this)?.hash;
+    const custom = testHooks(this).hash;
     return (custom ? BigInt.asIntN(64, custom(key)) : sha256Int64(`dogwood-ts:key\n${key}`)).toString();
+  }
+  /**
+   * The clock as SQL, and the parameter it needs. Always the database's own
+   * clock, read when the statement runs. (The tests can put a client value
+   * there: `internal/test-hooks.ts`, which a published build does not have.)
+   */
+  private clock(parameter: number): { sql: string; values: string[] } {
+    const now = testHooks(this).now;
+    return now ? { sql: `$${parameter}::bigint`, values: [String(checkedSeconds(now()))] } : { sql: DB_CLOCK, values: [] };
   }
   /**
    * Check a client out, and give it back when `use` is done: closed instead
@@ -317,7 +361,7 @@ export class PostgresStore implements AsyncHistoryStore {
         // SERIALIZABLE the snapshot would predate the lock and the window would be stale.
         await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
         const result = await body(client);
-        await HOOKS.get(this)?.at?.('committing', client);
+        await testHooks(this).at?.('committing', client);
         committing = true;
         const done = await client.query('COMMIT');
         // COMMIT of a transaction the server had already aborted "succeeds" with the tag ROLLBACK.
@@ -326,7 +370,7 @@ export class PostgresStore implements AsyncHistoryStore {
       } catch (e) {
         if (committing) {
           state.destroy = true;
-          throw new CommitOutcomeUnknownError(`commit outcome unknown: ${message(e)}`);
+          throw new CommitOutcomeUnknownError(`commit outcome unknown: ${messageOf(e)}`);
         }
         try { await client.query('ROLLBACK'); } catch { state.destroy = true; }
         throw e;
@@ -334,17 +378,20 @@ export class PostgresStore implements AsyncHistoryStore {
     });
   }
 
-  /** Take the key's lock and check, under the same statement, that the store is the one this engine was bound to. */
-  private async lock(client: PgClient, lockId: string, keyed: boolean): Promise<void> {
-    if (keyed && this.lockTimeout !== undefined) await client.query(`SELECT set_config('lock_timeout', $1::text, true)`, [this.lockTimeout]);
-    const bound = `(SELECT fingerprint FROM ${this.t.meta}) AS fingerprint, (SELECT schema_version::text FROM ${this.t.meta}) AS schema_version`;
-    this.checkBinding(one(
-      keyed ? await client.query(`SELECT pg_advisory_xact_lock($1::bigint), ${bound}`, [lockId]) : await client.query(`SELECT ${bound}`, []),
-      'lock',
-    ));
+  /**
+   * Take the key's lock. Nothing else is read by this statement: a statement
+   * sees the database as it was when the statement started, which is before
+   * it waited for the lock. Whatever must be read under the lock (what the
+   * store is bound to, the key's row) is read by the statements after it,
+   * each through `this.bound` and `checkBinding`.
+   */
+  private async lock(client: PgClient, lockId: string): Promise<void> {
+    if (testHooks(this).skipKeyLock) return;
+    if (this.lockTimeout !== undefined) await client.query(`SELECT set_config('lock_timeout', $1::text, true)`, [this.lockTimeout]);
+    await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockId]);
   }
   private checkBinding(row: Record<string, unknown>): void {
-    if (row['schema_version'] === null) throw new DogwoodError(`history store ${this.id} is not initialised; run migrate()`);
+    if (row['schema_version'] === null || row['schema_version'] === undefined) throw new DogwoodError(`history store ${this.id} is not initialised; run migrate()`);
     const version = int(row['schema_version'], 'schema version');
     if (version !== SCHEMA_VERSION) throw new DogwoodError(`history store ${this.id} has schema version ${version}, this code needs ${SCHEMA_VERSION}; run migrate()`);
     if (row['fingerprint'] !== this.fingerprint) {
@@ -358,7 +405,8 @@ export class PostgresStore implements AsyncHistoryStore {
    * store written under a different definition unless told otherwise.
    */
   async migrate(options: MigrateOptions = {}): Promise<void> {
-    const { meta, keys, events, keysHashIdx, eventsIdemIdx } = this.t;
+    const { meta, keys, events, keysHashIdx, keysGapIdx, eventsIdemIdx } = this.t;
+    const allowDefinitionChange = own(options, 'allowDefinitionChange') === true;
     await this.transaction(async (client) => {
       const server = int(one(await client.query(`SELECT current_setting('server_version_num') AS v`), 'server version')['v'], 'server version');
       if (server < MIN_SERVER_VERSION) throw new DogwoodError(`PostgreSQL 14 or later is required (server_version_num is ${server})`);
@@ -377,24 +425,30 @@ export class PostgresStore implements AsyncHistoryStore {
       let version = existing.length ? int(existing[0]!['schema_version'], 'schema version') : 0;
       if (version > SCHEMA_VERSION) throw new DogwoodError(`history store ${this.id} has schema version ${version}, newer than this code (${SCHEMA_VERSION})`);
       if (existing.length && existing[0]!['fingerprint'] !== this.fingerprint) {
-        if (!options.allowDefinitionChange) {
+        if (!allowDefinitionChange) {
           throw new DogwoodError(`history store ${this.id} was written under a different event schema or partition definition; use another schema or prefix, or pass allowDefinitionChange after checking the stored history still means the same`);
         }
         await client.query(`UPDATE ${meta} SET fingerprint = $1::text, definition = $2::text, updated_at = now()`, [this.fingerprint, this.definition]);
       }
       const steps: (() => Promise<void>)[] = [
         async () => {
-          // One row per partition key ever seen: its identity, its clock and its counters.
+          // One row per partition key ever seen: its identity, its clock, its counters and its gap.
           await client.query(`CREATE TABLE ${keys} (
             key_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
             key_hash bigint NOT NULL,
             key text COLLATE "C" NOT NULL,
             last_ts bigint NOT NULL,
             last_seq bigint NOT NULL,
-            live bigint NOT NULL CHECK (live >= 0)
+            live bigint NOT NULL CHECK (live >= 0),
+            bytes bigint NOT NULL DEFAULT 0 CHECK (bytes >= 0),
+            gap_at bigint,
+            gap_count bigint NOT NULL DEFAULT 0,
+            gap_cause text
           )`);
           // Not unique on purpose: two keys may share a hash. They are told apart by the key text.
           await client.query(`CREATE INDEX ${keysHashIdx} ON ${keys} (key_hash)`);
+          // The keys with an open gap, for `gaps()` and `prune`.
+          await client.query(`CREATE INDEX ${keysGapIdx} ON ${keys} (key_id) WHERE gap_at IS NOT NULL`);
           await client.query(`CREATE TABLE ${events} (
             key_id bigint NOT NULL REFERENCES ${keys} (key_id),
             seq bigint NOT NULL,
@@ -402,6 +456,7 @@ export class PostgresStore implements AsyncHistoryStore {
             event text NOT NULL,
             decision text,
             idem text COLLATE "C",
+            policy text COLLATE "C",
             PRIMARY KEY (key_id, seq)
           )`);
           // An idempotency key names at most one event of a partition key.
@@ -421,86 +476,128 @@ export class PostgresStore implements AsyncHistoryStore {
    * `CommitOutcomeUnknownError`, when nobody knows.
    */
   async record(request: PostgresRecordRequest): Promise<PostgresRecordResult> {
-    const hooks = HOOKS.get(this) ?? {};
+    const hooks = testHooks(this);
     const { retention } = request;
     const key = checkedKey(request.key);
-    const idem = request.idempotencyKey === undefined ? null : checkedIdempotencyKey(request.idempotencyKey);
+    // Optional fields are read as own properties, once: a request or a retention object that lacks one lacks it.
+    const idempotencyKey = own(request, 'idempotencyKey'), given = own(request, 'policy'), denyOnGap = own(request, 'denyOnGap') === true;
+    const maxHorizon = own(retention, 'maxHorizon');
+    const idem = idempotencyKey === undefined ? null : checkedIdempotencyKey(idempotencyKey);
+    const policy = given === undefined ? null : checkedPolicy(given);
+    const maxReplayAge = own(request, 'maxReplayAgeSeconds') ?? DEFAULT_MAX_REPLAY_AGE_SECONDS;
+    if (typeof maxReplayAge !== 'number' || Number.isNaN(maxReplayAge) || maxReplayAge < 0) throw new DogwoodError('maxReplayAgeSeconds must be a non-negative number');
+    const maxEventBytes = own(retention, 'maxEventBytes') ?? DEFAULT_MAX_EVENT_BYTES;
+    const maxWindowBytes = own(retention, 'maxWindowBytes') ?? DEFAULT_MAX_WINDOW_BYTES;
     // Encode first: an event that cannot be stored exactly never opens a transaction.
     const encoded = encodeEvent(request.event);
+    // The encoding is ASCII (`asciiJson`): its length is its size in bytes.
+    const size = encoded.length;
+    if (!(size <= maxEventBytes)) return { recorded: false, reason: `the event is larger than maxEventBytes (${size} bytes encoded; the limit is ${maxEventBytes})` };
     const lockId = this.lockId(key), keyHash = this.keyHash(key);
     const { keys, events } = this.t;
-    // The only way a timestamp reaches SQL from this process is the test clock.
-    const testNow = hooks.now ? [String(checkedSeconds(hooks.now(request.event)))] : [];
-    const clock = hooks.now ? '$3::bigint' : DB_CLOCK;
 
     const refuse = (reason: string): never => { throw new Refusal(reason); };
     const work = this.transaction(async (client): Promise<PostgresRecordResult> => {
-      await this.lock(client, lockId, !hooks.skipKeyLock);
+      await this.lock(client, lockId);
       await hooks.at?.('locked', client);
 
       // A retry: whatever the first call committed is the answer. Nothing is stamped, written or decided.
       if (idem !== null) {
-        const seen = await client.query(
-          `SELECT e.seq::text AS seq, e.ts::text AS ts, e.event, e.decision FROM ${events} e JOIN ${keys} k ON k.key_id = e.key_id
-            WHERE k.key_hash = $1::bigint AND k.key = $2::text AND e.idem = $3::text`,
-          [keyHash, key, idem],
-        );
-        if (seen.rows.length) {
-          const first = one(seen, 'idempotency key');
-          if (text(first['event'], 'event') !== encoded) refuse('the idempotency key was already used for a different event on this partition key');
-          const stored = decisionIn(first['decision']);
+        const clock = this.clock(4);
+        const seen = one(await client.query(
+          `SELECT ${this.bound}, ${clock.sql}::text AS clock, k.last_ts::text AS last_ts, k.gap_at::text AS gap_at,
+                  e.seq::text AS seq, e.ts::text AS ts, e.event, e.decision, e.policy
+             FROM (SELECT 1) AS one
+             LEFT JOIN ${keys} k ON k.key_hash = $1::bigint AND k.key = $2::text
+             LEFT JOIN ${events} e ON e.key_id = k.key_id AND e.idem = $3::text`,
+          [keyHash, key, idem, ...clock.values],
+        ), 'idempotency key');
+        this.checkBinding(seen);
+        if (seen['seq'] !== null && seen['seq'] !== undefined) {
+          if (text(seen['event'], 'event') !== encoded) refuse('the idempotency key was already used for a different event on this partition key');
+          const stored = decisionIn(seen['decision']);
           if ((stored === null) !== (request.decide === null)) refuse('the event recorded under this idempotency key was stored as another kind');
-          const was = { ts: int(first['ts'], 'timestamp'), seq: int(first['seq'], 'sequence') };
-          return stored ? { recorded: true, replayed: true, decision: stored, ...was } : { recorded: true, replayed: true, ...was };
+          const was = { ts: int(seen['ts'], 'timestamp'), seq: int(seen['seq'], 'sequence') };
+          if (!stored) return { recorded: true, replayed: true, ...was };
+          // A stored deny is always safe to repeat. A stored allow is repeated only while it is still what this engine would stand behind.
+          if (!stored.allowed) return { recorded: true, replayed: true, decision: stored, ...was };
+          const stale = (why: string): PostgresRecordResult => ({
+            recorded: true, replayed: true, ...was,
+            decision: { allowed: false, rules: [], errors: [`the event was recorded and allowed at ${was.ts} under this idempotency key, but ${why}; the stored allow is not repeated and nothing is decided again`], code: 'stale-replay' },
+          });
+          const now = int(seen['clock'], 'clock'), age = now - was.ts;
+          if ((seen['policy'] ?? null) !== policy) return stale('it was decided under different policies, schemas or engine options');
+          if (age < 0) return stale('it is stamped ahead of the database clock, so its age cannot be bounded');
+          if (age > maxReplayAge) return stale(`that was ${age} seconds ago, more than maxReplayAgeSeconds (${maxReplayAge})`);
+          const gapAt = intOrNull(seen['gap_at'], 'gap time');
+          if (denyOnGap && gapAt !== null) {
+            const keyNow = Math.max(int(seen['last_ts'], 'timestamp'), now);
+            if (!(maxHorizon && keyNow >= gapAt + maxHorizon + 1)) return stale('the history of this partition key has had a gap since');
+          }
+          return { recorded: true, replayed: true, decision: stored, ...was };
         }
       }
 
-      // Stamp: the key's clock never runs backwards, and seq orders equal stamps.
-      const returning = 'RETURNING key_id::text AS key_id, last_ts::text AS last_ts, last_seq::text AS last_seq, live::text AS live';
+      // Stamp: the key's clock never runs backwards, and seq orders equal stamps. The same statement reads,
+      // with the lock held, what the store is bound to.
+      const clock = this.clock(4);
+      const returning = `RETURNING key_id::text AS key_id, last_ts::text AS last_ts, last_seq::text AS last_seq, live::text AS live, bytes::text AS bytes,
+        gap_at::text AS gap_at, gap_count::text AS gap_count, gap_cause, ${clock.sql}::text AS clock, ${this.bound}`;
       let stamped = await client.query(
-        `UPDATE ${keys} SET last_ts = GREATEST(last_ts, ${clock}), last_seq = last_seq + 1, live = live + 1
+        `UPDATE ${keys} SET last_ts = GREATEST(last_ts, ${clock.sql}), last_seq = last_seq + 1, live = live + 1, bytes = bytes + $3::bigint
           WHERE key_hash = $1::bigint AND key = $2::text ${returning}`,
-        [keyHash, key, ...testNow],
+        [keyHash, key, String(size), ...clock.values],
       );
       if (stamped.rows.length === 0) {
         stamped = await client.query(
-          `INSERT INTO ${keys} (key_hash, key, last_ts, last_seq, live) VALUES ($1::bigint, $2::text, ${clock}, 1, 1) ${returning}`,
-          [keyHash, key, ...testNow],
+          `INSERT INTO ${keys} (key_hash, key, last_ts, last_seq, live, bytes) VALUES ($1::bigint, $2::text, ${clock.sql}, 1, 1, $3::bigint) ${returning}`,
+          [keyHash, key, String(size), ...clock.values],
         );
       }
       const row = one(stamped, 'stamp');
+      this.checkBinding(row);
       const keyId = text(row['key_id'], 'key id');
       const ts = int(row['last_ts'], 'timestamp'), seq = int(row['last_seq'], 'sequence');
       let held = int(row['live'], 'event count') - 1;
+      let heldBytes = int(row['bytes'], 'byte count') - size;
+      const ahead = ts - int(row['clock'], 'clock');
       await hooks.at?.('stamped', client);
 
       // Retention: nothing older than the horizon survives this write, or is visible to it.
-      const cutoff = retention.maxHorizon ? ts - retention.maxHorizon : undefined;
+      const cutoff = maxHorizon ? ts - maxHorizon : undefined;
       if (cutoff !== undefined) {
         const dropped = await this.expire(client, keyId, cutoff, seq);
-        held -= dropped;
+        held -= dropped.events;
+        heldBytes -= dropped.bytes;
+      }
+      // The key's gap: gone once the key's clock is more than the horizon past it, which is when the lost event would have expired.
+      let gap: HistoryGap | undefined;
+      const gapAt = intOrNull(row['gap_at'], 'gap time');
+      if (gapAt !== null) {
+        gap = gapView(key, gapAt, int(row['gap_count'], 'gap count'), typeof row['gap_cause'] === 'string' ? row['gap_cause'] : '', maxHorizon);
+        if (gap.clearsAt !== undefined && ts >= gap.clearsAt) {
+          await client.query(`UPDATE ${keys} SET gap_at = NULL, gap_count = 0, gap_cause = NULL WHERE key_id = $1::bigint`, [keyId]);
+          gap = undefined;
+        }
       }
       if (held >= retention.historyLimit) refuse('history is full');
+      if (!(heldBytes + size <= maxWindowBytes)) refuse(`history is full: the key's events would take more than maxWindowBytes (${maxWindowBytes} bytes)`);
 
       const current = decodeEvent(encoded, ts);
       let decision: Decision | undefined;
       if (request.decide) {
-        // Never read more than the limit allows, even if the counter is wrong (LIMIT NULL is no limit).
-        const most = Number.isSafeInteger(retention.historyLimit) ? String(Math.max(retention.historyLimit, 0)) : null;
-        const rows = cutoff === undefined
-          ? await client.query(`SELECT ts::text AS ts, event FROM ${events} WHERE key_id = $1::bigint ORDER BY seq LIMIT $2::bigint`, [keyId, most])
-          : await client.query(`SELECT ts::text AS ts, event FROM ${events} WHERE key_id = $1::bigint AND ts >= $2::bigint ORDER BY seq LIMIT $3::bigint`, [keyId, String(cutoff), most]);
-        if (rows.rows.length >= retention.historyLimit) refuse('history is full');
-        const window = rows.rows.map((r) => decodeEvent(text(r['event'], 'event'), int(r['ts'], 'timestamp')));
+        const window = await this.load(client, keyId, cutoff, retention.historyLimit, maxWindowBytes - size, refuse);
         window.push(current);
-        decision = await request.decide({ events: window, start: 0 }, current);
+        decision = await (gap ? request.decide({ events: window, start: 0 }, current, gap) : request.decide({ events: window, start: 0 }, current));
       }
       await client.query(
-        `INSERT INTO ${events} (key_id, seq, ts, event, decision, idem) VALUES ($1::bigint, $2::bigint, $3::bigint, $4::text, $5::text, $6::text)`,
-        [keyId, String(seq), String(ts), encoded, decision ? JSON.stringify({ allowed: decision.allowed, rules: decision.rules, errors: decision.errors }) : null, idem],
+        `INSERT INTO ${events} (key_id, seq, ts, event, decision, idem, policy) VALUES ($1::bigint, $2::bigint, $3::bigint, $4::text, $5::text, $6::text, $7::text)`,
+        [keyId, String(seq), String(ts), encoded, decision ? decisionOut(decision) : null, idem, decision ? policy : null],
       );
       await hooks.at?.('inserted', client);
-      return decision ? { recorded: true, decision, ts, seq } : { recorded: true, ts, seq };
+      const result: PostgresRecordResult = decision ? { recorded: true, decision, ts, seq } : { recorded: true, ts, seq };
+      if (ahead > 0) result.clockAheadSeconds = ahead;
+      return result;
     });
     // A refusal is a rollback: the key was stamped and pruned inside the transaction, and refused means nothing changed.
     return work.catch((e: unknown): PostgresRecordResult => {
@@ -510,75 +607,216 @@ export class PostgresStore implements AsyncHistoryStore {
   }
 
   /**
-   * Delete one key's events older than `cutoff` and fix its counter. Walks
+   * One key's live events, oldest first, for a decision. Bounded in the
+   * database, whatever the key's counters say: at most `mostEvents` rows, and
+   * no event past the point where the running total of their sizes exceeds
+   * `mostBytes`. A key over either bound is full, and the decision is not made.
+   */
+  private async load(client: PgClient, keyId: string, cutoff: number | undefined, mostEvents: number, mostBytes: number, refuse: (reason: string) => never): Promise<Event[]> {
+    const { events } = this.t;
+    // LIMIT NULL is no limit.
+    const most = Number.isSafeInteger(mostEvents) ? String(Math.max(mostEvents, 0)) : null;
+    const live = cutoff === undefined ? '' : 'AND ts >= $3::bigint';
+    const params = cutoff === undefined ? [keyId, most] : [keyId, most, String(cutoff)];
+    let rows: Record<string, unknown>[];
+    if (Number.isSafeInteger(mostBytes)) {
+      const b = `$${params.length + 1}::bigint`;
+      // `run` is the size of the window up to and including each row. The first row that takes it over the
+      // bound comes back without its event, as the sign that there is more; nothing after it comes back at all.
+      rows = (await client.query(
+        `SELECT ts::text AS ts, CASE WHEN run <= ${b} THEN event END AS event
+           FROM (SELECT seq, ts, event, octet_length(event) AS size, sum(octet_length(event)) OVER (ORDER BY seq) AS run
+                   FROM ${events} WHERE key_id = $1::bigint ${live} ORDER BY seq LIMIT $2::bigint) w
+          WHERE run - size <= ${b} ORDER BY seq`,
+        [...params, String(Math.max(mostBytes, 0))],
+      )).rows;
+    } else {
+      rows = (await client.query(`SELECT ts::text AS ts, event FROM ${events} WHERE key_id = $1::bigint ${live} ORDER BY seq LIMIT $2::bigint`, params)).rows;
+    }
+    if (rows.length >= mostEvents) refuse('history is full');
+    const window: Event[] = [];
+    for (const r of rows) {
+      if (r['event'] === null || r['event'] === undefined) refuse('history is full: the key\'s events take more than maxWindowBytes');
+      window.push(decodeEvent(text(r['event'], 'event'), int(r['ts'], 'timestamp')));
+    }
+    return window;
+  }
+
+  /**
+   * Delete one key's events older than `cutoff` and fix its counters. Walks
    * the key's primary key from the oldest event and stops at the first live
    * one, so it costs O(deleted), and it can only ever delete expired events.
    */
-  private async expire(client: PgClient, keyId: string, cutoff: number, nextSeq: number): Promise<number> {
+  private async expire(client: PgClient, keyId: string, cutoff: number, nextSeq: number): Promise<{ events: number; bytes: number }> {
     const { keys, events } = this.t;
-    const dropped = affected(await client.query(
-      `DELETE FROM ${events} WHERE key_id = $1::bigint AND seq < COALESCE(
-         (SELECT seq FROM ${events} WHERE key_id = $1::bigint AND ts >= $2::bigint ORDER BY seq LIMIT 1), $3::bigint)`,
+    const r = await client.query(
+      `WITH gone AS (
+         DELETE FROM ${events} WHERE key_id = $1::bigint AND seq < COALESCE(
+           (SELECT seq FROM ${events} WHERE key_id = $1::bigint AND ts >= $2::bigint ORDER BY seq LIMIT 1), $3::bigint)
+         RETURNING octet_length(event) AS size),
+       total AS (SELECT count(*) AS n, COALESCE(sum(size), 0) AS size FROM gone)
+       UPDATE ${keys} k SET live = k.live - total.n, bytes = k.bytes - total.size FROM total
+        WHERE k.key_id = $1::bigint AND total.n > 0 RETURNING total.n::text AS events, total.size::text AS bytes`,
       [keyId, String(cutoff), String(nextSeq)],
-    ), 'expire');
-    if (dropped) await client.query(`UPDATE ${keys} SET live = live - $2::bigint WHERE key_id = $1::bigint`, [keyId, String(dropped)]);
-    return dropped;
+    );
+    if (r.rows.length === 0) return { events: 0, bytes: 0 };
+    const row = one(r, 'expire');
+    return { events: int(row['events'], 'expired events'), bytes: int(row['bytes'], 'expired bytes') };
+  }
+
+  /**
+   * Record that a history event of `key` was refused: open a gap on the key,
+   * or add to the one it has. Its own short transaction under the key's lock,
+   * so it stands whatever became of the event's transaction. The gap is dated
+   * by the key's clock or the database clock, whichever is later: no earlier
+   * than anything the lost event could have been stamped with.
+   */
+  async openGap(key: string, cause: string, retention: Pick<Retention, 'maxHorizon'>): Promise<HistoryGap> {
+    const k = checkedKey(key), why = causeOut(cause);
+    const { keys } = this.t;
+    const lockId = this.lockId(k), keyHash = this.keyHash(k);
+    return this.transaction(async (client) => {
+      await this.lock(client, lockId);
+      const clock = this.clock(4);
+      const returning = `RETURNING gap_at::text AS gap_at, gap_count::text AS gap_count, ${this.bound}`;
+      let r = await client.query(
+        `UPDATE ${keys} SET gap_at = GREATEST(COALESCE(gap_at, last_ts), last_ts, ${clock.sql}), gap_count = gap_count + 1, gap_cause = $3::text
+          WHERE key_hash = $1::bigint AND key = $2::text ${returning}`,
+        [keyHash, k, why, ...clock.values],
+      );
+      if (r.rows.length === 0) {
+        r = await client.query(
+          `INSERT INTO ${keys} (key_hash, key, last_ts, last_seq, live, bytes, gap_at, gap_count, gap_cause)
+           VALUES ($1::bigint, $2::text, ${clock.sql}, 0, 0, 0, ${clock.sql}, 1, $3::text) ${returning}`,
+          [keyHash, k, why, ...clock.values],
+        );
+      }
+      const row = one(r, 'open gap');
+      this.checkBinding(row);
+      return gapView(k, int(row['gap_at'], 'gap time'), int(row['gap_count'], 'gap count'), why, own(retention, 'maxHorizon'));
+    });
+  }
+
+  /**
+   * Clear the gap of one key, under its lock. Returns what was cleared, or
+   * null when the key had no gap.
+   */
+  async acknowledgeGap(key: string, retention: Pick<Retention, 'maxHorizon'> = {}): Promise<HistoryGap | null> {
+    const k = checkedKey(key);
+    const { keys } = this.t;
+    const lockId = this.lockId(k), keyHash = this.keyHash(k);
+    return this.transaction(async (client) => {
+      await this.lock(client, lockId);
+      const bound = one(await client.query(`SELECT ${this.bound}`, []), 'binding');
+      this.checkBinding(bound);
+      const r = await client.query(
+        `WITH old AS (SELECT key_id, gap_at, gap_count, gap_cause FROM ${keys} WHERE key_hash = $1::bigint AND key = $2::text AND gap_at IS NOT NULL FOR UPDATE)
+         UPDATE ${keys} k SET gap_at = NULL, gap_count = 0, gap_cause = NULL FROM old WHERE k.key_id = old.key_id
+         RETURNING old.gap_at::text AS gap_at, old.gap_count::text AS gap_count, old.gap_cause AS gap_cause`,
+        [keyHash, k],
+      );
+      if (r.rows.length === 0) return null;
+      const row = one(r, 'acknowledge gap');
+      return gapView(k, int(row['gap_at'], 'gap time'), int(row['gap_count'], 'gap count'), typeof row['gap_cause'] === 'string' ? row['gap_cause'] : '', own(retention, 'maxHorizon'));
+    });
+  }
+
+  /**
+   * The open gaps, oldest key first: every key with a gap that its clock (the
+   * later of its last stamp and the database clock) has not passed. A plain
+   * read. At most `limit` (default 1000); pass `key` for one key's.
+   */
+  async gaps(retention: Pick<Retention, 'maxHorizon'> = {}, options: { key?: string; limit?: number } = {}): Promise<HistoryGap[]> {
+    const { keys } = this.t;
+    const limit = own(options, 'limit') ?? 1000;
+    if (!Number.isSafeInteger(limit) || limit <= 0) throw new DogwoodError('limit must be a positive integer');
+    const key = own(options, 'key');
+    const horizon = own(retention, 'maxHorizon');
+    if (horizon !== undefined && (!Number.isSafeInteger(horizon) || horizon <= 0)) throw new DogwoodError('maxHorizon must be a positive integer');
+    const clock = this.clock(5);
+    const r = await this.query(
+      `SELECT ${this.bound}, g.key, g.gap_at::text AS gap_at, g.gap_count::text AS gap_count, g.gap_cause
+         FROM (SELECT 1) AS one LEFT JOIN LATERAL (
+           SELECT key_id, key, gap_at, gap_count, gap_cause FROM ${keys}
+            WHERE gap_at IS NOT NULL
+              AND ($1::bigint IS NULL OR GREATEST(last_ts, ${clock.sql}) <= gap_at + $1::bigint)
+              AND ($2::bigint IS NULL OR (key_hash = $2::bigint AND key = $3::text))
+            ORDER BY key_id LIMIT $4::integer) g ON true
+        ORDER BY g.key_id`,
+      [horizon === undefined ? null : String(horizon), key === undefined ? null : this.keyHash(checkedKey(key)), key ?? null, limit, ...clock.values],
+    );
+    if (r.rows.length === 0) throw new DogwoodError('gaps: the database returned nothing');
+    this.checkBinding(r.rows[0]!);
+    return r.rows.filter((row) => row['key'] !== null && row['key'] !== undefined)
+      .map((row) => gapView(text(row['key'], 'key'), int(row['gap_at'], 'gap time'), int(row['gap_count'], 'gap count'), typeof row['gap_cause'] === 'string' ? row['gap_cause'] : '', horizon));
   }
 
   /**
    * Delete every event that `maxHorizon` has expired, for keys that are not
-   * being written to (a key that is written to prunes itself). Each key is
-   * pruned in its own short transaction under its own lock, so this never
-   * holds up more than one key at a time. Without a horizon, deletes nothing.
+   * being written to (a key that is written to prunes itself), and clear the
+   * gaps those keys' clocks have passed. Each key is pruned in its own short
+   * transaction under its own lock, so this never holds up more than one key
+   * at a time. Without a horizon, deletes nothing.
+   *
+   * Pruning moves each key's clock up to the database clock, so it trusts
+   * that clock: run while the database clock is ahead of true time, it
+   * expires events early.
    */
   async prune(maxHorizon: number | undefined, options: PruneOptions = {}): Promise<PruneResult> {
     const result: PruneResult = { events: 0, keys: 0 };
     if (maxHorizon !== undefined && (!Number.isSafeInteger(maxHorizon) || maxHorizon <= 0)) throw new DogwoodError('maxHorizon must be a positive integer');
-    const batch = options.batch ?? 500;
+    const batch = own(options, 'batch') ?? 500;
     if (!Number.isSafeInteger(batch) || batch <= 0) throw new DogwoodError('batch must be a positive integer');
     // An engine bound to another definition (another max_horizon, say) must not prune this store, or claim to have.
-    const { meta } = this.t;
-    this.checkBinding(one(await this.query(`SELECT (SELECT fingerprint FROM ${meta}) AS fingerprint, (SELECT schema_version::text FROM ${meta}) AS schema_version`, []), 'prune'));
+    this.checkBinding(one(await this.query(`SELECT ${this.bound}`, []), 'prune'));
     if (maxHorizon === undefined) return result;
-    const hooks = HOOKS.get(this) ?? {};
     const { keys, events } = this.t;
-    const testNow = hooks.now ? [String(checkedSeconds(hooks.now(undefined)))] : [];
-    const drop = options.dropEmptyKeys === true;
+    const drop = own(options, 'dropEmptyKeys') === true;
 
     for (let after = '0'; ;) {
-      // Candidates: keys whose oldest event has expired (and, if asked, keys with nothing left).
-      const clock = hooks.now ? '$5::bigint' : DB_CLOCK;
+      // Candidates: keys whose oldest event has expired, keys whose gap has, and (if asked) keys with nothing left.
+      const clock = this.clock(5);
       const candidates = (await this.query(
         `SELECT k.key_id::text AS key_id, k.key FROM ${keys} k
           WHERE k.key_id > $1::bigint
-            AND ((k.live = 0 AND $3::boolean)
-              OR (SELECT e.ts FROM ${events} e WHERE e.key_id = k.key_id ORDER BY e.seq LIMIT 1) < ${clock} - $2::bigint)
+            AND ((k.live = 0 AND k.gap_at IS NULL AND $3::boolean)
+              OR (k.gap_at IS NOT NULL AND k.gap_at < ${clock.sql} - $2::bigint)
+              OR (SELECT e.ts FROM ${events} e WHERE e.key_id = k.key_id ORDER BY e.seq LIMIT 1) < ${clock.sql} - $2::bigint)
           ORDER BY k.key_id LIMIT $4::integer`,
-        [after, String(maxHorizon), drop, batch, ...testNow],
+        [after, String(maxHorizon), drop, batch, ...clock.values],
       )).rows;
       if (candidates.length === 0) return result;
 
       for (const c of candidates) {
         const keyId = text(c['key_id'], 'key id');
         after = keyId;
-        const keyClock = hooks.now ? '$2::bigint' : DB_CLOCK;
         const done = await this.transaction(async (client) => {
-          await this.lock(client, this.lockId(text(c['key'], 'key')), true);
+          await this.lock(client, this.lockId(text(c['key'], 'key')));
           // Advance the key's clock first: what is deleted is then older than the horizon for every future stamp.
+          const keyClock = this.clock(2);
           const bumped = await client.query(
-            `UPDATE ${keys} SET last_ts = GREATEST(last_ts, ${keyClock}) WHERE key_id = $1::bigint
-             RETURNING last_ts::text AS last_ts, last_seq::text AS last_seq, live::text AS live`,
-            [keyId, ...testNow],
+            `WITH bumped AS (UPDATE ${keys} SET last_ts = GREATEST(last_ts, ${keyClock.sql}) WHERE key_id = $1::bigint
+               RETURNING last_ts, last_seq, live, gap_at)
+             SELECT ${this.bound}, b.last_ts::text AS last_ts, b.last_seq::text AS last_seq, b.live::text AS live, b.gap_at::text AS gap_at
+               FROM (SELECT 1) AS one LEFT JOIN bumped b ON true`,
+            [keyId, ...keyClock.values],
           );
-          if (bumped.rows.length === 0) return { events: 0, keys: 0 }; // dropped by someone else since we looked
           const row = one(bumped, 'prune');
-          const dropped = await this.expire(client, keyId, int(row['last_ts'], 'timestamp') - maxHorizon, int(row['last_seq'], 'sequence') + 1);
-          let gone = 0;
-          if (drop && int(row['live'], 'event count') - dropped === 0) {
-            // The foreign key refuses this if the counter is wrong and events remain.
-            gone = affected(await client.query(`DELETE FROM ${keys} WHERE key_id = $1::bigint AND live = 0`, [keyId]), 'drop key');
+          this.checkBinding(row);
+          if (row['last_ts'] === null || row['last_ts'] === undefined) return { events: 0, keys: 0 }; // dropped by someone else since we looked
+          const ts = int(row['last_ts'], 'timestamp');
+          const dropped = await this.expire(client, keyId, ts - maxHorizon, int(row['last_seq'], 'sequence') + 1);
+          let gapAt = intOrNull(row['gap_at'], 'gap time');
+          if (gapAt !== null && ts >= gapAt + maxHorizon + 1) {
+            await client.query(`UPDATE ${keys} SET gap_at = NULL, gap_count = 0, gap_cause = NULL WHERE key_id = $1::bigint`, [keyId]);
+            gapAt = null;
           }
-          return { events: dropped, keys: gone };
+          let gone = 0;
+          if (drop && gapAt === null && int(row['live'], 'event count') - dropped.events === 0) {
+            // The foreign key refuses this if the counter is wrong and events remain. A key with an open gap is never dropped.
+            gone = affected(await client.query(`DELETE FROM ${keys} WHERE key_id = $1::bigint AND live = 0 AND gap_at IS NULL`, [keyId]), 'drop key');
+          }
+          return { events: dropped.events, keys: gone };
         });
         result.events += done.events;
         result.keys += done.keys;
@@ -588,7 +826,8 @@ export class PostgresStore implements AsyncHistoryStore {
 
   /**
    * One key's stored history, oldest first, as a plain snapshot read (no
-   * lock, no retention filter). For audit and tests, not for deciding.
+   * lock, no retention filter, no size bound). For audit and tests, not for
+   * deciding.
    */
   async read(key: string): Promise<StoredEvent[]> {
     const { keys, events } = this.t;
@@ -617,6 +856,11 @@ function checkedKey(key: unknown): string {
 function checkedIdempotencyKey(key: unknown): string {
   if (typeof key !== 'string' || !/^[\u0020-\u007e]{1,128}$/.test(key)) throw new DogwoodError('an idempotency key must be 1 to 128 printable ASCII characters');
   return key;
+}
+
+function checkedPolicy(policy: unknown): string {
+  if (typeof policy !== 'string' || !/^[\u0020-\u007e]{1,128}$/.test(policy)) throw new DogwoodError('a policy fingerprint must be 1 to 128 printable ASCII characters');
+  return policy;
 }
 
 function checkedSeconds(n: unknown): number {

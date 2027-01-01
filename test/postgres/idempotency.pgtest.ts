@@ -22,7 +22,7 @@ test('a retry with the same idempotency key returns what was committed, and reco
   const ev = pay(0, 'a', 1);
   const first = await engine.process(ev, { idempotencyKey: 'req-1' });
   assert.deepEqual(first, { recorded: true, ts: 1000, seq: 1, decision: ALLOW });
-  now = 1500;
+  now = 1300;
   const again = await engine.process(pay(0, 'a', 1), { idempotencyKey: 'req-1' });
   assert.deepEqual(again, { recorded: true, ts: 1000, seq: 1, decision: ALLOW, replayed: true }, 'the stored verdict, stamp and sequence');
   // From another engine on the same store (another process, after a restart), too.
@@ -43,8 +43,8 @@ test('a retry with the same idempotency key returns what was committed, and reco
   assert.equal((await engine.process(pay(0, 'a', 1))).seq, 4);
   // A history-only event is not duplicated either.
   const fact = await engine.process(approved(0, 'a'), { idempotencyKey: 'fact-1' });
-  assert.deepEqual(fact, { recorded: true, ts: 1500, seq: 5 });
-  assert.deepEqual(await engine.process(approved(0, 'a'), { idempotencyKey: 'fact-1' }), { recorded: true, ts: 1500, seq: 5, replayed: true });
+  assert.deepEqual(fact, { recorded: true, ts: 1300, seq: 5 });
+  assert.deepEqual(await engine.process(approved(0, 'a'), { idempotencyKey: 'fact-1' }), { recorded: true, ts: 1300, seq: 5, replayed: true });
   assert.equal(await count(`${prefix}events`), 5);
 });
 

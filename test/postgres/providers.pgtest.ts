@@ -143,11 +143,11 @@ test('a random trace with asynchronous providers: Postgres and the in-memory eng
   const opts = options(policiesWithProvider, implementation);
   const { engine, hooks } = await fresh(opts);
   const events = randomTrace(rng(42), 150).filter((ev, i, all) => i === 0 || ev.ts >= Math.max(...all.slice(0, i).map((e) => e.ts)));
-  hooks.now = (ev) => ev!.ts;
   const memory = new Engine(opts);
   let allowed = 0, denied = 0;
   for (const [i, ev] of events.entries()) {
     const want = await memory.processAsync(ev);
+    hooks.now = () => ev.ts;
     const got = await engine.process(ev);
     assert.deepEqual(plain(got), want, `event ${i}`);
     if (want.decision) want.decision.allowed ? allowed++ : denied++;

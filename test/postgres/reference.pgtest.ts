@@ -12,7 +12,7 @@
  */
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import { Engine, MemoryStore, parseTrace, type Options } from '../../src/index.ts';
+import { Engine, MemoryStore, parseTrace, type Event, type Options } from '../../src/index.ts';
 import { PostgresEngine, type PostgresOutcome } from '../../src/postgres.ts';
 import { CASES, comparable, recorded, type Case } from '../reference-differential.ts';
 import { cleanup, fresh, newPool } from './helpers.ts';
@@ -33,11 +33,15 @@ async function throughPostgres(c: Case): Promise<{ output: string; events: numbe
     assert.throws(() => new PostgresEngine(options, { pool, prefix: 'unused_' }), { message: (e as Error).message });
     return { output: `FAILED: ${(e as Error).message}`, events: 0, decisions: 0, recorded: 0 };
   }
-  const { engine, prefix } = await fresh(options, { pool }, { now: (ev) => ev!.ts });
+  // A trace that does not parse is refused before there is an event to hand to any store.
+  let trace: Event[];
+  try { trace = parseTrace(c.trace.join('\n')); } catch (e) { return { output: `FAILED: trace: ${(e as Error).message}`, events: 0, decisions: 0, recorded: 0 }; }
+  const { engine, prefix, hooks } = await fresh(options, { pool });
   const lines: string[] = [];
   let n = 0, events = 0, stored = 0;
-  for (const ev of parseTrace(c.trace.join('\n'))) {
+  for (const ev of trace) {
     const want = memory.process(ev);
+    hooks.now = () => ev.ts;
     const have: PostgresOutcome = await engine.process(ev);
     events++;
     // The same event is recorded or refused, for the same reason, with the same verdict.
@@ -59,7 +63,18 @@ test('the reference differential cases, through Postgres: the same events record
   const tally = { same: 0, 'by design': 0, different: 0 };
   const total = { events: 0, decisions: 0, recorded: 0 };
   const different: string[] = [];
-  for (const c of CASES) {
+  // A store that stamps events itself cannot be handed a trace that is out of time order, or a timestamp the
+  // test clock cannot carry: those cases are about the client's timestamps, and are checked in memory only.
+  const stamps = (c: Case) => { try { return parseTrace(c.trace.join('\n')).map((ev) => ev.ts); } catch { return []; } };
+  const replayable = (c: Case) => stamps(c).every((ts, i, all) => Number.isSafeInteger(ts) && (i === 0 || ts >= all[i - 1]!));
+  const skipped = CASES.filter((c) => !replayable(c)).map((c) => c.name);
+  assert.deepEqual(skipped, [
+    'time: a response stamped one second behind its own key\'s last event', 'time: a response stamped behind another key\'s event only',
+    'time: another key stamped two seconds ahead', 'time: another key stamped a year ahead',
+    'trace: ts 2^53', 'trace: ts 2^53+1',
+  ]);
+  const cases = CASES.filter(replayable);
+  for (const c of cases) {
     const r = await throughPostgres(c);
     total.events += r.events; total.decisions += r.decisions; total.recorded += r.recorded;
     // As `compare` in reference-differential.ts: a case that differs by design must differ in exactly the way it says.
@@ -69,10 +84,10 @@ test('the reference differential cases, through Postgres: the same events record
     tally[verdict]++;
     if (verdict === 'different') different.push(`${c.name}\n  reference: ${want}\n  postgres:  ${mine}`);
   }
-  t.diagnostic(`reference differential through Postgres: ${tally.same} of ${CASES.length} cases match the reference, ${tally['by design']} differ by design, ${tally.different} differ unexpectedly; ` +
+  t.diagnostic(`reference differential through Postgres: ${tally.same} of ${cases.length} cases match the reference (${skipped.length} more are about client timestamps and are not replayed here), ${tally['by design']} differ by design, ${tally.different} differ unexpectedly; ` +
     `${total.events} events, ${total.decisions} decisions, ${total.recorded} recorded and ${total.events - total.recorded} refused, each as in memory`);
   assert.deepEqual(different, []);
-  assert.equal(tally.same + tally['by design'], CASES.length);
+  assert.equal(tally.same + tally['by design'], cases.length);
   // The cases are there to tell recorded from refused: both must occur, or this checks nothing.
   assert.ok(total.recorded > 0 && total.recorded < total.events);
 });

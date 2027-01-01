@@ -4,7 +4,8 @@ import { after, test } from 'node:test';
 import pg from 'pg';
 import { Engine, type Event } from '../../src/index.ts';
 import { CommitOutcomeUnknownError, PostgresEngine, PostgresStore, type PgClient, type PostgresOutcome } from '../../src/postgres.ts';
-import { identifier, unsafeSetTestHooks } from '../../src/postgres-store.ts';
+import { identifier } from '../../src/postgres-store.ts';
+import { unsafeSetTestHooks } from '../../src/internal/test-hooks.ts';
 import type { HistoryWindow, Retention } from '../../src/store.ts';
 import { approve, approved, base, pay, paid, pinned, randomEvent, randomTrace, rng, schema, threshold, unpinned } from '../store-fixtures.ts';
 import { attach, cleanup, fresh, newPool, newPrefix, sleep, url, wrapPool } from './helpers.ts';
@@ -167,8 +168,11 @@ test('events are stamped by the database; the client timestamp is ignored and ne
     assert.doesNotMatch(q.text, /1234567|1233568/);
     for (const v of q.values) assert.doesNotMatch(String(v), /1234567|1233568|NaN/);
   }
-  // The stamp statements take no time parameter at all.
-  for (const q of stamps) assert.equal(q.values.length, 2);
+  // The stamp statements take no time parameter at all: the key's hash and text, and the event's size.
+  for (const q of stamps) {
+    assert.equal(q.values.length, 3);
+    assert.match(String(q.values[2]), /^[1-9][0-9]{2}$/);
+  }
 });
 
 test('a key\'s clock never runs backwards, and equal stamps keep their order', async () => {
@@ -208,7 +212,8 @@ test('a key\'s clock never runs backwards, and equal stamps keep their order', a
 });
 
 test('a failure anywhere in the transaction rolls it back: the event is absent and the request denied', async () => {
-  const { engine, prefix, hooks } = await fresh(base);
+  // Gaps are reported here, not recorded, so that "nothing changed" can be checked row for row (hardening.pgtest.ts has the gaps).
+  const { engine, prefix, hooks } = await fresh({ ...base, onHistoryGap: 'report' });
   assert.equal((await engine.process(approved(0, 'a'))).recorded, true);
   const snapshot = () => rows(`SELECT k.key, k.last_ts::text, k.last_seq::text, k.live::text, (SELECT count(*) FROM public."${prefix}events" e WHERE e.key_id = k.key_id)::text AS n FROM public."${prefix}keys" k ORDER BY k.key`);
   const beforeAll = await snapshot();
@@ -250,7 +255,7 @@ test('a failure anywhere in the transaction rolls it back: the event is absent a
   assert.match(aborted.reason!, /COMMIT answered ROLLBACK/);
   assert.equal(await count(`${prefix}events`), 2);
 
-  // An event that cannot be stored exactly never opens a transaction.
+  // An event that is not made of values never opens a transaction: it is refused where it is copied.
   delete hooks.at;
   const spied = wrapPool(newPool(1));
   const careful = attach(base, prefix, {}, { pool: spied.pool });
@@ -258,7 +263,7 @@ test('a failure anywhere in the transaction rolls it back: the event is absent a
   junk.logged.set('undeclared', 5 as never);
   const refused = await careful.process(junk);
   assert.equal(verdict(refused), false);
-  assert.match(refused.reason!, /cannot encode event/);
+  assert.match(refused.reason!, /not a value: a number/);
   assert.equal(spied.log.length, 0);
 });
 
@@ -281,7 +286,7 @@ test('an allow is returned only after a confirmed commit', async () => {
     if (mode === 'lost-before') return Promise.reject(new Error('socket hang up'));
     return run().then(() => { throw new Error('socket hang up'); });
   });
-  const { engine, prefix } = await fresh({ ...base, policies: threshold(100) }, { pool: spied.pool });
+  const { engine, prefix } = await fresh({ ...base, policies: threshold(100), onHistoryGap: 'report' }, { pool: spied.pool });
 
   mode = 'lost-before';
   const lost = await engine.process(pay(0, 'a', 1));
@@ -392,7 +397,7 @@ test('retention follows max_horizon: expired events are never visible and are de
 });
 
 test('without max_horizon nothing is deleted, and a full key refuses instead of forgetting', async () => {
-  const { engine, prefix, hooks } = await fresh({ ...base, policies: threshold(100), eventSchema: pinned(''), historyLimit: 3 });
+  const { engine, prefix, hooks } = await fresh({ ...base, policies: threshold(100), eventSchema: pinned(''), historyLimit: 3, onHistoryGap: 'report' });
   let now = 1000;
   hooks.now = () => now;
   for (let i = 0; i < 3; i++) { now += 10_000_000; assert.equal(verdict(await engine.process(pay(0, 'a', 1))), true); }
@@ -411,7 +416,7 @@ test('without max_horizon nothing is deleted, and a full key refuses instead of 
   const spied = wrapPool(newPool(1));
   const second = attach({ ...base, policies: threshold(100), eventSchema: pinned(''), historyLimit: 3 }, prefix, { now: () => now }, { pool: spied.pool });
   assert.equal((await second.process(pay(0, 'a', 1))).reason, 'history is full');
-  assert.deepEqual(spied.log.find((q) => /LIMIT/.test(q.text))!.values.at(-1), '3', 'and no more than the limit is ever read');
+  assert.deepEqual(spied.log.find((q) => /LIMIT/.test(q.text))!.values.at(-2), '3', 'and no more than the limit is ever read');
   assert.equal(await count(`${prefix}events`), 4);
 
   // With a horizon, room appears when events expire.
@@ -443,10 +448,10 @@ test('two engines on two pools share one history and agree with the in-memory en
     const memory = new Engine(options);
     const r = rng(21);
     let ts = 0, decisions = 0, allowed = 0;
-    a.hooks.now = (ev) => ev!.ts;
     const trace = randomTrace(rng(20), 400).map((ev) => ({ ...ev, ts: (ts = Math.max(ts, ev.ts)) }));
     for (const [i, ev] of trace.entries()) {
       const want = memory.process(ev);
+      a.hooks.now = () => ev.ts;
       const got = await r.pick(engines).process(ev);
       assert.equal(got.recorded, want.recorded, `${name}, event ${i}`);
       assert.deepEqual(got.decision, want.decision, `${name}, event ${i}`);
@@ -482,8 +487,8 @@ test('colliding key hashes share a lock and nothing else', async () => {
   const memory = new Engine(base);
   const r = rng(31);
   let ts = 0;
-  hooks.now = (ev) => ev!.ts;
   for (const [i, ev] of randomTrace(r, 300, ['a', 'b', 'c', 'd']).map((e) => ({ ...e, ts: (ts = Math.max(ts, e.ts)) })).entries()) {
+    hooks.now = () => ev.ts;
     const want = memory.process(ev), got = await engine.process(ev);
     assert.equal(got.recorded, want.recorded, `event ${i}`);
     assert.deepEqual(got.decision, want.decision, `event ${i}`);
