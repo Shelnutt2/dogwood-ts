@@ -435,7 +435,9 @@ export function checkWorkflow(file, text) {
       const p = raw.trim();
       if (p === '' || p.startsWith('!')) continue;
       const bare = p.replace(/\$\{\{\s*github\.workspace\s*\}\}|\$GITHUB_WORKSPACE|\$\{GITHUB_WORKSPACE\}/g, '.').replace(/\/+$/, '').replace(/^(\.\/)+/, '');
-      const whole = bare === '' || bare === '.' || /^\.?\/?(\*\*?\/?)+$/.test(bare) || /^(\.\/)*\*\*?(\/\*\*?)*$/.test(bare);
+      // Nothing but dots, slashes and stars names no file: it is the workspace or a glob over all of it.
+      // One character class, so matching is linear in the length of the path.
+      const whole = /^[./*]*$/.test(bare) && !bare.includes('..');
       if (whole) report(line, 'artifact-path', `artifact path ${JSON.stringify(p)} uploads the whole workspace; name the files`);
       else if (/(^|\/)\.\.(\/|$)|^[~/]|\$\{\{|\$[A-Z_{]/.test(bare)) report(line, 'artifact-path', `artifact path ${JSON.stringify(p)} must be a literal path inside the workspace`);
       else if (/(^|\/)\.(npmrc|env|git|ssh|aws|docker|config)\b|npmrc/i.test(bare)) report(line, 'artifact-path', `artifact path ${JSON.stringify(p)} could upload credentials or configuration`);
