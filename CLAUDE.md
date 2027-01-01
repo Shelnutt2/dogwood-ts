@@ -9,8 +9,11 @@ Then read README.md for current status and limits.
 
 ## Run
 
-    npm run typecheck                      # needs a global `tsc` (TypeScript 5.8+)
-    npm test                               # 8 API tests, no setup
+    npm ci --ignore-scripts                # two pinned dev dependencies: typescript, @types/node
+    npm run typecheck                      # src, then src + test, then scripts
+    npm test                               # every test/**/*.test.ts, with node --test
+    npm run build && npm run pack:check    # dist/, then inspect and exercise the npm tarball
+    npm run lint:workflows                 # CI security invariants (scripts/check-workflows.mjs)
     git clone https://github.com/dogwood-policy/dogwood ../dogwood   # pinned at 51a1647 when measured
     DOGWOOD_REPO=../dogwood npm run conformance
 

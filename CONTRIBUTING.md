@@ -73,6 +73,8 @@ New test files need no registration: name them `test/<anything>.test.ts`.
   Node runs them directly. Type-only imports use `import type`.
 - `src/` compiles with `"types": []`: the core does not depend on Node's
   globals or modules.
+- An export that is not public API gets a `/** @internal */` comment; the
+  build leaves it out of the published declarations.
 - Do not edit `dist/`; it is build output and is not committed.
 
 ## Pull requests
