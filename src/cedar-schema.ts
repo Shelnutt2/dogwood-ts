@@ -84,9 +84,18 @@ const PUNCT = ['::', ',', ';', ':', '{', '}', '[', ']', '<', '>', '=', '?', '@',
 
 function tokenize(src: string): Tok[] {
   const out: Tok[] = [];
-  const id = /[_a-zA-Z][_a-zA-Z0-9]*/y, num = /[0-9]+/y, str = /"(?:\\[\s\S]|[^"\\])*"/y, ws = /\s+/y;
+  const id = /[_a-zA-Z][_a-zA-Z0-9]*/y, num = /[0-9]+/y, ws = /\s+/y;
   let i = 0;
   const take = (re: RegExp): string | null => { re.lastIndex = i; return re.exec(src)?.[0] ?? null; };
+  /** The quoted string starting at `i`, escapes unprocessed, or null if it is not closed. One pass. */
+  const quoted = (): string | null => {
+    if (src[i] !== '"') return null;
+    for (let j = i + 1; j < src.length; j++) {
+      if (src[j] === '\\') j++;
+      else if (src[j] === '"') return src.slice(i, j + 1);
+    }
+    return null;
+  };
   while (i < src.length) {
     const w = take(ws);
     if (w) { i += w.length; continue; }
@@ -98,7 +107,7 @@ function tokenize(src: string): Tok[] {
     let m: string | null;
     if ((m = take(id))) out.push({ k: 'id', v: m, pos });
     else if ((m = take(num))) out.push({ k: 'num', v: m, pos });
-    else if ((m = take(str))) {
+    else if ((m = quoted())) {
       // Same escape grammar as policy strings; `\*` is only legal in a `like` pattern.
       const t = lex(m)[0]!;
       if (t.k !== 'string' || t.stars) fail(`invalid string literal at offset ${pos}`);
