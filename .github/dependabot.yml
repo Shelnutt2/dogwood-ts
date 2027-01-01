@@ -1,4 +1,8 @@
-# Dependabot proposes updates; nothing merges without review (CODEOWNERS).
+# Dependabot proposes updates. Only the owner can merge them; CODEOWNERS
+# requests the owner's review, and GitHub does not require an approval
+# (docs/repo-settings.md). A pull request that moves an action used in
+# release.yml fails CI until scripts/release-shape.json is regenerated on its
+# branch (CONTRIBUTING.md).
 #
 # Cooldown: a new release is proposed only after it has been public for a
 # while, so a hijacked release is likely to be caught and pulled first.

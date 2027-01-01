@@ -1,5 +1,7 @@
-# Changes to these paths need review by the repository owner. The ruleset on
-# main requires code owner review (docs/repo-settings.md).
+# GitHub requests the repository owner's review for changes to these paths.
+# It does not require it: the ruleset on main has require_code_owner_review
+# off, by the owner's decision (docs/repo-settings.md says why, and what that
+# leaves open). Only the owner can merge.
 
 # Workflows, Dependabot configuration and this file.
 /.github/ @Shelnutt2

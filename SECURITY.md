@@ -89,25 +89,63 @@ that should not be there.
 
 ## Verifying a release
 
-Releases are published from GitHub Actions by npm trusted publishing (OIDC).
-There is no npm token and no signing key to steal. Every version carries an
-npm provenance attestation that names this repository, the workflow
-`.github/workflows/release.yml`, and the commit it was built from.
+No version has been published yet. This section describes how releases will
+be made and how to check one.
 
-    npm install dogwood-ts
-    npm audit signatures            # verifies registry signatures and provenance
+A release is staged on npm from GitHub Actions by npm trusted publishing
+(OIDC), and becomes public only when the owner approves the staged version on
+npmjs.com with a second factor. There is no npm token and no signing key to
+steal, and the package is set to refuse tokens. Every released version
+carries an npm provenance attestation that names this repository, the
+workflow `.github/workflows/release.yml`, the tag, and the commit it was
+built from. The one exception is a placeholder: the package was created
+before its first release, so the registry may list `0.0.0-stage` or
+`0.0.0-bootstrap.0`. Those hold no code of this project and have no
+provenance; do not install them.
 
-    npm view dogwood-ts dist.attestations
+To check a version, from a checkout of its tag:
 
-A version of `dogwood-ts` without provenance, or with provenance naming a
-different repository or workflow, did not come from this project's release
-process. Please report it.
+    git clone https://github.com/Shelnutt2/dogwood-ts && cd dogwood-ts
+    git checkout v<x.y.z>
+    node scripts/verify-published.mjs <x.y.z>
+    node scripts/repro-check.mjs --expect <the sha256 the previous command printed>
+
+and, in a project that has the package installed:
+
+    npm audit signatures
+
+Each does a different job, and none replaces another:
+
+- `npm audit signatures` verifies that the registry's signature and the
+  provenance attestation are genuine. It does not tell you which repository
+  the attestation names.
+- `scripts/verify-published.mjs` reads the attestation and requires that it
+  is about exactly the bytes the registry serves and that it names this
+  repository, `release.yml`, the tag `v<x.y.z>` and the commit your checkout
+  has for that tag. It does not verify the signature.
+- `scripts/repro-check.mjs` rebuilds the tarball from that commit, twice, and
+  requires the published SHA-256. The tarball is reproducible, so the bytes
+  on npm can be checked against the source, not only against a statement
+  about them.
+
+`docs/releasing.md` ("Verifying a published version") has the details. A
+version without provenance (other than the placeholders above), with
+provenance naming a different repository, workflow or ref, or that does not
+rebuild to the same bytes, did not come from this project's release process.
+Please report it.
 
 The package has no runtime dependencies and no install scripts.
 
 ## How this repository is protected
 
-- `docs/repo-settings.md`: the GitHub settings the design relies on, and a
-  command to verify each one.
-- `docs/releasing.md`: the release procedure and the npm configuration.
-- `scripts/check-workflows.mjs`: the workflow invariants CI enforces.
+- `docs/repo-settings.md`: the GitHub settings the design relies on, a
+  command to read each one, and `npm run check:settings`, which compares them
+  all with the live repository. It also says plainly what is not enforced
+  (no approval is required to merge) and how strong the release approval is.
+- `docs/releasing.md`: the release procedure, the npm configuration, and what
+  the checks inside the release workflow do and do not protect.
+- `scripts/check-workflows.mjs`: the workflow invariants CI enforces, written
+  as allowlists. `release.yml`, the only workflow that can obtain a publishing
+  identity, must match a committed description of itself exactly.
+- `scripts/check-lockfile.mjs`: every dev dependency comes from the public
+  npm registry, at its own URL, with a SHA-512 integrity value.

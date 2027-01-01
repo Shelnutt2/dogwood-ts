@@ -1,22 +1,36 @@
-# Publishes dogwood-ts to npm. See docs/releasing.md for the procedure.
+# Stages a release of this package on npm. See docs/releasing.md for the
+# procedure and for what each check here does and does not protect.
 #
-# How a release is protected (BRIEF.md "CI security"; each point is enforced by
-# scripts/check-workflows.mjs or by a repository setting in docs/repo-settings.md):
+# This workflow never makes a version public. Its last step is
+# `npm stage publish`: the version waits on npm until the owner approves it on
+# npmjs.com with two-factor authentication. The npm trusted publisher for this
+# workflow is allowed to stage and nothing else.
 #
-# - It starts only from a pushed tag `v*`. A tag ruleset lets only the
-#   repository admin create such tags and nobody move or delete them.
-# - `build` holds no special permission. It checks that the tagged commit is
-#   on main and that the tag matches package.json, then installs from the
-#   lockfile without lifecycle scripts, runs every check from scratch with no
-#   cache, and packs the tarball.
+# How a release is protected (BRIEF.md "CI security"):
+#
+# - It starts only from a pushed tag `v*`. Tag rulesets let only a repository
+#   admin create such a tag and let nobody move or delete one.
+# - `build` and `rebuild` hold no special permission. Each checks out the
+#   tagged commit on its own runner, with no cache and no artifact from the
+#   other, and refuses to go on unless the tag is annotated, is the tip of
+#   main right now, matches package.json, has a CHANGELOG section and is
+#   greater than everything already on the registry for its dist-tag
+#   (scripts/release-verify.mjs). Each installs from the lockfile without
+#   lifecycle scripts and packs the tarball. They use different, exactly
+#   pinned Node and npm versions.
 # - `publish` is the only job in the repository with `id-token: write`. It
 #   waits for approval in the `npm-publish` environment. It does not check out
 #   the repository, install anything or run any repository or dependency
-#   code: it downloads the tarball this same run built, checks its SHA-256,
-#   and hands it to `npm publish`.
+#   code. It downloads the tarball `build` made, and stages it only if `build`
+#   and `rebuild` reported the same SHA-256 and the downloaded file has it.
 # - There is no npm token and no signing key anywhere. npm exchanges the job's
 #   short-lived OIDC token (trusted publishing) and signs provenance with it.
-# - Nothing here reads a cache or an artifact written by another workflow.
+# - Nothing here reads a cache, or an artifact written by another run.
+#
+# Every key, value, action, input and script in this file is pinned by
+# scripts/release-shape.json and checked by scripts/check-workflows.mjs. An
+# edit here fails CI until that file is updated in the same pull request.
+# Nothing in this file names the package: its name comes from package.json.
 name: Release
 
 on:
@@ -37,7 +51,7 @@ env:
 
 jobs:
   build:
-    name: Build and verify the tarball
+    name: Build, test and pack (Node 24.24.0)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -45,38 +59,28 @@ jobs:
     outputs:
       sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
-      - name: Check out the tagged commit with full history
+      - name: Check out the tagged commit with full history and tags
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Set up Node
+      - name: Set up the pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: 24.24.0
           package-manager-cache: false
 
-      - name: Verify the tag, the branch and the version
-        run: |
-          set -euo pipefail
-          fail() { echo "::error::$1"; exit 1; }
-          [ "$GITHUB_REF_TYPE" = "tag" ] || fail "not a tag push"
-          grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?' <<< "$GITHUB_REF_NAME" \
-            || fail "tag is not v<major>.<minor>.<patch>[-prerelease]"
-          head="$(git rev-parse 'HEAD^{commit}')"
-          tagged="$(git rev-parse "refs/tags/${GITHUB_REF_NAME}^{commit}")"
-          [ "$head" = "$tagged" ] || fail "checked-out commit $head is not the tagged commit $tagged"
-          git merge-base --is-ancestor "$head" refs/remotes/origin/main \
-            || fail "tagged commit $head is not on main"
-          version="$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')"
-          [ "v$version" = "$GITHUB_REF_NAME" ] || fail "tag $GITHUB_REF_NAME does not match package.json version $version"
-          echo "Releasing $GITHUB_REF_NAME from $head"
+      - name: Verify the toolchain, the tag, the branch, the version and the registry
+        env:
+          EXPECTED_NODE: v24.24.0
+          EXPECTED_NPM: 11.21.3
+        run: node scripts/release-verify.mjs tag
 
       - name: Install dev dependencies from the lockfile, without lifecycle scripts
         run: npm ci --ignore-scripts
 
-      - name: Check workflow invariants
+      - name: Check workflow invariants and the lockfile
         run: npm run lint:workflows
 
       - name: Type-check
@@ -109,50 +113,80 @@ jobs:
           DOGWOOD_REPO: ${{ runner.temp }}/dogwood
         run: npm run conformance
 
-      - name: Pack, check the tarball and record its digest
+      - name: Pack, check the tarball and report its digests
         id: pack
         run: |
           set -euo pipefail
           npm run pack:check -- --out release-artifact
-          file="release-artifact/dogwood-ts-${GITHUB_REF_NAME#v}.tgz"
-          [ -f "$file" ] || { echo "::error::expected $file"; exit 1; }
-          sha256="$(sha256sum "$file" | cut -d ' ' -f 1)"
-          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
-          {
-            echo "### dogwood-ts $GITHUB_REF_NAME"
-            echo
-            echo "Tarball: \`$(basename "$file")\`"
-            echo
-            echo "SHA-256: \`$sha256\`"
-            echo
-            echo "The publish job refuses any tarball with a different digest."
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "sha256 $sha256  $file"
+          node scripts/release-verify.mjs digest release-artifact
 
       - name: Hand the tarball to the publish job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-tarball
-          path: release-artifact/dogwood-ts-*.tgz
+          path: release-artifact/*.tgz
           if-no-files-found: error
           retention-days: 30
 
+  # The same tarball again, from scratch, on another runner, with the oldest
+  # supported Node and the npm that ships with it. It shares nothing with
+  # `build` but the tagged commit and the lockfile, and uploads nothing.
+  rebuild:
+    name: Rebuild independently (Node 22.0.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out the tagged commit
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - name: Check out the tagged commit with full history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up the oldest Node that package.json "engines" admits
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.0.0
+          package-manager-cache: false
+
+      - name: Verify the toolchain, the tag, the branch, the version and the registry
+        env:
+          EXPECTED_NODE: v22.0.0
+          EXPECTED_NPM: 10.5.1
+        run: node scripts/release-verify.mjs tag
+
+      - name: Install dev dependencies from the lockfile, without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build
+
+      - name: Pack, check the tarball and report its digests
+        id: pack
+        run: |
+          set -euo pipefail
+          npm run pack:check -- --out rebuilt
+          node scripts/release-verify.mjs digest rebuilt
+
   publish:
-    name: Publish to npm
-    needs: build
+    name: Stage on npm
+    needs:
+      - build
+      - rebuild
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    environment:
-      name: npm-publish
-      url: https://www.npmjs.com/package/dogwood-ts
+    environment: npm-publish
     permissions:
       id-token: write # the OIDC token that npm trusted publishing exchanges and that signs provenance
     steps:
-      # Only for a known, recent npm. Trusted publishing needs npm 11.5.1 or later.
-      - name: Set up Node
+      # Only for the pinned npm. Staged publishing needs npm 11.15.0 or later.
+      - name: Set up the pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: 24.24.0
           package-manager-cache: false
 
       - name: Download the tarball this run built
@@ -161,41 +195,71 @@ jobs:
           name: npm-tarball
           path: release-artifact
 
-      - name: Verify the tarball
+      - name: Verify the toolchain, the two builds and the tarball
         env:
-          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+          EXPECTED_NODE: v24.24.0
+          EXPECTED_NPM: 11.21.3
+          BUILD_SHA256: ${{ needs.build.outputs.sha256 }}
+          REBUILD_SHA256: ${{ needs.rebuild.outputs.sha256 }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
-          file="release-artifact/dogwood-ts-${GITHUB_REF_NAME#v}.tgz"
-          [ "$(find release-artifact -type f | wc -l)" = "1" ] || fail "expected exactly one file in the artifact"
-          [ -f "$file" ] || fail "expected $file"
-          grep -Eqx '[0-9a-f]{64}' <<< "$EXPECTED_SHA256" || fail "the build job reported no digest"
-          echo "${EXPECTED_SHA256}  ${file}" | sha256sum --check --strict -
-          identity="$(tar -xzOf "$file" package/package.json | node -e '
+          [ "$GITHUB_REF_TYPE" = "tag" ] || fail "not a tag push"
+          [ "$(node --version)" = "$EXPECTED_NODE" ] || fail "Node is $(node --version), and this job is pinned to $EXPECTED_NODE"
+          [ "$(npm --version)" = "$EXPECTED_NPM" ] || fail "npm is $(npm --version), and this job is pinned to $EXPECTED_NPM"
+          grep -Eqx '[0-9a-f]{64}' <<< "$BUILD_SHA256" || fail "the build job reported no digest"
+          grep -Eqx '[0-9a-f]{64}' <<< "$REBUILD_SHA256" || fail "the rebuild job reported no digest"
+          [ "$BUILD_SHA256" = "$REBUILD_SHA256" ] \
+            || fail "two builds of this tag gave different tarballs: build $BUILD_SHA256, rebuild $REBUILD_SHA256"
+          shopt -s nullglob dotglob
+          files=(release-artifact/*)
+          [ "${#files[@]}" = "1" ] || fail "expected exactly one file in the artifact, found ${#files[@]}"
+          file="${files[0]}"
+          [ -f "$file" ] || fail "$file is not a regular file"
+          [ ! -L "$file" ] || fail "$file is a symbolic link"
+          echo "${BUILD_SHA256}  ${file}" | sha256sum --check --strict -
+          described="$(tar -xzOf "$file" package/package.json | node -e '
             let text = "";
             process.stdin.on("data", (chunk) => { text += chunk; });
-            process.stdin.on("end", () => { const m = JSON.parse(text); console.log(m.name + "@" + m.version); });
+            process.stdin.on("end", () => {
+              const manifest = JSON.parse(text);
+              if (typeof manifest.name !== "string" || typeof manifest.version !== "string") process.exit(1);
+              const base = manifest.name.replace(/^@/, "").replace("/", "-");
+              console.log("v" + manifest.version + " release-artifact/" + base + "-" + manifest.version + ".tgz");
+            });
           ')"
-          [ "$identity" = "dogwood-ts@${GITHUB_REF_NAME#v}" ] || fail "tarball is $identity, tag is $GITHUB_REF_NAME"
-          npm_version="$(npm --version)"
-          [ "$(printf '%s\n' 11.5.1 "$npm_version" | sort -V | sed -n 1p)" = "11.5.1" ] \
-            || fail "npm $npm_version is too old for trusted publishing (needs 11.5.1 or later)"
-          echo "Verified $identity, sha256 $EXPECTED_SHA256, npm $npm_version"
+          [ "$described" = "$GITHUB_REF_NAME $file" ] \
+            || fail "the tarball's package.json describes \"$described\", but the tag is $GITHUB_REF_NAME and the file is $file"
+          echo "Verified $file for $GITHUB_REF_NAME: sha256 $BUILD_SHA256 from both builds, Node $EXPECTED_NODE, npm $EXPECTED_NPM"
 
       # No token: npm detects GitHub Actions, requests an OIDC token for
-      # npm:registry.npmjs.org and exchanges it for a short-lived publish
-      # credential. Publishing a tarball runs no lifecycle scripts;
-      # --ignore-scripts says so again.
-      - name: Publish with provenance
+      # npm:registry.npmjs.org and exchanges it for a short-lived credential
+      # that can stage this package and do nothing else. Staging a tarball
+      # runs no lifecycle scripts; --ignore-scripts says so again.
+      - name: Stage on npm with provenance (the owner approves on npmjs.com)
+        env:
+          BUILD_SHA256: ${{ needs.build.outputs.sha256 }}
         run: |
           set -euo pipefail
+          shopt -s nullglob dotglob
+          files=(release-artifact/*)
+          [ "${#files[@]}" = "1" ] || { echo "::error::expected exactly one file in the artifact"; exit 1; }
           # The leading ./ matters: npm reads a bare "dir/name.tgz" as a GitHub
           # "owner/repo" shorthand and would try to fetch it with git.
-          file="./release-artifact/dogwood-ts-${GITHUB_REF_NAME#v}.tgz"
-          [ -f "$file" ] || { echo "::error::expected $file"; exit 1; }
+          file="./${files[0]}"
+          echo "${BUILD_SHA256}  ${file}" | sha256sum --check --strict -
           case "$GITHUB_REF_NAME" in
             *-*) dist_tag=next ;;
             *) dist_tag=latest ;;
           esac
-          npm publish "$file" --provenance --access public --ignore-scripts --tag "$dist_tag" --registry https://registry.npmjs.org/
+          npm stage publish "$file" --provenance --access public --ignore-scripts --tag "$dist_tag" --registry https://registry.npmjs.org/
+          {
+            echo "### Staged on npm, not published"
+            echo
+            echo "\`${file#./release-artifact/}\` is staged under the dist-tag \`$dist_tag\`. Nobody can install it yet."
+            echo
+            echo "SHA-256: \`$BUILD_SHA256\` (both build jobs)"
+            echo
+            echo "To publish it, the owner reviews and approves the staged version on npmjs.com with"
+            echo "two-factor authentication. docs/releasing.md lists what to compare first."
+          } >> "$GITHUB_STEP_SUMMARY"

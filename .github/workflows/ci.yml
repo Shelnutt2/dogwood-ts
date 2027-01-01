@@ -5,6 +5,8 @@
 # - `pull_request` only. The token is read-only and the repository has no
 #   Actions secrets, so code from a fork has nothing to steal.
 # - No permissions beyond `contents: read`. No caches. No artifacts.
+# - Jobs outside the test matrix install an exactly pinned Node (the versions
+#   release.yml uses), so the toolchain changes only by a reviewed edit.
 # - Actions are pinned to full commit SHAs; dependencies install from the
 #   committed lockfile with lifecycle scripts disabled.
 # - The Dogwood reference corpora are third-party data. They are fetched at one
@@ -100,6 +102,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read # check out the repository
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,8 +125,74 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Check the package tarball
-        run: npm run pack:check
+      - name: Check the package tarball and report its digests
+        id: pack
+        run: |
+          set -euo pipefail
+          npm run pack:check -- --out packed
+          node scripts/release-verify.mjs digest packed
+
+  # The tarball as release.yml's `build` job packs it, with the same pinned
+  # Node. `floor` above is release.yml's `rebuild` job. `reproducible` fails
+  # unless the two runners produced the same bytes, so a change that makes the
+  # tarball depend on the machine or the toolchain is caught here, before a
+  # release depends on it.
+  tarball:
+    name: Package tarball on the release's Node
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # check out the repository
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up the Node that release.yml pins
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+
+      - name: Install dev dependencies from the lockfile, without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build
+
+      - name: Check the package tarball and report its digests
+        id: pack
+        run: |
+          set -euo pipefail
+          npm run pack:check -- --out packed
+          node scripts/release-verify.mjs digest packed
+
+  reproducible:
+    name: Reproducible tarball
+    needs:
+      - floor
+      - tarball
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require the two separately built tarballs to be identical
+        env:
+          BUILD_SHA256: ${{ needs.tarball.outputs.sha256 }}
+          REBUILD_SHA256: ${{ needs.floor.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          echo "tarball (Node 24.24.0): $BUILD_SHA256"
+          echo "floor   (Node 22.0.0):  $REBUILD_SHA256"
+          grep -Eqx '[0-9a-f]{64}' <<< "$BUILD_SHA256" || { echo "::error::the tarball job reported no digest"; exit 1; }
+          grep -Eqx '[0-9a-f]{64}' <<< "$REBUILD_SHA256" || { echo "::error::the floor job reported no digest"; exit 1; }
+          if [ "$BUILD_SHA256" != "$REBUILD_SHA256" ]; then
+            echo "::error::two clean builds of this commit gave different tarballs; release.yml would refuse to publish it"
+            exit 1
+          fi
 
   postgres:
     name: Postgres store
@@ -139,7 +209,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: 24.24.0
           package-manager-cache: false
 
       - name: Install dev dependencies from the lockfile, without lifecycle scripts
@@ -196,6 +266,8 @@ jobs:
     needs:
       - test
       - floor
+      - tarball
+      - reproducible
       - postgres
     runs-on: ubuntu-24.04
     timeout-minutes: 5
