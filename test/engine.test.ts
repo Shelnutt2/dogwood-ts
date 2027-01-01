@@ -118,7 +118,7 @@ test('policies that can never work are rejected at load', () => {
   assert.throws(load(`formerly within 1h ${P}{ input.amount: "ten" }`), /expects Long/);
   assert.throws(load(`formerly within 1h ${P}{} || true`), DogwoodError);
   assert.throws(load(`context.input.amount > 5`), /monitors nothing/);
-  assert.throws(() => new Engine({ ...base, policies: 'permit (principal, action, resource) when { Risk::Score(context.input.invoice).ok };' }), /providers/);
+  assert.throws(() => new Engine({ ...base, policies: 'permit (principal, action, resource) when { Risk::Score(context.input.invoice).ok };' }), /provider `Risk::Score` is not present in the provider declarations/);
 });
 
 test('like is linear-time and honours escaped stars', () => {

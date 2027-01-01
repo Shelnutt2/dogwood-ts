@@ -1,5 +1,5 @@
 /** Evaluator for the Cedar expression language. Type errors throw. */
-import type { Expr } from './ast.ts';
+import type { Expr, ProviderCall } from './ast.ts';
 import { DogwoodError } from './lexer.ts';
 import type { EntityData, Event } from './trace.ts';
 import { entity, equals, extension, ipInRange, kindOf, long, uid, type Value } from './values.ts';
@@ -10,6 +10,8 @@ export interface Ctx {
   /** Parent uids of an entity or action. */
   parents: (id: string) => string[];
   temporal: (c: Extract<Expr, { t: 'temporal' }>) => boolean;
+  /** The value of an information-provider call (see providers.ts). Absent when providers are not in use. */
+  provider?: (call: ProviderCall) => Value;
 }
 const fail = (m: string): never => { throw new DogwoodError(m); };
 type Obj = Extract<Value, object>;
@@ -111,7 +113,9 @@ export function evaluate(e: Expr, cx: Ctx): Value {
       if (e.args.length !== 1) fail(`${e.name}() takes 1 argument`);
       return extension(e.name, text(go(e.args[0]!)));
     }
+    case 'provider': return cx.provider ? cx.provider(e.call) : fail(`no information providers are loaded (${e.call.name})`);
     case 'slot':
+    case 'pcall':
     case 'call': return fail('unexpanded expression');
   }
 }
@@ -154,7 +158,7 @@ function method(o: Value, name: string, args: Value[]): Value {
       return ipInRange(o, ipLit(net));
     }
     case 'isInRange': return ipInRange(o, a());
-    default: return fail(`unknown method '${name}' (information providers are not supported)`);
+    default: return fail(`unknown method '${name}'`);
   }
 }
 const ipLit = (s: string) => extension('ip', s);

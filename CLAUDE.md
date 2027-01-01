@@ -27,15 +27,17 @@ Conformance must stay at zero wrong verdicts. `SHOW=100` prints every case.
 - src/cedar.ts: Cedar expression evaluator
 - src/temporal.ts: past-time evaluation over a history array (naive rescans)
 - src/schema.ts: Cedar schema subset and Dogwood event schemas
-- src/engine.ts: `Engine.process(event)`; conformance, pins, decision rule
+- src/engine.ts: `Engine.process(event)`, `processAsync`; conformance, pins, decision rule
+- src/providers.ts, src/provider-validate.ts: information providers (docs/providers.md)
 - test/conformance.ts, test/cedar-corpus.ts: replay Dogwood's and Cedar's corpora
+- test/rhai.ts, test/rhai-providers.ts: test-only interpreter for the corpus's Rhai provider scripts
 
 ## Known gaps in this prototype (BRIEF.md has the full scope)
 
 1. History store interface, then a Postgres implementation: append and decide
    in one transaction, ordered per partition key, replay on start.
-2. Information providers (117 corpus cases need them). The reference runs
-   Rhai scripts; decide on a TypeScript provider interface instead.
+2. (Done: docs/providers.md.) Information providers are TypeScript functions
+   behind the reference's `providers.json`.
 3. Cedar type checking for plain `when { ... }` (3 must-reject cases accepted).
 4. Incremental evaluation so a decision does not rescan the window.
 5. Load test, then an independent security review.

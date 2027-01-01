@@ -14,6 +14,8 @@ export interface Schema {
   types: Map<string, Type>;
   entities: Set<string>;
   enums: Map<string, string[]>;
+  /** Declared attribute record and parent types of each (non-enum) entity type. */
+  shapes: Map<string, { attrs?: Type; parents: string[] }>;
 }
 
 const PRIMS: Record<string, Type> = Object.fromEntries(
@@ -63,7 +65,7 @@ export function parseSchema(src: string): Schema {
   // Mark optional attributes with `%`, outside strings and comments.
   const marked = src.replace(/("(?:\\.|[^"\\])*"|\/\/[^\n]*)|\?(?=\s*:)/g, (_m, skip) => skip ?? '%');
   const c = new Cursor(lex(marked));
-  const s: Schema = { actions: new Map(), types: new Map(), entities: new Set(), enums: new Map() };
+  const s: Schema = { actions: new Map(), types: new Map(), entities: new Set(), enums: new Map(), shapes: new Map() };
   const decls = (ns: string) => {
     annotations(c);
     if (c.eat('namespace')) {
@@ -85,10 +87,12 @@ export function parseSchema(src: string): Schema {
       for (const n of names) s.entities.add(join(ns, n));
       if (c.eat('enum')) { const ids = list(c, () => c.next().v); for (const n of names) s.enums.set(join(ns, n), ids); }
       else {
-        if (c.eat('in')) list(c, () => path(c));
+        const qualify = (p: string) => (p.includes('::') || !ns ? p : join(ns, p));
+        const parents = c.eat('in') ? list(c, () => qualify(path(c))) : [];
         c.eat('=');
-        if (c.is('{')) record(c, ns);
+        const attrs = c.is('{') ? record(c, ns) : undefined;
         if (c.eat('tags')) type(c, ns);
+        for (const n of names) s.shapes.set(join(ns, n), { attrs, parents });
       }
       c.expect(';');
       return;
