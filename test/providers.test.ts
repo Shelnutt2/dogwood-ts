@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DogwoodError, Engine, decimal, parseTraceLine, type Options, type ProviderData, type ProviderImplementation, type ProviderOptions } from '../src/index.ts';
 import type { ProviderArgExpr } from '../src/ast.ts';
+import { UNVALIDATED } from '../src/internal/unvalidated.ts';
 import { REFERENCE_CONTEXT_FALLBACK, resolveArg } from '../src/providers.ts';
 import { CASES, compare, recorded } from './provider-differential.ts';
 
@@ -314,7 +315,8 @@ test('a policy set that cannot work is rejected at load', () => {
     assert.throws(() => engine(policies, implementations, {}, options), (e) => e instanceof DogwoodError && reason.test(e.message), `${policies} should be rejected for ${reason}`);
   // Undeclared provider, with and without validation.
   rejects(`permit (${READ}) when { Risk::Nope(context.input.document).ok };`, ok, /provider `Risk::Nope` is not present in the provider declarations/);
-  rejects(`permit (${READ}) when { Risk::Nope(context.input.document).ok };`, ok, /provider `Risk::Nope` has no implementation/, { unsafeSkipValidation: true });
+  assert.throws(() => new Engine({ policies: `permit (${READ}) when { Risk::Nope(context.input.document).ok };`, schema, providers: { declarations, implementations: ok } }, UNVALIDATED),
+    (e) => e instanceof DogwoodError && /provider `Risk::Nope` has no implementation/.test(e.message));
   // Undeclared method, wrong arity, wrong argument type.
   rejects(`permit (${READ}) when { Risk::Score(context.input.document).nope() };`, ok, /provider `Risk::Score`: method `nope` is not declared \(declared methods on `Risk::Score` are: above, level\)/);
   rejects(`permit (${READ}) when { Risk::Score().ok };`, ok, /provider `Risk::Score` expects 1 argument\(s\) but got 0/);
@@ -325,8 +327,9 @@ test('a policy set that cannot work is rejected at load', () => {
   rejects(`permit (${READ}) when { Risk::Score(context.input.document).above("high") };`, ok, /method `above` argument of type `string` does not match the declared `decimal`/);
   rejects(`permit (${READ}) when { Risk::Score(context.input.document).above() };`, ok, /method `above` expects 1 argument\(s\) but got 0/);
   // The output is typed too: `score` is a decimal, and `nope` is not an attribute of it.
-  rejects(`permit (${READ}) when { Risk::Score(context.input.document).score > 1 };`, ok, /provider `Risk::Score`: unexpected type: expected .*Long but saw decimal/);
-  rejects(`permit (${READ}) when { Risk::Score(context.input.document).nope };`, ok, /provider `Risk::Score`: attribute `nope` is not declared on its output type/);
+  // (Cedar's words, as the reference reports them: the call's value is the context attribute lowering gives it.)
+  rejects(`permit (${READ}) when { Risk::Score(context.input.document).score > 1 };`, ok, /^for policy `policy_0`, unexpected type: expected .*Long but saw decimal$/);
+  rejects(`permit (${READ}) when { Risk::Score(context.input.document).nope };`, ok, /^for policy `policy_0`, attribute `providers\.policy_0_p_0\.nope` in context for App::Action::"Read" not found$/);
   rejects(`permit (${READ}) when { Risk::Score(context.input.document).level() == Risk::Level::"MEDIUM" };`, ok, /is of an enumerated entity type, but `"MEDIUM"` is not declared as a valid eid/);
   // Not an argument a provider can take.
   rejects(`permit (${READ}) when { Risk::Score(context.input.document like "a*").ok };`, ok, /a provider argument must be an attribute path rooted at/);

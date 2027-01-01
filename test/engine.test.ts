@@ -89,8 +89,12 @@ test('fails closed on anything it cannot evaluate', () => {
 });
 
 test('a policy that errors denies by default; Cedar-style skipping is opt-in', () => {
+  // Reading the optional `note` unguarded is a type error, refused at load; it cannot reach a request.
+  const unguarded = `forbid (principal, action == Ops::Action::"Pay", resource) when { context.input.note == "blocked" };`;
+  assert.throws(() => new Engine({ ...base, policies: unguarded }), /unable to guarantee safety of access to optional attribute `input.note`/);
+  // An overflow is well typed and fails only when evaluated.
   const p = `permit (principal, action, resource);
-             forbid (principal, action == Ops::Action::"Pay", resource) when { context.input.note == "blocked" };`;
+             forbid (principal, action == Ops::Action::"Pay", resource) when { context.input.amount + 9223372036854775807 > 0 };`;
   const strict = new Engine({ ...base, policies: p });
   assert.equal(allowed(strict, pay(0, 'a', 1)), false, 'the forbid could not be evaluated');
   const lax = new Engine({ ...base, policies: p, onPolicyError: 'skip' });

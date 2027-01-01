@@ -1,12 +1,14 @@
-/** The subset of Cedar's schema syntax Dogwood needs, plus Dogwood event schemas. */
+/** The run-time view of a Cedar schema, plus Dogwood event schemas. */
+import { parseCedarSchema, type CedarSchema, type Ty } from './cedar-schema.ts';
 import { Cursor, DogwoodError, lex } from './lexer.ts';
-import { uid, type Value } from './values.ts';
+import type { Value } from './values.ts';
 
 export type Type =
   | { k: 'prim'; name: 'Long' | 'String' | 'Bool' | 'decimal' | 'datetime' | 'duration' | 'ipaddr' }
   | { k: 'set'; of: Type }
   | { k: 'record'; attrs: Map<string, { type: Type; optional: boolean }> }
-  | { k: 'ref'; name: string; ns: string };
+  /** A named type. `resolved`: an entity type by its full name (from the Cedar schema); otherwise a name still to look up (from an event schema). */
+  | { k: 'ref'; name: string; ns: string; resolved?: true };
 
 export interface ActionDecl { parents: string[]; principals: string[]; resources: string[]; context?: Type }
 export interface Schema {
@@ -16,6 +18,8 @@ export interface Schema {
   enums: Map<string, string[]>;
   /** Declared attribute record and parent types of each (non-enum) entity type. */
   shapes: Map<string, { attrs?: Type; parents: string[] }>;
+  /** The schema as Cedar resolves it, which this view is derived from and the type checker reads. */
+  cedar: CedarSchema;
 }
 
 const PRIMS: Record<string, Type> = Object.fromEntries(
@@ -54,88 +58,48 @@ function record(c: Cursor, ns: string): Type {
   }
   return { k: 'record', attrs };
 }
-function list(c: Cursor, item: () => string): string[] {
-  if (!c.eat('[')) return [item()];
-  const out: string[] = [];
-  while (!c.eat(']')) { out.push(item()); if (!c.is(']')) c.expect(','); }
-  return out;
+/** A resolved Cedar type as the run-time view writes it. An entity type is a `ref` by its full name. */
+function runtimeType(t: Ty): Type {
+  switch (t.k) {
+    case 'long': return PRIMS['Long']!;
+    case 'string': return PRIMS['String']!;
+    case 'bool': return PRIMS['Bool']!;
+    case 'ext': return PRIMS[t.name]!;
+    case 'entity': return { k: 'ref', name: t.name, ns: '', resolved: true };
+    case 'set': return { k: 'set', of: t.of ? runtimeType(t.of) : fail('a set type without an element type') };
+    case 'record': return { k: 'record', attrs: new Map([...t.attrs].map(([name, a]) => [name, { type: runtimeType(a.ty), optional: !a.required }])) };
+    default: return fail('a type no schema can declare');
+  }
 }
+const fail = (m: string): never => { throw new DogwoodError(`schema: ${m}`); };
 
+/**
+ * The run-time view of a Cedar schema. Every name is resolved by
+ * `parseCedarSchema`, as Cedar resolves it: an unqualified name means the
+ * declaration in the enclosing namespace if there is one, else the one in
+ * the empty namespace; in a type position a common type comes before an
+ * entity type, and a built-in last.
+ */
 export function parseSchema(src: string): Schema {
-  // Mark optional attributes with `%`, outside strings and comments.
-  const marked = src.replace(/("(?:\\.|[^"\\])*"|\/\/[^\n]*)|\?(?=\s*:)/g, (_m, skip) => skip ?? '%');
-  const c = new Cursor(lex(marked));
-  const s: Schema = { actions: new Map(), types: new Map(), entities: new Set(), enums: new Map(), shapes: new Map() };
-  const decls = (ns: string) => {
-    annotations(c);
-    if (c.eat('namespace')) {
-      const name = path(c);
-      c.expect('{');
-      while (!c.eat('}')) decls(name);
-      return;
-    }
-    if (c.eat('type')) {
-      const name = c.ident();
-      c.expect('=');
-      s.types.set(join(ns, name), type(c, ns));
-      c.expect(';');
-      return;
-    }
-    if (c.eat('entity')) {
-      const names = [c.ident()];
-      while (c.eat(',')) names.push(c.ident());
-      for (const n of names) s.entities.add(join(ns, n));
-      if (c.eat('enum')) { const ids = list(c, () => c.next().v); for (const n of names) s.enums.set(join(ns, n), ids); }
-      else {
-        const qualify = (p: string) => (p.includes('::') || !ns ? p : join(ns, p));
-        const parents = c.eat('in') ? list(c, () => qualify(path(c))) : [];
-        c.eat('=');
-        const attrs = c.is('{') ? record(c, ns) : undefined;
-        if (c.eat('tags')) type(c, ns);
-        for (const n of names) s.shapes.set(join(ns, n), { attrs, parents });
-      }
-      c.expect(';');
-      return;
-    }
-    if (c.eat('action')) {
-      const names = [attrName(c)];
-      while (c.eat(',')) names.push(attrName(c));
-      const decl: ActionDecl = { parents: [], principals: [], resources: [] };
-      if (c.eat('in')) {
-        decl.parents = list(c, () => {
-          if (c.peek().k === 'string') return uid({ type: join(ns, 'Action'), id: c.next().v });
-          const p = path(c);
-          if (!c.eat('::')) return uid({ type: join(ns, 'Action'), id: p });
-          const type = p.includes('::') ? p : join(ns, p);
-          return uid({ type, id: c.next().v });
-        });
-      }
-      if (c.eat('appliesTo')) {
-        c.expect('{');
-        const qualify = () => { const p = path(c); return p.includes('::') || !ns ? p : join(ns, p); };
-        while (!c.eat('}')) {
-          const key = c.ident();
-          c.expect(':');
-          if (key === 'principal') decl.principals = list(c, qualify);
-          else if (key === 'resource') decl.resources = list(c, qualify);
-          else if (key === 'context') decl.context = type(c, ns);
-          else c.fail(`unknown appliesTo key ${key}`);
-          if (!c.is('}')) c.expect(',');
-        }
-      }
-      c.expect(';');
-      for (const n of names) s.actions.set(uid({ type: join(ns, 'Action'), id: n }), decl);
-      return;
-    }
-    c.fail('expected a schema declaration');
-  };
-  while (c.peek().k !== 'eof') decls('');
+  const cedar = parseCedarSchema(src);
+  const s: Schema = { actions: new Map(), types: new Map(), entities: new Set(), enums: new Map(), shapes: new Map(), cedar };
+  for (const [name, t] of cedar.commonTypes) s.types.set(name, runtimeType(t));
+  for (const [name, e] of cedar.entityTypes) {
+    s.entities.add(name);
+    if (e.enum) s.enums.set(name, e.enum);
+    else s.shapes.set(name, { attrs: runtimeType({ k: 'record', attrs: e.attrs, open: false }), parents: e.parents ?? [] });
+  }
+  for (const [id, a] of cedar.actions) {
+    const decl: ActionDecl = { parents: a.parents, principals: a.principals, resources: a.resources };
+    if (a.declaresContext) decl.context = runtimeType(a.context);
+    s.actions.set(id, decl);
+  }
   return s;
 }
 
 /** Follow type aliases. Entity references stay as `ref`. */
 export function resolve(s: Schema, t: Type): Type {
-  for (let i = 0; t.k === 'ref' && i < 32; i++) {
+  for (let i = 0; t.k === 'ref' && !t.resolved && i < 32; i++) {
     const next: Type | undefined = s.types.get(join(t.ns, t.name)) ?? s.types.get(t.name);
     if (!next) break;
     t = next;

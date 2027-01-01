@@ -1,0 +1,71 @@
+{
+  "note": "Cases of the passing corpora that the reference validator (dogwood validate) rejects, with its diagnostics. Written by test/validator-parity.ts with UPDATE=1.",
+  "rejections": {
+    "temporal_only/0765_formerly_multiday_window_huge_gap": [
+      "extension: temporal window `7d` exceeds the maximum allowed window `24h` set by the event schema's `max_window`; shorten this window to at most `24h`, or raise `max_window` in the event schema"
+    ],
+    "temporal_only/0769_very_large_gap_stresses_window_arith": [
+      "extension: temporal window `30d` exceeds the maximum allowed window `24h` set by the event schema's `max_window`; shorten this window to at most `24h`, or raise `max_window` in the event schema"
+    ],
+    "temporal_only/2400_temporal_escape_quote": [
+      "extension: this `when`/`unless` conjunct does not vary with the current timepoint; it monitors nothing"
+    ],
+    "temporal_only/2401_temporal_escape_backslash": [
+      "extension: this `when`/`unless` conjunct does not vary with the current timepoint; it monitors nothing"
+    ],
+    "temporal_only/2402_temporal_escape_newline": [
+      "extension: this `when`/`unless` conjunct does not vary with the current timepoint; it monitors nothing"
+    ],
+    "temporal_only/2403_temporal_escape_tab": [
+      "extension: this `when`/`unless` conjunct does not vary with the current timepoint; it monitors nothing"
+    ],
+    "temporal_only/2404_temporal_escape_apostrophe": [
+      "extension: this `when`/`unless` conjunct does not vary with the current timepoint; it monitors nothing"
+    ],
+    "temporal_only/2405_temporal_escape_hex": [
+      "extension: this `when`/`unless` conjunct does not vary with the current timepoint; it monitors nothing"
+    ],
+    "temporal_only/2406_temporal_escape_unicode": [
+      "extension: this `when`/`unless` conjunct does not vary with the current timepoint; it monitors nothing"
+    ],
+    "temporal_only/2407_temporal_trace_unicode_uscore": [
+      "extension: this `when`/`unless` conjunct does not vary with the current timepoint; it monitors nothing"
+    ],
+    "mixed/2400_mixed_escape_quote": [
+      "extension: this `when`/`unless` conjunct does not vary with the current timepoint; it monitors nothing"
+    ],
+    "mixed/2401_mixed_escape_newline": [
+      "extension: this `when`/`unless` conjunct does not vary with the current timepoint; it monitors nothing"
+    ],
+    "mixed/2402_mixed_escape_hex": [
+      "extension: this `when`/`unless` conjunct does not vary with the current timepoint; it monitors nothing"
+    ],
+    "mixed/2403_mixed_escape_unicode": [
+      "extension: this `when`/`unless` conjunct does not vary with the current timepoint; it monitors nothing"
+    ],
+    "provider_only/0020_provider_under_action_group": [
+      "extension: provider `Strings::Matches`: argument `context.input.document` is not present in the context of action `Drupe::Action::\"CallTool\"`"
+    ],
+    "provider_only/0052_unconditional_execution_contract": [
+      "extension: provider `Strings::Length`: argument `context.input.document` is not present in the context of action `Drupe::Action::\"Ping\"`"
+    ],
+    "provider_only/5005_forbid_sentinel_polarity": [
+      "extension: provider `Strings::Length`: argument `context.input.document` is not present in the context of action `Drupe::Action::\"Ping\"`"
+    ],
+    "provider_only/5008_optional_and_sibling_refs_in_context_ref": [
+      "cedar: for policy `policy_0`, unable to guarantee safety of access to optional attribute `note` in context for Drupe::Action::\"Read\""
+    ],
+    "examples/cap_open_agent_prs_windowed": [
+      "arithmetic in comparison operands is not yet supported"
+    ],
+    "examples/refund_budget_settled_plus_current": [
+      "arithmetic in comparison operands is not yet supported"
+    ],
+    "examples/touchless_invoice_within_tolerance": [
+      "arithmetic in comparison operands is not yet supported"
+    ],
+    "examples/touchless_share_capped": [
+      "arithmetic in comparison operands is not yet supported"
+    ]
+  }
+}

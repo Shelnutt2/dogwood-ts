@@ -5,9 +5,13 @@ import { DEFAULT_MACROS } from './default-macros.ts';
 import { DogwoodError } from './lexer.ts';
 import { expandPolicies } from './macros.ts';
 import { parse } from './parser.ts';
+import { assertWellTypedWithProviders } from './provider-typecheck.ts';
 import { validateProviders } from './provider-validate.ts';
 import { DEFAULT_TIMEOUT_MS, ProviderRun, ProviderSuspend, exportEnums, loadImplementations, parseDeclarations, renameEnumLiterals, requireImplementations, resolveProviders, type Declarations, type ProviderOptions, type ProviderSet } from './providers.ts';
-import { DEFAULT_EVENT_SCHEMA, conforms, parseEventSchema, parseSchema, recordConforms, resolve, type ActionDecl, type EventDecl, type EventSchema, type FieldSpec, type Pin, type Schema, type Type } from './schema.ts';
+import { failsClosed, nonconformingDecisionEvent } from './request-conformance.ts';
+import { checkTemporalValidity } from './temporal-validity.ts';
+import { DEFAULT_EVENT_SCHEMA, conforms, parseEventSchema, parseSchema, resolve, type ActionDecl, type EventDecl, type EventSchema, type FieldSpec, type Pin, type Schema, type Type } from './schema.ts';
+import { UNVALIDATED } from './internal/unvalidated.ts';
 import { Monitor, field, requestEnv } from './temporal.ts';
 import type { EntityData, Event } from './trace.ts';
 import { validate, type ValidateOptions } from './validate.ts';
@@ -22,16 +26,11 @@ export interface Options extends ValidateOptions {
   /**
    * `deny` (default): any evaluation error denies the request.
    * `skip`: Cedar's behaviour, where an erroring policy is ignored. That can
-   * drop a `forbid`, and this port has no Cedar type checker to rule it out.
+   * drop a `forbid`; the type checker rules out type errors, not every run-time error.
    */
   onPolicyError?: 'deny' | 'skip';
   /** Reject events whose timestamp goes backwards. Default true. */
   monotonicTime?: boolean;
-  /**
-   * Load policies without static validation. For conformance testing only:
-   * validation is what rejects policies that can silently never match.
-   */
-  unsafeSkipValidation?: boolean;
   /**
    * Most events kept. When full, new events are refused (and requests denied)
    * rather than silently forgetting history. Default 100000. Declare
@@ -79,8 +78,11 @@ export class Engine {
   /** What loading accepted but the reference deprecates (an unknown `paramType` in a provider declaration). */
   readonly warnings: string[] = [];
 
-  /** Throws if anything fails to parse or validate. Do not serve requests without an Engine. */
-  constructor(options: Options) {
+  /**
+   * Throws if anything fails to parse or validate. Do not serve requests without an Engine.
+   * `internal` is for this package's conformance tests; see `internal/unvalidated.ts`.
+   */
+  constructor(options: Options, internal?: typeof UNVALIDATED) {
     this.options = options;
     this.schema = parseSchema(options.schema);
     this.events = parseEventSchema(options.eventSchema ?? DEFAULT_EVENT_SCHEMA);
@@ -102,9 +104,11 @@ export class Engine {
     const timeoutMs = options.providers?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     if (!(timeoutMs > 0)) throw new DogwoodError('providers.timeoutMs must be a positive number');
     this.providers = { decls: declared, names, sites: resolved.sites, implementations: loadImplementations(options.providers, declared), timeoutMs, mode: options.providers?.evaluation ?? 'all' };
-    if (!options.unsafeSkipValidation) {
+    if (internal !== UNVALIDATED) {
       this.warnings = validateProviders(this.policies, this.providers, this.schema);
+      assertWellTypedWithProviders(this.policies, this.schema.cedar, this.providers);
       validate(this.policies, this.schema, this.events, options);
+      checkTemporalValidity(this.policies, this.schema, this.events);
     }
     // Checked last, so a policy set is refused for what is wrong with it before for what is not wired up.
     requireImplementations(this.providers);
@@ -170,7 +174,7 @@ export class Engine {
       }
       const t = leaf.type;
       const ok = t.k === 'ref' && t.name.startsWith('*')
-        ? typeof v === 'object' && v.k === 'entity' && (t.name === '*principal' ? action.principals : action.resources).includes(v.type)
+        ? typeof v === 'object' && v.k === 'entity' && (t.name === '*principal' ? action.principals : action.resources).includes(v.type) && (this.schema.enums.get(v.type)?.includes(v.id) ?? true)
         : conforms(this.schema, t, v);
       if (!ok) return `field ${name} has the wrong type`;
     }
@@ -197,15 +201,8 @@ export class Engine {
       if (m.want === undefined ? got !== undefined : got === undefined || !equals(got, m.want)) return `field ${name} does not match the request`;
     }
 
-    if (decl.decision) {
-      if (!ev.principal || !action.principals.includes(ev.principal.type)) return 'principal is missing or not allowed for this action';
-      if (!ev.resource || !action.resources.includes(ev.resource.type)) return 'resource is missing or not allowed for this action';
-      for (const e of [ev.principal, ev.resource]) {
-        const ids = this.schema.enums.get(e.type);
-        if (ids && !ids.includes(e.id)) return `${uid(e)} is not a valid entity`;
-      }
-      if (!action.context || !recordConforms(this.schema, resolve(this.schema, action.context), ev.context)) return 'request context does not match the schema';
-    }
+    // Whether the request conforms to the action schema is checked when it is decided (`failsClosed`):
+    // an event that conforms to its signature enters history whatever its request looks like.
     return null;
   }
 
@@ -220,7 +217,8 @@ export class Engine {
     if (!decl) return reject(`unknown event kind '${ev.kind}'`);
     let why: string | null;
     try { why = this.nonconformance(ev, decl); } catch (e) { why = e instanceof Error ? e.message : String(e); }
-    if (why) return reject(why);
+    // A decision event that does not conform is not recorded, and its decision fails closed.
+    if (why) return decl.decision ? { recorded: false, reason: why, decision: { allowed: false, rules: [], errors: nonconformingDecisionEvent(ev, why) } } : reject(why);
     // No policy the schema accepts can look further back than max_horizon.
     const horizon = this.events.maxHorizon;
     if (horizon && this.options.monotonicTime !== false) {
@@ -325,6 +323,8 @@ export class Engine {
    * (it throws `ProviderSuspend` while one it needs is pending).
    */
   private decide(ev: Event, visible: readonly Event[], run: ProviderRun | undefined): Decision {
+    const closed = failsClosed(this.schema, ev);
+    if (closed !== null) return { allowed: false, rules: [], errors: [closed] };
     if (run) {
       run.failures = [];
       if (this.providers.mode === 'all') {

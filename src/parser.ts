@@ -64,7 +64,7 @@ function rel(c: Cursor): Expr {
   if (c.eat('like')) {
     if (c.peek().k !== 'string') c.fail('expected a pattern');
     const p = c.next();
-    return { t: 'like', e: l, matches: likeMatcher(p.v, p.stars ?? []) };
+    return { t: 'like', e: l, matches: likeMatcher(p.v, p.stars ?? []), pattern: p.v, stars: p.stars ?? [] };
   }
   if (c.eat('is')) {
     const parts = [c.ident()];
@@ -163,7 +163,7 @@ function primary(c: Cursor): Expr {
     const only = a[0];
     if (a.length === 1 && only?.t === 'lit' && typeof only.v === 'string') {
       const folded = attempt(c, () => extension(name, only.v as string));
-      if (folded !== null) return { t: 'lit', v: folded };
+      if (folded !== null) return { t: 'lit', v: folded, ext: [name, only.v as string] };
     }
     return { t: 'ext', name, args: a };
   }
