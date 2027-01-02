@@ -12,6 +12,15 @@ if (!given) {
 }
 export const url: string = given;
 
+/**
+ * `DOGWOOD_PG_CACHE=off` runs every Postgres test with the window cache off
+ * (each decision reads and rescans its key's window), as before the cache
+ * existed. The default is the store's default: on. A test that sets `cache`
+ * itself keeps what it set.
+ */
+export const cacheOff = process.env['DOGWOOD_PG_CACHE'] === 'off';
+export const cacheSwitch: { cache?: false } = cacheOff ? { cache: false } : {};
+
 const pools: pg.Pool[] = [];
 /** A new pool on the test database. Closed by `cleanup`. */
 export function newPool(max = 10): pg.Pool {
@@ -37,14 +46,14 @@ export interface Fresh { engine: PostgresEngine; pool: pg.Pool; prefix: string; 
 export async function fresh(options: PostgresEngineOptions, postgres: Partial<PostgresOptions> = {}, hooks: TestHooks = {}): Promise<Fresh> {
   const pool = (postgres.pool as pg.Pool | undefined) ?? newPool();
   const prefix = postgres.prefix ?? newPrefix();
-  const engine = new PostgresEngine(options, { ...postgres, pool, prefix });
+  const engine = new PostgresEngine(options, { ...cacheSwitch, ...postgres, pool, prefix });
   unsafeSetTestHooks(engine.store, hooks);
   await engine.migrate();
   return { engine, pool, prefix, hooks };
 }
 /** Another engine on an existing store: a second replica, or the same one after a restart. */
 export function attach(options: PostgresEngineOptions, prefix: string, hooks: TestHooks = {}, postgres: Partial<PostgresOptions> = {}): PostgresEngine {
-  const engine = new PostgresEngine(options, { ...postgres, pool: (postgres.pool as pg.Pool | undefined) ?? newPool(), prefix });
+  const engine = new PostgresEngine(options, { ...cacheSwitch, ...postgres, pool: (postgres.pool as pg.Pool | undefined) ?? newPool(), prefix });
   unsafeSetTestHooks(engine.store, hooks);
   return engine;
 }

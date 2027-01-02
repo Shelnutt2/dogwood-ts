@@ -20,7 +20,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Engine, MemoryStore, long, type Event, type Options, type Value } from '../../src/index.ts';
+import { Engine, MemoryStore, long, parseTraceLine, type Event, type Options, type Value } from '../../src/index.ts';
 import type { PostgresOutcome } from '../../src/postgres.ts';
 import { CASES, compare, recorded } from '../reference-differential.ts';
 import { approve, approved, base, pay, pinned, schema, threshold } from '../store-fixtures.ts';
@@ -44,7 +44,76 @@ const malformed = (ts: number, who: string): Event => {
   return ev;
 };
 
+/** Milliseconds `run` took, with what it returned. */
+function clocked<T>(run: () => T): { out: T; ms: number } {
+  const t0 = performance.now();
+  const out = run();
+  return { out, ms: performance.now() - t0 };
+}
+
 const memory: Finding[] = [
+  {
+    id: 'G-01',
+    observed: 'the step budget did not bound a decision: three nested windows over 98,000 old and 1,200 recent events took 446.7 s and ALLOWed without a budget error; `==` and `containsAll` on two sets of 32,000 took 14.5 s and 8.6 s (quadratic); a set of 4,000 compared with each of 400 events took 43.1 s at about 402 steps and ALLOWed',
+    replay() {
+      const out: string[] = [];
+      let ok = true;
+      const line = (ts: number, action: string, context: string, logged: string): Event =>
+        parseTraceLine(`@${ts} scope(principal: App::User::"mallory", resource: App::Doc::"d1") request_context(input: ${context}) App::Action::"${action}"::request(input: ${logged}, callerPrincipal: App::User::"mallory", callerResource: App::Doc::"d1", requestId: "r", sessionId: "s")`);
+      const prompt = (ms: number) => ms < 1000;
+      const seconds = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
+
+      // 1. Work the budget did not count: loops over events outside the window. The reviewer's sizes.
+      {
+        const docs = `namespace App { entity User; entity Doc; action "Read", "Ping", "Write" appliesTo { principal: [User], resource: [Doc], context: { input: { document: String } } }; }`;
+        const nested = `permit (principal, action, resource);
+forbid (principal, action == App::Action::"Write", resource)
+when temporal { exists (d: String). formerly within 1h (App::Action::"Ping"::request{ input.document: d } && formerly within 1h (App::Action::"Ping"::request{ input.document: d } && formerly within 1s App::Action::"Read"::request{ input.document: d })) };`;
+        const request = (ts: number, action: string, doc: string) => line(ts, action, `{ document: "${doc}" }`, `{ document: "${doc}" }`);
+        for (const incremental of [true, false]) {
+          const e = new Engine({ schema: docs, policies: nested, incremental });
+          for (let i = 0; i < 98_000; i++) e.process(request(0, 'Ping', 'old'));
+          for (let i = 0; i < 1200; i++) e.process(request(10_000 + 2 * i, 'Ping', 'same'));
+          const write = clocked(() => e.process(request(12_400, 'Write', 'x')));
+          ok &&= !ALLOWED(write.out) && write.out.decision?.code === 'step-budget' && write.out.recorded && prompt(write.ms);
+          out.push(`nested windows over 98,000 old and 1,200 recent events, ${incremental ? 'from the index' : 'rescanning'}: ${verdict(write.out)} in ${seconds(write.ms)}`);
+        }
+      }
+
+      // 2. Work that was quadratic in the request's own data: comparing sets.
+      {
+        const sets = `namespace App { entity User; entity Doc; action "Read", "Check" appliesTo { principal: [User], resource: [Doc], context: { input: { a: Set<String>, b: Set<String> } } }; }`;
+        const strings = (n: number) => Array.from({ length: n }, (_, i) => `"k${i}"`);
+        const withSets = (ts: number, action: string, a: string[], b: string[]) => { const input = `{ a: [${a.join(',')}], b: [${b.join(',')}] }`; return line(ts, action, input, input); };
+        for (const [name, cond] of [['==', 'context.input.a == context.input.b'], ['containsAll', 'context.input.a.containsAll(context.input.b)']] as const) {
+          const policies = `permit (principal, action, resource);\nforbid (principal, action, resource) when { ${cond} };`;
+          // 8,000 is the largest of the reviewer's sizes that is still within the bounds on one event; the answer is the forbid, and it is linear.
+          const a = strings(8000);
+          const right = clocked(() => new Engine({ schema: sets, policies }).process(withSets(5, 'Read', a, [...a].reverse())));
+          const charged = new Engine({ schema: sets, policies, stepBudget: 5000 }).process(withSets(5, 'Read', a, [...a].reverse()));
+          // 32,000, the reviewer's largest, is more than one event may hold: refused before any policy is evaluated.
+          const big = strings(32_000);
+          const refused = clocked(() => new Engine({ schema: sets, policies }).process(withSets(5, 'Read', big, [...big].reverse())));
+          ok &&= right.out.decision?.rules[0] === 1 && !ALLOWED(right.out) && prompt(right.ms) && charged.decision?.code === 'step-budget' && !refused.out.recorded && !ALLOWED(refused.out) && prompt(refused.ms);
+          out.push(`\`${name}\` on two sets of 8,000: ${verdict(right.out)} in ${seconds(right.ms)} (with stepBudget 5000: ${verdict(charged)}); of 32,000: ${verdict(refused.out)} in ${seconds(refused.ms)} (${refused.out.reason})`);
+        }
+        // 3. The same comparison once per event in the window, at one step each. 300 events with sets of 3,000 (the
+        // reviewer's 400 of 4,000 no longer fit one key's maxWindowBytes: the key fills first, which is also a deny).
+        const policies = `permit (principal, action, resource);
+forbid (principal, action == App::Action::"Check", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.a: context.input.a } };`;
+        const a = strings(3000);
+        for (const incremental of [true, false]) {
+          const e = new Engine({ schema: sets, policies, incremental });
+          let recorded = 0;
+          for (let i = 0; i < 300; i++) if (e.process(withSets(i, 'Read', [...a.slice(1), `"x${i}"`], [])).recorded) recorded++;
+          const check = clocked(() => e.process(withSets(300, 'Check', [...a].reverse(), [])));
+          ok &&= recorded === 300 && !ALLOWED(check.out) && check.out.decision?.code === 'step-budget' && prompt(check.ms);
+          out.push(`a set of 3,000 against ${recorded} events, ${incremental ? 'from the index' : 'rescanning'}: ${verdict(check.out)} in ${seconds(check.ms)}`);
+        }
+      }
+      return { ok, now: out.join('; ') };
+    },
+  },
   {
     id: 'G-03',
     observed: "onPolicyError 'skip' dropped a forbid and ALLOWed when the step budget ran out, when an entity had 200,000 parents, and for three provider failures under evaluation 'reached'",

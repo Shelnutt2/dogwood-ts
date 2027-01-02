@@ -1,3 +1,4 @@
+import type { Budget } from './budget.ts';
 import type { Value } from './values.ts';
 
 export type Expr =
@@ -11,7 +12,7 @@ export type Expr =
   | { t: 'attr'; e: Expr; name: string }
   | { t: 'has'; e: Expr; path: string[] }
   /** `pattern` and `stars` (offsets of literal `\\*`) are the source pattern, kept for the type checker. */
-  | { t: 'like'; e: Expr; matches: (s: string) => boolean; pattern?: string; stars?: number[] }
+  | { t: 'like'; e: Expr; matches: (s: string, budget?: Budget) => boolean; pattern?: string; stars?: number[] }
   | { t: 'is'; e: Expr; type: string; in?: Expr }
   | { t: 'if'; c: Expr; a: Expr; b: Expr }
   | { t: 'set'; items: Expr[] }

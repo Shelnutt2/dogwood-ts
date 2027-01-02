@@ -50,7 +50,13 @@ binaries installed; no Docker):
 - src/snapshot.ts: the boundary: the caller's event is read once into a detached copy, payloads are
   checked, and the reference's bounds on one event are applied
 - src/cedar.ts: Cedar expression evaluator
-- src/temporal.ts: past-time evaluation over one partition key's history array (naive rescans)
+- src/temporal.ts: past-time evaluation over one partition key's history array by rescanning
+  (`Monitor`): the definition, the fallback, and the oracle for incremental.ts
+- src/incremental.ts, src/history-index.ts: temporal conditions compiled to plans over per-key
+  indexes; `engine.plan()` (docs/incremental.md). The index proposes timepoints, the evaluator
+  checks every one; anything it cannot plan is left to `Monitor`
+- src/policy-index.ts: finds the policies whose scope can match a request
+- src/budget.ts: the step budget every part of a decision charges (`EngineLimitError`, `step-budget`)
 - src/schema.ts: the run-time view of the Cedar schema (derived from cedar-schema.ts) and Dogwood event schemas
 - src/event-schema.ts: the event-schema rules checked against the Cedar schema's actions (the reference's derivation errors)
 - src/relativize-budget.ts: the node budget of temporal leaves after pins, counted as the reference spends it
@@ -65,6 +71,8 @@ binaries installed; no Docker):
 - src/postgres-store.ts, src/codec.ts: the Postgres store (one transaction per event, key lock,
   database clock, retention, byte bounds, gaps, idempotency keys) and the exact event encoding.
   Internal; not reachable through the package's `exports`
+- src/window-cache.ts: the Postgres store's per-process cache of decoded events and their
+  indexes; the store validates each entry under the key lock (docs/incremental.md)
 - src/providers.ts, src/provider-validate.ts: information providers (docs/providers.md)
 - src/provider-typecheck.ts: provider calls typed by the Cedar type checker, with their declared output types
 - test/conformance.ts, test/cedar-corpus.ts: replay Dogwood's and Cedar's corpora
@@ -86,7 +94,11 @@ binaries installed; no Docker):
   (needs `npm run build`, and `DOGWOOD_PG_URL` for the store findings)
 - test/fixtures/history-gap-differences.json: the corpus cases the default gap denial denies where the
   reference allows; conformance fails if the list changes
-- test/postgres/: the Postgres tests (`*.pgtest.ts`, not run by `npm test`) and `conformance-pg.ts`
+- test/postgres/: the Postgres tests (`*.pgtest.ts`, not run by `npm test`) and `conformance-pg.ts`;
+  `DOGWOOD_PG_CACHE=off` runs them without the window cache
+- test/incremental/: incremental against rescanning evaluation: `equivalence.ts` (`--corpora`,
+  `--postgres`, `--seed N --decisions M`), the generator, `measure.ts`, and the unit tests
+- test/budget.test.ts: what the step budget charges, and that the worst decisions are denied promptly
 - scripts/pg-test-cluster.sh: a throwaway local PostgreSQL cluster for them
 
 ## Known gaps in this prototype (BRIEF.md has the full scope)
@@ -94,12 +106,12 @@ binaries installed; no Docker):
 1. (Done: docs/stores.md.) History store interface, in-memory store and a
    Postgres store: append and decide in one transaction, serialized per
    partition key, stamped by the database, no replay on start. Open there: a
-   per-key window cache (every Postgres decision reads its key's whole
-   window), a real failover test, PostgreSQL versions other than 16.
+   real failover test, PostgreSQL versions other than 16.
 2. (Done: docs/providers.md.) Information providers are TypeScript functions
    behind the reference's `providers.json`.
 3. (Done: src/typecheck.ts.) Cedar type checking for scopes and plain `when { ... }`.
-4. Incremental evaluation so a decision does not rescan the window.
+4. (Done: docs/incremental.md.) Incremental evaluation, a policy index, a window cache for
+   the Postgres store, and a step budget that bounds all of a decision's work.
 5. Load test, then an independent security review.
 
 ## Rules
@@ -117,6 +129,8 @@ binaries installed; no Docker):
   records and refuses the same events.
 - Evaluation semantics follow the reference interpreter
   (dogwood-language/src/interpreter/eval.rs); check there before changing them.
+- The rescanning evaluator is the oracle; a change to the incremental evaluator is checked with
+  test/incremental/equivalence.ts.
 - The core (everything `src/index.ts` reaches) imports nothing: no package and
   no Node built-in. Only `src/postgres.ts` and `src/postgres-store.ts` may use
   Node (`node:crypto`), and nothing may import `pg`: the caller hands in a pool.

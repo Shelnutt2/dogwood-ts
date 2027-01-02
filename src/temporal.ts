@@ -4,10 +4,12 @@
  * clarity and fidelity first.
  */
 import type { Cond, Term, Binder } from './ast.ts';
-import { EngineLimitError } from './errors.ts';
+import { Budget } from './budget.ts';
 import { DogwoodError } from './lexer.ts';
 import type { Event } from './trace.ts';
-import { equals, long, uid, type Value } from './values.ts';
+import { equals, long, uid, valueKey, type Value } from './values.ts';
+
+export { valueKey };
 
 export type Env = Map<string, Value>;
 type Row = Env;
@@ -42,22 +44,86 @@ export function field(ev: Event, path: string[]): Value | undefined {
   return v;
 }
 
-const DEFAULT_BUDGET = 5_000_000;
+/** Bindings copied for one step: an environment larger than this costs more steps to extend. */
+const ENV_PER_STEP = 8;
 
 export class Monitor {
-  private steps = 0;
+  /** The decision's step budget. Everything this evaluator does is charged to it (see budget.ts). */
+  readonly budget: Budget;
   private history: readonly Event[];
-  private budget: number;
   /** Index of the oldest event that may be read: a store can hand over an array whose prefix is already evicted. */
   private start: number;
-  constructor(history: readonly Event[], budget = DEFAULT_BUDGET, start = 0) { this.history = history; this.budget = budget; this.start = start; }
+  /** Whether no event is earlier than the one before it; found out (and charged) on first use when not given. */
+  private sorted: boolean | undefined;
+  /** Index of the newest event that may be read. */
+  private last: number;
 
-  /** Nested windows are polynomial in history length, so work is bounded and overrun is an error (deny). */
-  private tick() { if (++this.steps > this.budget) throw new EngineLimitError('step-budget', 'temporal evaluation budget exceeded'); }
+  /**
+   * `sorted`, when given, says whether timestamps never go backwards from
+   * `start` to `last`. Pass it only from something that knows (the key's
+   * index). `last` is the newest event that is read: the array may go on
+   * past it (a window shared by decisions that wait).
+   */
+  constructor(history: readonly Event[], budget: number | Budget | undefined = undefined, start = 0, sorted?: boolean, last = history.length - 1) {
+    this.history = history;
+    this.budget = budget instanceof Budget ? budget : new Budget(budget);
+    this.start = start;
+    this.sorted = sorted;
+    this.last = last;
+  }
+
+  /** One step. Nested windows are polynomial in history length, so work is bounded and overrun is an error (deny). */
+  tick() { this.budget.charge(1); }
 
   private inWindow(i: number, j: number, seconds: number): boolean {
     const d = this.history[i]!.ts - this.history[j]!.ts;
     return d >= 0 && d <= seconds;
+  }
+
+  /** Whether timestamps never go backwards. Finding out reads every event once, a step each. */
+  private ordered(): boolean {
+    if (this.sorted === undefined) {
+      const h = this.history;
+      this.budget.charge(this.last + 1 - this.start);
+      let ok = true;
+      for (let k = this.start + 1; k <= this.last && ok; k++) ok = h[k]!.ts >= h[k - 1]!.ts;
+      this.sorted = ok;
+    }
+    return this.sorted;
+  }
+
+  /**
+   * The oldest timepoint a window of `w` seconds back from `i` can hold.
+   * With timestamps in order that is found by bisection and every timepoint
+   * from there to `i` is in the window; otherwise it is the start of history,
+   * and each timepoint is tested (`within`).
+   */
+  private reach(i: number, w: number): number {
+    if (!this.ordered()) return this.start;
+    let lo = this.start, hi = i;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.history[i]!.ts - this.history[mid]!.ts <= w) hi = mid; else lo = mid + 1;
+    }
+    return lo;
+  }
+
+  /** Whether `j`, at or after `reach(i, w)`, is in the window. Looking at an event that is not costs a step. */
+  private within(i: number, j: number, w: number): boolean {
+    if (this.sorted || this.inWindow(i, j, w)) return true;
+    this.tick();
+    return false;
+  }
+
+  /** `env` with `more` bound as well. Copying a large environment costs steps. */
+  private extended(env: Env, more: Env): Env {
+    if (env.size > ENV_PER_STEP) this.budget.charge(Math.floor(env.size / ENV_PER_STEP));
+    return new Map([...env, ...more]);
+  }
+  /** A copy of `env` to unbind names in. */
+  private copied(env: Env): Env {
+    if (env.size > ENV_PER_STEP) this.budget.charge(Math.floor(env.size / ENV_PER_STEP));
+    return new Map(env);
   }
 
   private match(i: number, env: Env, p: Extract<Cond, { c: 'pred' }>): Env | null {
@@ -71,11 +137,11 @@ export class Monitor {
       if (a.value.t === 'var') {
         const bound = env.get(a.value.name) ?? out.get(a.value.name);
         if (bound === undefined) out.set(a.value.name, actual);
-        else if (!equals(bound, actual)) return null;
+        else if (!equals(bound, actual, this.budget)) return null;
         continue;
       }
       const want = this.resolve(i, env, a.value);
-      if (want === undefined || !equals(want, actual)) return null;
+      if (want === undefined || !equals(want, actual, this.budget)) return null;
     }
     return out;
   }
@@ -111,21 +177,21 @@ export class Monitor {
 
   /** Rows of `body`, projected onto the `for` variables and deduplicated. */
   private domain(i: number, env: Env, binders: Binder[], body: Cond): Row[] {
-    const inner = new Map(env);
+    const inner = this.copied(env);
     for (const b of binders) inner.delete(b.name);
     const rows = this.rows(i, inner, body).map((r) => {
       const out: Row = new Map();
       for (const b of binders) { const v = r.get(b.name); if (v !== undefined) out.set(b.name, v); }
       return out;
     });
-    return dedup(rows);
+    return dedup(rows, this.budget);
   }
 
   private compare(i: number, env: Env, c: Extract<Cond, { c: 'cmp' }>): boolean {
     const l = this.resolve(i, env, c.l), r = this.resolve(i, env, c.r);
     if (l === undefined || r === undefined) return false;
-    if (c.op === '==') return equals(l, r);
-    if (c.op === '!=') return !equals(l, r);
+    if (c.op === '==') return equals(l, r, this.budget);
+    if (c.op === '!=') return !equals(l, r, this.budget);
     if (typeof l !== 'object' || typeof r !== 'object' || l.k !== r.k || (l.k !== 'long' && l.k !== 'decimal')) return false;
     const a = l.v, b = (r as { v: bigint }).v;
     return c.op === '<' ? a < b : c.op === '<=' ? a <= b : c.op === '>' ? a > b : a >= b;
@@ -137,13 +203,13 @@ export class Monitor {
       case 'and': {
         if (c.l.c !== 'pred') return this.holds(i, env, c.l) && this.holds(i, env, c.r);
         const b = this.match(i, env, c.l);
-        return b !== null && this.holds(i, new Map([...env, ...b]), c.r);
+        return b !== null && this.holds(i, b.size ? this.extended(env, b) : env, c.r);
       }
       case 'not': return !this.holds(i, env, c.e);
       case 'formerly': {
-        const w = seconds(c.w);
-        // `continue` rather than `break`: never let one odd timestamp hide older events.
-        for (let j = i; j >= this.start; j--) if (this.inWindow(i, j, w) && this.holds(j, env, c.body)) return true;
+        const w = seconds(c.w), lo = this.reach(i, w);
+        // Out of order, one odd timestamp must never hide older events: every one is looked at.
+        for (let j = i; j >= lo; j--) if (this.within(i, j, w) && this.holds(j, env, c.body)) return true;
         return false;
       }
       case 'previous': return i > this.start && this.inWindow(i, i - 1, seconds(c.w)) && this.holds(i - 1, env, c.body);
@@ -151,13 +217,13 @@ export class Monitor {
       case 'pred': return this.match(i, env, c) !== null;
       case 'cmp': return this.compare(i, env, c);
       case 'exists': {
-        const inner = new Map(env);
+        const inner = this.copied(env);
         inner.delete(c.v.name);
         return this.rows(i, inner, c.body).length > 0;
       }
       case 'tp': {
         const b = env.get(c.v.name);
-        return b === undefined || equals(b, long(BigInt(i - this.start)));
+        return b === undefined || equals(b, long(BigInt(i - this.start)), this.budget);
       }
       default: throw new DogwoodError('unexpanded macro reached the evaluator');
     }
@@ -172,39 +238,39 @@ export class Monitor {
       case 'and': {
         const out: Row[] = [];
         for (const l of this.rows(i, env, c.l)) {
-          for (const r of this.rows(i, new Map([...env, ...l]), c.r)) {
-            if ([...r].every(([k, v]) => !l.has(k) || equals(l.get(k)!, v))) out.push(new Map([...l, ...r]));
+          for (const r of this.rows(i, l.size ? this.extended(env, l) : env, c.r)) {
+            if ([...r].every(([k, v]) => !l.has(k) || equals(l.get(k)!, v, this.budget))) out.push(new Map([...l, ...r]));
           }
         }
         return out;
       }
       case 'formerly': {
         const w = seconds(c.w), out: Row[] = [];
-        for (let j = this.start; j <= i; j++) if (this.inWindow(i, j, w)) for (const r of this.rows(j, env, c.body)) out.push(r);
+        for (let j = this.reach(i, w); j <= i; j++) if (this.within(i, j, w)) for (const r of this.rows(j, env, c.body)) out.push(r);
         return out;
       }
       case 'previous': return i > this.start && this.inWindow(i, i - 1, seconds(c.w)) ? this.rows(i - 1, env, c.body) : [];
       case 'since': {
         const w = seconds(c.w), out: Row[] = [];
-        for (let j = this.start; j <= i; j++) {
-          if (!this.inWindow(i, j, w)) continue;
+        for (let j = this.reach(i, w); j <= i; j++) {
+          if (!this.within(i, j, w)) continue;
           for (const anchor of this.rows(j, env, c.right)) {
-            const e = new Map([...env, ...anchor]);
+            const e = anchor.size ? this.extended(env, anchor) : env;
             let ok = true;
             for (let k = j + 1; k <= i && ok; k++) ok = this.holds(k, e, c.left);
             if (ok) out.push(anchor);
           }
         }
-        return dedup(out);
+        return dedup(out, this.budget);
       }
       case 'tp': {
         const now = long(BigInt(i - this.start)), b = env.get(c.v.name);
-        return b !== undefined && !equals(b, now) ? [] : [new Map([[c.v.name, now]])];
+        return b !== undefined && !equals(b, now, this.budget) ? [] : [new Map([[c.v.name, now]])];
       }
       case 'exists': {
-        const inner = new Map(env);
+        const inner = this.copied(env);
         inner.delete(c.v.name);
-        return dedup(this.rows(i, inner, c.body).map((r) => { const o = new Map(r); o.delete(c.v.name); return o; }));
+        return dedup(this.rows(i, inner, c.body).map((r) => { const o = new Map(r); o.delete(c.v.name); return o; }), this.budget);
       }
       case 'cmp': {
         if (c.op !== '==') return witness();
@@ -224,18 +290,8 @@ function seconds(w: { seconds: number } | { param: string }): number {
   return w.seconds;
 }
 
-function valueKey(v: Value): string {
-  if (typeof v !== 'object') return JSON.stringify(v);
-  switch (v.k) {
-    case 'entity': return `e${v.type}::${JSON.stringify(v.id)}`;
-    case 'set': return `[${[...new Set(v.items.map(valueKey))].sort().join(',')}]`;
-    case 'record': return `{${[...v.fields].map(([k, x]) => `${JSON.stringify(k)}:${valueKey(x)}`).sort().join(',')}}`;
-    case 'ip': return `i${v.bits}:${v.v}/${v.prefix}`;
-    default: return `${v.k}${v.v}`;
-  }
-}
-function dedup(rows: Row[]): Row[] {
+function dedup(rows: Row[], budget: Budget): Row[] {
   const seen = new Map<string, Row>();
-  for (const r of rows) seen.set([...r].map(([k, v]) => `${k}=${valueKey(v)}`).sort().join(';'), r);
+  for (const r of rows) seen.set(r.size === 0 ? '' : [...r].map(([k, v]) => `${k}=${valueKey(v, budget)}`).sort().join(';'), r);
   return [...seen.values()];
 }

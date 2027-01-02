@@ -16,15 +16,18 @@
  */
 import { Engine, engineCore, notifyRefused, type Admission, type EngineCore, type GapRequest, type Options, type Outcome } from './engine.ts';
 import { EngineLimitError, messageOf } from './errors.ts';
+import type { PlanReport } from './incremental.ts';
 import { KeyedQueue } from './keyed-queue.ts';
 import { DogwoodError } from './lexer.ts';
 import { own, ownCopy } from './own.ts';
 import { CommitOutcomeUnknownError, DEFAULT_MAX_REPLAY_AGE_SECONDS, PostgresStore, fingerprintOf, storeDefinition, type MigrateOptions, type PgPool, type PruneOptions, type PruneResult, type StoredEvent } from './postgres-store.ts';
 import type { HistoryGap } from './store.ts';
 import type { Event } from './trace.ts';
+import type { WindowCacheOptions } from './window-cache.ts';
 
 export { CommitOutcomeUnknownError, DEFAULT_MAX_REPLAY_AGE_SECONDS, MIN_SERVER_VERSION, PostgresStore, SCHEMA_VERSION } from './postgres-store.ts';
 export type { MigrateOptions, PgClient, PgPool, PgResult, PostgresRecordRequest, PostgresRecordResult, PostgresStoreOptions, PruneOptions, PruneResult, StoredEvent } from './postgres-store.ts';
+export type { WindowCacheOptions, WindowCacheStats } from './window-cache.ts';
 export { EVENT_FORMAT, decodeEvent, encodeEvent } from './codec.ts';
 export { KeyedQueue } from './keyed-queue.ts';
 export type { KeyedQueueLimits } from './keyed-queue.ts';
@@ -89,6 +92,18 @@ export interface PostgresOptions {
    * signal to look at the database's clock. What it throws is ignored.
    */
   onClockSkew?: (skew: ClockSkew) => void;
+  /**
+   * The per-process cache of decoded windows, which is also what temporal
+   * conditions are evaluated incrementally from: with it, a decision on a key
+   * this process decided last does not read the key's history again. It is
+   * checked against the database inside every transaction, so engines sharing
+   * a store stay correct, and it holds events only: a key's gap, clock and
+   * limits are read from the database by every call (docs/incremental.md).
+   * Default: on, at most 200000 events and 128 MiB of stored events over at
+   * most 5000 keys, least recently used dropped first. No key is too large
+   * to cache. `false`: every decision reads and rescans its key's window.
+   */
+  cache?: false | WindowCacheOptions;
 }
 
 export interface PostgresOutcome extends Outcome {
@@ -150,13 +165,14 @@ export class PostgresEngine {
   private maxReplayAgeSeconds: number;
   private skewTolerance: number;
   private onClockSkew: PostgresOptions['onClockSkew'];
+  private planned: PlanReport;
 
   /** Throws if the policies, schemas or store options are invalid. Touches no database. */
   constructor(options: PostgresEngineOptions, postgres: PostgresOptions) {
     // Own properties only, read once.
     if (own(options as Options, 'store') !== undefined) throw new DogwoodError('the Postgres engine has its own store; do not pass `store`');
     if (own(options as Options, 'monotonicTime') !== undefined) throw new DogwoodError('`monotonicTime` does not apply: the database stamps events and a key\'s clock never runs backwards');
-    const p = ownCopy(postgres, ['pool', 'schema', 'prefix', 'lockTimeoutMs', 'queueLocally', 'maxReplayAgeSeconds', 'clockSkewToleranceSeconds', 'onClockSkew']);
+    const p = ownCopy(postgres, ['pool', 'schema', 'prefix', 'lockTimeoutMs', 'queueLocally', 'maxReplayAgeSeconds', 'clockSkewToleranceSeconds', 'onClockSkew', 'cache']);
     const seconds = (v: number | undefined, fallback: number, name: string): number => {
       if (v === undefined) return fallback;
       if (typeof v !== 'number' || Number.isNaN(v) || v < 0) throw new DogwoodError(`${name} must be a non-negative number`);
@@ -168,11 +184,30 @@ export class PostgresEngine {
     this.onClockSkew = p.onClockSkew;
     // Gaps and the other store-side refusals are this class's to handle: the inner engine is only the gate and the decision step.
     const inner = { ...ownCopy(options as Options, ENGINE_KEYS) };
-    this.core = engineCore(new Engine(inner));
-    this.store = new PostgresStore({ pool: p.pool, schema: p.schema, prefix: p.prefix, lockTimeoutMs: p.lockTimeoutMs, definition: storeDefinition(this.core) });
+    const engine = new Engine(inner);
+    this.core = engineCore(engine);
+    const plan = engine.plan();
+    // Without the cache the store keeps no index: every temporal condition rescans the window it is handed.
+    this.planned = p.cache !== false ? plan : {
+      ...plan,
+      conditions: plan.conditions.map((c) => ({ ...c, mode: 'rescan' as const, reason: 'the window cache is off, so no index is kept', operators: [] })),
+      indexes: [],
+      summary: { conditions: plan.conditions.length, indexed: 0, partial: 0, rescan: plan.conditions.length },
+    };
+    this.store = new PostgresStore({ pool: p.pool, schema: p.schema, prefix: p.prefix, lockTimeoutMs: p.lockTimeoutMs, definition: storeDefinition(this.core), ...(p.cache === undefined ? {} : { cache: p.cache }) });
     this.policy = fingerprintOf(this.core.verdictOptions);
     this.queue = p.queueLocally === false ? null : new KeyedQueue({ maxPerKey: this.core.maxPendingPerKey, maxTotal: this.core.maxPending });
     this.maxWaitMs = p.lockTimeoutMs;
+  }
+
+  /**
+   * How each temporal condition is evaluated when its key's window is cached,
+   * as `Engine.plan()` reports it. With `cache: false`, and for a decision
+   * whose window had to be read from the database, the store keeps no index
+   * and every condition rescans.
+   */
+  plan(): PlanReport {
+    return this.planned;
   }
 
   /** Create or upgrade the tables and bind them to this engine's event schema. Idempotent. */
@@ -235,6 +270,7 @@ export class PostgresEngine {
         key: admitted.key, event: admitted.event, bytes: admitted.bytes, owned: true, retention: this.core.retention,
         decide: admitted.decision ? (window, e, open) => this.core.decide(window, e, open) : null,
         policy: this.policy, maxReplayAgeSeconds: this.maxReplayAgeSeconds, denyOnGap: this.core.gapMode === 'deny',
+        ...(this.core.indexer ? { indexer: this.core.indexer } : {}),
         ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
       });
       const r = await (this.queue ? this.queue.run(admitted.key, work, this.maxWaitMs) : work());
@@ -293,6 +329,16 @@ export class PostgresEngine {
   }
 
   /**
+   * Make every engine on this store, in every process, drop the windows it
+   * has cached. For whoever changes the store's tables by hand or restores
+   * them from a backup: call it in the same maintenance step. See
+   * docs/incremental.md.
+   */
+  invalidateCaches(): Promise<void> {
+    return this.store.invalidateCaches();
+  }
+
+  /**
    * Delete events that `max_horizon` has expired from keys that are not being
    * written to, and clear the gaps those keys' clocks have passed. Run it
    * periodically. Without a `max_horizon` it deletes nothing.
@@ -304,4 +350,4 @@ export class PostgresEngine {
 
 /** The engine options the Postgres engine passes on. */
 const ENGINE_KEYS = ['policies', 'schema', 'eventSchema', 'macros', 'onPolicyError', 'historyLimit', 'maxEventBytes', 'maxWindowBytes', 'stepBudget', 'providers',
-  'maxPendingPerKey', 'maxPending', 'onHistoryGap', 'onRefused', 'experimentalArithmetic'] as const satisfies readonly (keyof Options)[];
+  'maxPendingPerKey', 'maxPending', 'onHistoryGap', 'onRefused', 'experimentalArithmetic', 'incremental'] as const satisfies readonly (keyof Options)[];

@@ -1,9 +1,10 @@
 /** Evaluator for the Cedar expression language. Type errors throw. */
 import type { Expr, ProviderCall } from './ast.ts';
 import { CedarEvaluationError, EngineLimitError } from './errors.ts';
+import { TEXT_PER_STEP, type Budget } from './budget.ts';
 import { DogwoodError } from './lexer.ts';
 import type { EntityData, Event } from './trace.ts';
-import { entity, equals, extension, ipInRange, kindOf, long, uid, type Value } from './values.ts';
+import { entity, equals, extension, ipInRange, kindOf, long, memberKey, memberKeys, uid, type Value } from './values.ts';
 
 export interface Ctx {
   event: Event;
@@ -13,6 +14,8 @@ export interface Ctx {
   temporal: (c: Extract<Expr, { t: 'temporal' }>) => boolean;
   /** The value of an information-provider call (see providers.ts). Absent when providers are not in use. */
   provider?: (call: ProviderCall) => Value;
+  /** The decision's step budget: every expression node, member compared and hierarchy edge walked is charged to it. */
+  budget?: Budget;
 }
 /** A Cedar evaluation error: the only kind `onPolicyError: 'skip'` may skip. */
 const fail = (m: string): never => { throw new CedarEvaluationError(m); };
@@ -44,16 +47,18 @@ const checked = (n: bigint): Value => (n >= -(2n ** 63n) && n < 2n ** 63n ? long
  * Most hierarchy edges one `in` test may follow. An event holds at most
  * 100,000 values (entities and their parents included), so no request the
  * engine admits comes near it; a walk that does is not evaluated, and that
- * is a deny whatever `onPolicyError` says.
+ * is a deny whatever `onPolicyError` says. Inside a decision every edge is
+ * also charged to the step budget, which is the smaller bound by default;
+ * this one is what bounds a walk made with no budget.
  */
 export const MAX_HIERARCHY_STEPS = 1_000_000;
 
 /**
  * Is `child` equal to, or a descendant of, `ancestor`? An iterative walk
  * that visits each entity once, so a cycle ends it and no number of parents
- * can overflow the stack.
+ * can overflow the stack. One step of `budget` per edge followed.
  */
-export function isIn(child: string, ancestor: string, parents: (id: string) => string[]): boolean {
+export function isIn(child: string, ancestor: string, parents: (id: string) => string[], budget?: Budget): boolean {
   if (child === ancestor) return true;
   const seen = new Set<string>([child]);
   const todo = [child];
@@ -62,6 +67,7 @@ export function isIn(child: string, ancestor: string, parents: (id: string) => s
     const up = parents(todo.pop()!);
     for (let i = 0; i < up.length; i++) {
       if (++steps > MAX_HIERARCHY_STEPS) throw new EngineLimitError('hierarchy-budget', `an entity hierarchy walk followed more than ${MAX_HIERARCHY_STEPS} edges`);
+      budget?.charge(1);
       const x = up[i]!;
       if (x === ancestor) return true;
       if (!seen.has(x)) { seen.add(x); todo.push(x); }
@@ -69,10 +75,27 @@ export function isIn(child: string, ancestor: string, parents: (id: string) => s
   }
   return false;
 }
+/** `id` and everything it is a descendant of. One step per edge walked. */
+function ancestry(id: string, parents: (id: string) => string[], budget: Budget | undefined): Set<string> {
+  const seen = new Set<string>([id]);
+  const todo = [id];
+  let steps = 0;
+  while (todo.length) {
+    const up = parents(todo.pop()!);
+    for (let i = 0; i < up.length; i++) {
+      if (++steps > MAX_HIERARCHY_STEPS) throw new EngineLimitError('hierarchy-budget', `an entity hierarchy walk followed more than ${MAX_HIERARCHY_STEPS} edges`);
+      budget?.charge(1);
+      const x = up[i]!;
+      if (!seen.has(x)) { seen.add(x); todo.push(x); }
+    }
+  }
+  return seen;
+}
 
 export function evaluate(e: Expr, cx: Ctx): Value {
   const go = (x: Expr) => evaluate(x, cx);
-  const parents = cx.parents;
+  const parents = cx.parents, budget = cx.budget;
+  budget?.charge(1);
   switch (e.t) {
     case 'lit': return e.v;
     case 'var': {
@@ -89,7 +112,7 @@ export function evaluate(e: Expr, cx: Ctx): Value {
     case 'temporal': return cx.temporal(e);
     case 'set': return { k: 'set', items: e.items.map(go) };
     case 'record': return { k: 'record', fields: new Map(e.fields.map(([k, v]) => [k, go(v)])) };
-    case 'like': return e.matches(text(go(e.e)));
+    case 'like': return e.matches(text(go(e.e)), budget);
     case 'attr': {
       const o = go(e.e);
       const fields = typeof o === 'object' && o.k === 'entity' ? cx.entities.get(uid(o))?.attrs : as(o, 'record').fields;
@@ -109,13 +132,13 @@ export function evaluate(e: Expr, cx: Ctx): Value {
     case 'is': {
       const o = as(go(e.e), 'entity');
       if (o.type !== e.type) return false;
-      return e.in ? inValue(o, go(e.in), parents) : true;
+      return e.in ? inValue(o, go(e.in), parents, budget) : true;
     }
     case 'bin': {
       const l = go(e.l), r = go(e.r);
-      if (e.op === '==') return equals(l, r);
-      if (e.op === '!=') return !equals(l, r);
-      if (e.op === 'in') return inValue(as(l, 'entity'), r, parents);
+      if (e.op === '==') return equals(l, r, budget);
+      if (e.op === '!=') return !equals(l, r, budget);
+      if (e.op === 'in') return inValue(as(l, 'entity'), r, parents, budget);
       if (e.op === '+' || e.op === '-' || e.op === '*') {
         const a = num(l, 'long'), b = num(r, 'long');
         return checked(e.op === '+' ? a + b : e.op === '-' ? a - b : a * b);
@@ -132,11 +155,12 @@ export function evaluate(e: Expr, cx: Ctx): Value {
         const key = text(go(e.args[0]!));
         return e.name === 'hasTag' ? Boolean(tags?.has(key)) : tags?.get(key) ?? fail(`no tag '${key}'`);
       }
-      return method(go(e.e), e.name, e.args.map(go));
+      return method(go(e.e), e.name, e.args.map(go), budget);
     }
     case 'ext': {
       if (e.args.length !== 1) fail(`${e.name}() takes 1 argument`);
       const arg = text(go(e.args[0]!));
+      if (budget && arg.length > TEXT_PER_STEP) budget.charge(Math.floor(arg.length / TEXT_PER_STEP));
       return cedar(() => extension(e.name, arg));
     }
     case 'provider': return cx.provider ? cx.provider(e.call) : fail(`no information providers are loaded (${e.call.name})`);
@@ -147,20 +171,42 @@ export function evaluate(e: Expr, cx: Ctx): Value {
 }
 const order = (op: string, a: bigint, b: bigint): boolean => (op === '<' ? a < b : op === '<=' ? a <= b : op === '>' ? a > b : a >= b);
 
-function inValue(l: Extract<Obj, { k: 'entity' }>, r: Value, parents: (id: string) => string[]): boolean {
+function inValue(l: Extract<Obj, { k: 'entity' }>, r: Value, parents: (id: string) => string[], budget: Budget | undefined): boolean {
   const targets = typeof r === 'object' && r.k === 'set' ? r.items : [r];
-  return targets.map((t) => uid(as(t, 'entity'))).some((t) => isIn(uid(l), t, parents));
+  budget?.charge(targets.length);
+  const ids = targets.map((t) => uid(as(t, 'entity')));
+  if (ids.length === 0) return false;
+  if (ids.length === 1) return isIn(uid(l), ids[0]!, parents, budget);
+  // Against many targets the hierarchy above `l` is walked once, not once for each.
+  const above = ancestry(uid(l), parents, budget);
+  return ids.some((t) => above.has(t));
 }
 
-function method(o: Value, name: string, args: Value[]): Value {
+/** Lists up to this size are searched member by member; larger ones through their members' keys. */
+const SMALL_SET = 8;
+
+function method(o: Value, name: string, args: Value[], budget: Budget | undefined): Value {
   const arity = (n: number) => { if (args.length !== n) fail(`${name} takes ${n} argument(s)`); };
   const a = () => { arity(1); return args[0]!; };
-  const has = (set: Value, x: Value) => as(set, 'set').items.some((y) => equals(x, y));
   const DAY = 86_400_000n;
   switch (name) {
-    case 'contains': return has(o, a());
-    case 'containsAll': return as(a(), 'set').items.every((x) => has(o, x));
-    case 'containsAny': return as(a(), 'set').items.some((x) => has(o, x));
+    case 'contains': {
+      const x = a(), items = as(o, 'set').items;
+      budget?.charge(items.length);
+      return items.some((y) => equals(x, y, budget));
+    }
+    case 'containsAll': case 'containsAny': {
+      const all = name === 'containsAll';
+      const wanted = as(a(), 'set').items;
+      // Nothing is asked of the receiver when nothing is wanted (not even that it is a set).
+      if (wanted.length === 0) return all;
+      const items = as(o, 'set').items;
+      budget?.charge(wanted.length + items.length);
+      const has: (x: Value) => boolean = wanted.length <= SMALL_SET && items.length <= SMALL_SET
+        ? (x) => items.some((y) => equals(x, y, budget))
+        : ((keys) => (x: Value) => keys.has(memberKey(x, budget)))(memberKeys(items, budget));
+      return all ? wanted.every(has) : wanted.some(has);
+    }
     case 'isEmpty': arity(0); return as(o, 'set').items.length === 0;
     case 'lessThan': return num(o, 'decimal') < num(a(), 'decimal');
     case 'lessThanOrEqual': return num(o, 'decimal') <= num(a(), 'decimal');

@@ -1,5 +1,6 @@
 /** The authorizer: load policies once, then `process` events in the order observed. */
 import type { Cond, Expr, NamedArg, Policy, Term } from './ast.ts';
+import { BUDGET_MESSAGE, Budget } from './budget.ts';
 import { evaluate, isIn, type Ctx } from './cedar.ts';
 import { DEFAULT_MACROS } from './default-macros.ts';
 import { CedarEvaluationError, EngineLimitError, messageOf, type LimitCode } from './errors.ts';
@@ -9,7 +10,10 @@ import { parse } from './parser.ts';
 import { assertWellTypedWithProviders } from './provider-typecheck.ts';
 import { validateProviders } from './provider-validate.ts';
 import { DEFAULT_TIMEOUT_MS, ProviderRun, ProviderSuspend, exportEnums, loadImplementations, parseDeclarations, renameEnumLiterals, requireImplementations, resolveProviders, type Declarations, type ProviderOptions, type ProviderSet } from './providers.ts';
+import { KeyIndex, type HistoryIndexer } from './history-index.ts';
+import { Incremental, IndexedMonitor, type PlanReport } from './incremental.ts';
 import { KeyedQueue } from './keyed-queue.ts';
+import { PolicyIndex } from './policy-index.ts';
 import { checkLeafBudgets } from './relativize-budget.ts';
 import { failsClosed, nonconformingDecisionEvent } from './request-conformance.ts';
 import { checkTemporalValidity } from './temporal-validity.ts';
@@ -63,14 +67,30 @@ export interface Options extends ValidateOptions {
   maxEventBytes?: number;
   /**
    * Most bytes of events kept for one partition key, which is also the most
-   * one decision reads. Default 33554432 (32 MiB). A key that would go over
+   * one decision reads. Default 67108864 (64 MiB). A key that would go over
    * it is full: its events are refused and its requests denied.
    */
   maxWindowBytes?: number;
   /** Where history lives. Default: a new in-memory `MemoryStore`, private to this engine. */
   store?: HistoryStore;
-  /** Upper bound on temporal evaluation steps per request. */
+  /**
+   * Upper bound on the work of one decision, in steps: a request that needs
+   * more is denied (`code: 'step-budget'`). Everything evaluation does is
+   * counted: a condition node evaluated at an event, an event a loop over
+   * history looks at, a node of a Cedar expression, a policy considered, an
+   * edge of the entity hierarchy walked, and each set member, record field
+   * or 256 characters of a long string compared. Default 500000, which a
+   * decision exhausts in a fraction of a second. See docs/incremental.md.
+   */
   stepBudget?: number;
+  /**
+   * Evaluate temporal conditions from per-key indexes instead of rescanning
+   * the window, and look only at the policies whose scope can match
+   * (docs/incremental.md). The verdicts are the same either way. Default
+   * true; `false` keeps no indexes, rescans and considers every policy. A
+   * `store` that does not keep the index it is handed is rescanned too.
+   */
+  incremental?: boolean;
   /** Information providers: their declarations and implementations. See docs/providers.md. */
   providers?: ProviderOptions;
   /**
@@ -139,7 +159,7 @@ export interface Outcome {
 }
 
 const OPTION_KEYS = ['policies', 'schema', 'eventSchema', 'macros', 'onPolicyError', 'monotonicTime', 'historyLimit', 'maxEventBytes', 'maxWindowBytes', 'store', 'stepBudget', 'providers',
-  'maxPendingPerKey', 'maxPending', 'onHistoryGap', 'onRefused', 'experimentalArithmetic'] as const satisfies readonly (keyof Options)[];
+  'maxPendingPerKey', 'maxPending', 'onHistoryGap', 'onRefused', 'experimentalArithmetic', 'incremental'] as const satisfies readonly (keyof Options)[];
 const PROVIDER_KEYS = ['declarations', 'implementations', 'timeoutMs', 'evaluation'] as const satisfies readonly (keyof ProviderOptions)[];
 
 /** A count or byte limit from the options: a non-negative integer or Infinity. */
@@ -164,7 +184,10 @@ export interface GapRequest { key: string; cause: string; at: number | undefined
 
 /** The window of a decision that has to wait: a stretch of an array shared by every waiting decision of the key. */
 interface Shared { events: Event[]; waiters: number }
-interface View { shared: Shared; start: number; at: number }
+/** `index`, when the store kept one, with the position in it of the event at `at`. */
+interface View { shared: Shared; start: number; at: number; index?: KeyIndex; indexAt?: number }
+/** The window of a decision that waited, with the position of its event in the store's index. */
+interface Kept extends HistoryWindow { indexAt?: number }
 
 export class Engine {
   private policies: Policy[];
@@ -184,6 +207,10 @@ export class Engine {
   private queue: KeyedQueue;
   /** Per key with decisions waiting: the one copy of its history they all read. */
   private shared = new Map<string, Shared>();
+  /** The compiled temporal conditions and the indexes they read; null when `incremental` is off. */
+  private incremental: Incremental | null;
+  /** Finds the policies whose scope can match a request. */
+  private policyIndex: PolicyIndex;
   /** What loading accepted but the reference deprecates (an unknown `paramType` in a provider declaration). */
   readonly warnings: string[] = [];
 
@@ -195,6 +222,7 @@ export class Engine {
     this.gapMode = oneOf(o.onHistoryGap, ['deny', 'report'], 'deny', 'onHistoryGap');
     if (o.stepBudget !== undefined && (typeof o.stepBudget !== 'number' || Number.isNaN(o.stepBudget))) throw new DogwoodError('stepBudget must be a number');
     this.stepBudget = o.stepBudget;
+    if (o.incremental !== undefined && typeof o.incremental !== 'boolean') throw new DogwoodError('incremental must be true or false');
     if (o.onRefused !== undefined && typeof o.onRefused !== 'function') throw new DogwoodError('onRefused must be a function');
     this.onRefused = o.onRefused;
     this.queue = new KeyedQueue({ maxPerKey: limitOf(o.maxPendingPerKey, 1000, 'maxPendingPerKey'), maxTotal: limitOf(o.maxPending, 10_000, 'maxPending') });
@@ -237,10 +265,14 @@ export class Engine {
     this.partition = (decls[0]?.pins ?? []).filter((p) => symmetric(p) && decls.every((d) => d.pins.some((q) => same(p, q))));
     // Conjoin each kind's pins onto every predicate over that kind.
     this.policies = this.policies.map((p) => ({ ...p, conditions: p.conditions.map((c) => ({ ...c, expr: this.pin(c.expr) })) }));
+    this.incremental = o.incremental === false ? null : new Incremental(this.policies);
+    this.policyIndex = new PolicyIndex(this.policies, this.schema);
+    const indexer = this.indexer();
     CORES.set(this, {
       events: this.events,
       partition: this.partition,
       retention: this.retention,
+      ...(indexer ? { indexer } : {}),
       gapMode: this.gapMode,
       onRefused: this.onRefused,
       maxPendingPerKey: limitOf(o.maxPendingPerKey, 1000, 'maxPendingPerKey'),
@@ -250,6 +282,34 @@ export class Engine {
       admit: (ev, stamp) => this.admit(ev, stamp),
       decide: (window, ev, gap) => this.decideAsync(window, ev, gap),
     });
+  }
+
+  /** What a store should index for this engine, when anything is evaluated from an index. */
+  private indexer(): HistoryIndexer | undefined {
+    return this.incremental?.size ? this.incremental.indexer : undefined;
+  }
+  /** The part of a record request that asks the store to keep this engine's index. */
+  private indexing(): { indexer?: HistoryIndexer } {
+    const indexer = this.indexer();
+    return indexer ? { indexer } : {};
+  }
+
+  /**
+   * How each temporal condition is evaluated: from an index, partly, or by
+   * rescanning, and why; the indexes kept per partition key; and how
+   * policies are found for a request. Fixed at load.
+   */
+  plan(): PlanReport {
+    const inc = this.incremental;
+    const conditions = inc ? inc.conditions : new Incremental(this.policies).conditions.map((c) => ({ ...c, mode: 'rescan' as const, reason: '`incremental` is off', operators: [] }));
+    const n = (m: string) => conditions.filter((c) => c.mode === m).length;
+    return {
+      incremental: inc !== null,
+      conditions,
+      indexes: inc ? [...inc.indexer.specs] : [],
+      summary: { conditions: conditions.length, indexed: n('indexed'), partial: n('partial'), rescan: n('rescan') },
+      policies: this.policyIndex.shape,
+    };
   }
 
   private pin<T>(node: T): T {
@@ -481,6 +541,7 @@ export class Engine {
       const r = answered(this.store.record({
         key: a.key, event: a.event, bytes: a.bytes, owned: true, retention: this.retention,
         decide: a.decision ? (window, e, open) => this.decide(window, e, open) : null,
+        ...this.indexing(),
       }));
       if (!r.recorded) return this.refused(ev, a.reject(r.reason, r.nonconforming), gap(r.reason));
       return r.decision ? { recorded: true, decision: r.decision } : { recorded: true };
@@ -547,11 +608,13 @@ export class Engine {
           return denied(e);
         }
       };
-      const r = answered(this.store.record({ key: a.key, event: a.event, bytes: a.bytes, owned: true, retention: this.retention, decide: a.decision ? decide : null }));
+      const r = answered(this.store.record({ key: a.key, event: a.event, bytes: a.bytes, owned: true, retention: this.retention, decide: a.decision ? decide : null, ...this.indexing() }));
       if (!r.recorded) return Promise.resolve(this.refused(ev, a.reject(r.reason, r.nonconforming), gap(r.reason)));
       if (!waiting) return Promise.resolve(r.decision ? { recorded: true, decision: r.decision } : { recorded: true });
       const { view, run, pending } = waiting;
-      const window: HistoryWindow = { events: view.shared.events, start: view.start };
+      // The store's index lives on after the store's arrays are gone, and says itself (`indexOf`) whether
+      // it still covers this window when the decision is reached.
+      const window: Kept = { events: view.shared.events, start: view.start, ...(view.index ? { index: view.index, indexAt: view.indexAt! } : {}) };
       const event = view.shared.events[view.at]!;
       // `decide` made sure the queue has room, in this same turn, and the task cannot throw: this promise does not reject.
       return this.queue.run(a.key, async (): Promise<Outcome> => {
@@ -577,6 +640,11 @@ export class Engine {
    * same sequence of events, ending at its own, so one copy serves them all.
    */
   private keep(key: string, window: HistoryWindow): View {
+    const view = this.kept(key, window);
+    if (window.index instanceof KeyIndex) { view.index = window.index; view.indexAt = window.index.next - 1; }
+    return view;
+  }
+  private kept(key: string, window: HistoryWindow): View {
     const live = window.events.length - window.start;
     let s = this.shared.get(key);
     // A copy that has grown well past the live window is left to the decisions already reading it.
@@ -652,23 +720,70 @@ export class Engine {
   private evaluate(window: HistoryWindow, at: number, ev: Event, run: ProviderRun | undefined): Decision {
     const closed = failsClosed(this.schema, ev);
     if (closed !== null) return { allowed: false, rules: [], errors: [closed] };
-    if (run) {
-      run.failures = [];
-      if (this.providers.mode === 'all') {
-        const failure = run.all();
-        if (failure !== undefined) return { allowed: false, rules: [], errors: [failure] };
-      }
+    if (run && this.providers.mode === 'all') {
+      const failure = run.all();
+      if (failure !== undefined) return { allowed: false, rules: [], errors: [failure] };
     }
+    // With `incremental` off nothing is read from an index: not history, and not the policies.
+    const decision = this.verdict(window, at, ev, run, this.incremental !== null);
+    if (!ASSERT_INCREMENTAL || this.incremental === null) return decision;
+    // Debug mode: every decision is reached both ways, and a difference is a deny that says so.
+    const rescanned = this.verdict(window, at, ev, run, false);
+    const same = (a: Decision, b: Decision) => a.allowed === b.allowed && a.rules.join() === b.rules.join() && a.errors.join('\n') === b.errors.join('\n');
+    // The rescan takes at least as many steps, so it may run out of them where the incremental evaluator
+    // did not, or in more policies: then there is nothing to compare with. The reverse is a mismatch.
+    if (same(decision, rescanned) || rescanned.errors.some((e) => e.endsWith(BUDGET_MESSAGE))) return decision;
+    const show = (d: Decision) => JSON.stringify({ allowed: d.allowed, rules: d.rules, errors: d.errors });
+    return { allowed: false, rules: [], errors: [`INCREMENTAL EVALUATION MISMATCH (DOGWOOD_ASSERT_INCREMENTAL): incremental ${show(decision)}, rescanning ${show(rescanned)}`] };
+  }
+
+  /**
+   * The index to evaluate `window` from, with the position in it of the
+   * event being decided (`window.events[at]`); null when the window is to be
+   * rescanned. Throws when the store's index cannot be the index of the
+   * window it came with.
+   */
+  private indexOf(window: HistoryWindow, at: number): { index: KeyIndex; at: number } | null {
+    const inc = this.incremental, index = window.index;
+    if (!inc?.size || !(index instanceof KeyIndex) || index.signature !== inc.indexer.signature) return null;
+    const indexAt = (window as Kept).indexAt;
+    if (indexAt === undefined) {
+      if (index.broken !== undefined) throw new DogwoodError(`history index disagrees with history (${index.broken}); refusing to decide from it`);
+      if (index.size !== at + 1 - window.start) throw new DogwoodError('history index disagrees with history (it does not hold as many events); refusing to decide from it');
+      return { index, at: index.next - 1 };
+    }
+    // A decision that waited: the store has moved on. Its index is still good for this window
+    // unless events of the window have since been dropped from it, and then the copy is rescanned.
+    if (index.broken !== undefined || index.first > indexAt - (at - window.start)) return null;
+    return { index, at: indexAt };
+  }
+
+  /**
+   * The decision rule over the policies, with temporal conditions read from
+   * the key's index (`incremental`) or by rescanning. The run's failures are
+   * those of this evaluation.
+   */
+  private verdict(window: HistoryWindow, at: number, ev: Event, run: ProviderRun | undefined, incremental: boolean): Decision {
+    if (run) run.failures = [];
     const env = requestEnv(ev);
-    const monitor = new Monitor(window.events, this.stepBudget, window.start);
+    // Everything this decision does is charged to the one budget: both temporal evaluators and Cedar evaluation.
+    const budget = new Budget(this.stepBudget);
+    const found = incremental ? this.indexOf(window, at) : null;
+    // The index knows whether the window's timestamps are in order; without it the evaluator finds out.
+    const monitor = new Monitor(window.events, budget, window.start, found ? found.index.sortedBetween(found.at - (at - window.start), found.at) : undefined, at);
+    const indexed = found && new IndexedMonitor(window.events, window.start, at, found.index, found.at, env, monitor);
+    const plans = this.incremental;
     const entities: Map<string, EntityData> = ev.entities;
     const parents = (id: string) => this.schema.actions.get(id)?.parents ?? (entities.get(id)?.parents ?? []).map(uid);
     const cx: Ctx = {
-      event: ev, entities, parents,
-      temporal: (e: Extract<Expr, { t: 'temporal' }>) => monitor.holds(at, env, e.cond),
+      event: ev, entities, parents, budget,
+      temporal: (e: Extract<Expr, { t: 'temporal' }>) => {
+        const plan = indexed && plans!.planOf(e);
+        return plan ? indexed.holds(plan) : monitor.holds(at, env, e.cond);
+      },
       ...(run ? { provider: (call) => run.value(call) } : {}),
     };
-    const decision = authorize(this.policies, cx, this.skipErrors);
+    const decision = authorize(this.policies, cx, this.skipErrors, incremental ? this.policyIndex.candidates(ev) : null);
     // A failed provider that evaluation reached denies, whatever `onPolicyError` says about other errors.
     // Its failure is reported as it is when every call runs, ahead of what else went wrong.
     if (!run?.failures.length) return decision;
@@ -716,6 +831,13 @@ export class Engine {
     return typeof this.store.prune === 'function' ? this.store.prune(now, this.retention, options) : { events: 0, keys: 0 };
   }
 }
+
+/**
+ * Debug switch, not part of the API: with `DOGWOOD_ASSERT_INCREMENTAL=1` in
+ * the environment every decision is evaluated incrementally and by
+ * rescanning, and a difference between the two is a deny with a loud reason.
+ */
+const ASSERT_INCREMENTAL = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.['DOGWOOD_ASSERT_INCREMENTAL'] === '1';
 
 /** A store's answer, if it is one. A promise (an asynchronous store passed as `store`) or anything else is a refusal. */
 function answered(r: RecordResult): RecordResult {
@@ -790,6 +912,8 @@ export interface EngineCore {
   /** Pins shared by every event kind, in key order. */
   readonly partition: readonly Pin[];
   readonly retention: Retention;
+  /** What a store should index for this engine's decisions; absent when nothing is evaluated from an index. */
+  readonly indexer?: HistoryIndexer;
   readonly gapMode: 'deny' | 'report';
   readonly onRefused: Options['onRefused'];
   readonly maxPendingPerKey: number;
@@ -822,19 +946,21 @@ export function engineCore(engine: Engine): EngineCore {
  * any other error (one of the engine's limits, a failed provider, anything
  * unexpected) denies the request whatever `skipErrors` says.
  */
-export function authorize(policies: Policy[], cx: Ctx, skipErrors: boolean): Decision {
-  const ev = cx.event, parents = cx.parents;
+export function authorize(policies: Policy[], cx: Ctx, skipErrors: boolean, candidates: readonly number[] | null = null): Decision {
+  const ev = cx.event, parents = cx.parents, budget = cx.budget;
   const permits: number[] = [], forbids: number[] = [], errors: string[] = [];
   let fatal = false;
   let code: LimitCode | undefined;
   const actionId = uid({ type: ev.ns, id: ev.action });
-  policies.forEach((p, i) => {
+  const consider = (p: Policy, i: number): void => {
     try {
-      if (p.action.op !== 'any' && !p.action.targets.some((t) => (p.action.op === '==' ? actionId === uid(t) : isIn(actionId, uid(t), parents)))) return;
+      // One step for each policy considered, and one for each edge of the hierarchy its scope walks.
+      budget?.charge(1);
+      if (p.action.op !== 'any' && !p.action.targets.some((t) => (p.action.op === '==' ? actionId === uid(t) : isIn(actionId, uid(t), parents, budget)))) return;
       for (const s of ['principal', 'resource'] as const) {
         const c = p[s], v = ev[s]!;
         if (c.is && v.type !== c.is) return;
-        if (c.target && !(c.op === '==' ? uid(v) === uid(c.target) : isIn(uid(v), uid(c.target), parents))) return;
+        if (c.target && !(c.op === '==' ? uid(v) === uid(c.target) : isIn(uid(v), uid(c.target), parents, budget))) return;
       }
       for (const c of p.conditions) {
         const v = evaluate(c.expr, cx);
@@ -850,7 +976,10 @@ export function authorize(policies: Policy[], cx: Ctx, skipErrors: boolean): Dec
         if (e instanceof EngineLimitError) code ??= e.code;
       }
     }
-  });
+  };
+  // `candidates` (ascending) leaves out only policies whose scope cannot match; each one given is still checked in full.
+  if (candidates) for (const i of candidates) consider(policies[i]!, i);
+  else policies.forEach(consider);
   if (errors.length && (fatal || !skipErrors)) return code === undefined ? { allowed: false, rules: [], errors } : { allowed: false, rules: [], errors, code };
   if (forbids.length) return { allowed: false, rules: forbids, errors };
   return { allowed: permits.length > 0, rules: permits, errors };
