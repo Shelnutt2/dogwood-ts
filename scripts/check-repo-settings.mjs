@@ -22,6 +22,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ACTIONS_APP = 15368;
 /** The repository role `admin`, in a ruleset's bypass list. */
 const ADMIN_ROLE = 5;
+/**
+ * The logins of the accounts agent sessions work as: collaborators with the
+ * write role and nothing more. None exists yet. When the owner has created one
+ * (docs/repo-settings.md, "A separate identity for agent sessions"), name it
+ * here in the same pull request, so that the check below knows it.
+ * @type {string[]}
+ */
+export const AGENT_ACCOUNTS = [];
 
 /**
  * What each read-only endpoint must answer, reduced to the fields that matter.
@@ -82,7 +90,7 @@ export function expectedSettings(owner) {
     },
     {
       path: 'ruleset:main: pull requests only, no force-push',
-      what: 'main: pull requests only (squash), no force-push, no deletion, linear history, seven required checks, no bypass',
+      what: 'main: pull requests only (squash), a code owner must approve changes to the release path, no force-push, no deletion, linear history, seven required checks, no bypass',
       pick: pickRuleset,
       expected: {
         target: 'branch', enforcement: 'active', include: ['~DEFAULT_BRANCH'], exclude: [], bypass_actors: [],
@@ -90,8 +98,9 @@ export function expectedSettings(owner) {
           deletion: null,
           non_fast_forward: null,
           pull_request: {
-            // Owner's decisions (docs/repo-settings.md): no approval and no code-owner review is required.
-            required_approving_review_count: 0, dismiss_stale_reviews_on_push: true, require_code_owner_review: false,
+            // No approval is required in general (the owner's decision), and a code owner's approving review is
+            // required for the files .github/CODEOWNERS lists: the release path (docs/repo-settings.md).
+            required_approving_review_count: 0, dismiss_stale_reviews_on_push: true, require_code_owner_review: true,
             require_last_push_approval: false, required_review_thread_resolution: false, allowed_merge_methods: ['squash'],
           },
           required_linear_history: null,
@@ -149,9 +158,9 @@ export function expectedSettings(owner) {
     { path: 'code-scanning/default-setup', what: 'CodeQL default setup is off (codeql.yml does it, pinned)', pick: (c) => c.state, expected: 'not-configured' },
     {
       path: 'collaborators?affiliation=all',
-      what: `${owner} is the only collaborator`,
+      what: AGENT_ACCOUNTS.length === 0 ? `${owner} is the only collaborator` : `${owner} is the only admin, and the only other collaborators are the agent accounts (${AGENT_ACCOUNTS.join(', ')}), with the write role`,
       pick: (list) => list.map((/** @type {any} */ c) => `${c.login}:${c.role_name}`).sort(),
-      expected: [`${owner}:admin`],
+      expected: [`${owner}:admin`, ...AGENT_ACCOUNTS.map((login) => `${login}:write`)].sort(),
     },
   ];
 }

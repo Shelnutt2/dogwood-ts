@@ -4,9 +4,12 @@
 //   node scripts/check-workflows.mjs [--dir] [directory]
 //   node scripts/check-workflows.mjs --job-digests            print the digest of every job, for PINNED_JOBS
 //   node scripts/check-workflows.mjs --write-release-shape    rewrite scripts/release-shape.json from release.yml
+//   node scripts/check-workflows.mjs --changed-since <rev>    say, loudly, which owned files and which checks changed since <rev>
 //
-// The directory is a workflow directory, or a repository root that has
-// `.github/workflows`. The default is this repository's.
+// The directory is a repository root that has `.github/workflows` (the
+// default is this repository's), or a bare directory of workflow files. For a
+// repository the whole tree is checked, not only the workflows: see "The
+// repository around the workflows" below.
 //
 // It complements zizmor and actionlint; it does not replace them. Those tools
 // find unsafe patterns in general. This one pins down the specific rules in
@@ -15,9 +18,14 @@
 // How it is built: every rule that protects something is an allowlist. A
 // workflow is accepted only if each thing in it is on a list in this file:
 // the workflow file name, its triggers, every key at every level, each job's
-// permission scopes, the runner label, each action and each of its inputs, the
-// contexts and functions an expression uses, and each environment variable
-// name. Something new is a finding until it is added here, in the same diff,
+// permission scopes, the runner label, each action, the commit it is pinned
+// to and each of its inputs, the contexts and functions an expression uses,
+// and each environment variable name. The same holds around the workflows:
+// every file under `.github/` is listed by exact path, `dependabot.yml` must
+// equal the configuration written here, and the tree may hold no file that
+// configures zizmor, actionlint, shellcheck or CodeQL and no comment that
+// tells one of them to look away, because those tools run on the pull
+// request's own tree. Something new is a finding until it is added here, in the same diff,
 // where a reviewer sees it. Names that GitHub compares without regard to case
 // (actions, inputs, contexts, functions) must be written in the one spelling
 // listed here, so a different case is a finding too.
@@ -28,14 +36,28 @@
 // edit to a job that can mint the OIDC token fails until that file is updated
 // in the same diff. See CONTRIBUTING.md.
 //
-// Two rules are deny-lists and are only lints: `env-dump` looks for common
-// spellings of shell tracing and environment dumps in scripts, and
-// `npm-config` for scripts that write or redirect npm configuration. They
-// cannot be complete (any program can print its environment). What protects a token is
-// structural instead: a job that is handed a token, or that holds any write
-// scope, must match a committed digest of its whole definition (PINNED_JOBS,
-// or the release shape), so nobody can add or change a script, an input or a
-// variable in it without changing this file in the same diff.
+// Three rules are deny-lists and are only lints: `env-dump` looks for common
+// spellings of shell tracing and environment dumps in scripts, `npm-config`
+// for scripts that write or redirect npm configuration, and `publish-job` for
+// ways of bringing repository content into the job that holds `id-token:
+// write`. They cannot be complete (any program can print its environment).
+// What protects a token is
+// structural instead: a job that is handed a token, that holds any write
+// scope, or that runs one of the checks guarding the others must match a
+// committed digest of its whole definition (PINNED_JOBS, or the release
+// shape), so nobody can add or change a script, an input or a variable in it
+// without changing this file in the same diff.
+//
+// None of this is a control against someone who can merge: the checker that
+// runs on a pull request is the pull request's own copy. What it does is put
+// every security-relevant change into this file or scripts/release-shape.json,
+// where the owner reads it. The control for the release path is GitHub's:
+// `.github/CODEOWNERS` gives release.yml, release-shape.json and itself to the
+// owner (the `codeowners` rule keeps it so), and the ruleset on `main`
+// requires a code owner's approving review. `--changed-since` prints a notice
+// when a pull request touches an owned file, and a reminder when it touches
+// this checker or workflow-lint.yml, which are not owned. Neither line is a
+// gate. docs/repo-settings.md says what the owned set does not cover.
 //
 // The checker has no YAML library, so it parses a strict subset of YAML and
 // rejects everything else (anchors, aliases, tags, flow mappings, folded and
@@ -43,8 +65,9 @@
 // printable ASCII and the line feed). A workflow the checker cannot read is a
 // finding, never a pass. Each rule has a fixture in check-workflows.test.mjs
 // proving that it fires.
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -65,11 +88,57 @@ export const OIDC_ACTIONS = ['actions/setup-node', 'actions/download-artifact'];
 export const RUNNERS = ['ubuntu-24.04'];
 
 /**
- * Exact Node versions a job may install. The first is the release toolchain
- * (its bundled npm stages the package); the second is the oldest Node that
- * package.json "engines" admits. docs/releasing.md says how to move them.
+ * The exact Node versions a job may install, each with the npm it bundles and
+ * the content of both on linux-x64: the SHA-256 of the `node` binary, and a
+ * digest of npm's whole directory (the SHA-256 of `sha256sum`'s output for
+ * every file in it, sorted by path). The first is the release toolchain (its
+ * npm stages the package); the second is the oldest Node that package.json
+ * "engines" admits. A job that installs one must check its content in the
+ * next step (TOOLCHAIN_SCRIPT), before anything runs on it. docs/releasing.md
+ * records where these digests came from and how to move them.
+ * @type {Record<string, { npm: string, nodeSha256: string, npmSha256: string }>}
  */
-export const NODE_PINS = ['24.24.0', '22.0.0'];
+export const TOOLCHAINS = {
+  '24.24.0': {
+    npm: '11.21.3',
+    nodeSha256: '33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f',
+    npmSha256: '3ec2d2acf726751b19376ffa725ff434bd72e073feeb35e51969b76c25014c27',
+  },
+  '22.0.0': {
+    npm: '10.5.1',
+    nodeSha256: '0570891fc6e07540b25f18b753445fc16d4428b8a894cca5cf9805c2feee230f',
+    npmSha256: 'e0a237fd3e2e9d35b5f58fcdc811c1f4d06e1dadaf4c7520ddee8496cdd6bcff',
+  },
+};
+export const NODE_PINS = Object.keys(TOOLCHAINS);
+
+/**
+ * The step that must follow every `actions/setup-node` with a pinned version:
+ * exactly this script, with exactly the four variables toolchainEnv gives.
+ * It hashes the files first and runs `node` and `npm` only after they match.
+ */
+export const TOOLCHAIN_SCRIPT = [
+  'set -euo pipefail',
+  'fail() { echo "::error::$1"; exit 1; }',
+  'node_bin="$(readlink -f "$(command -v node)")"',
+  'npm_dir="$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")"',
+  '[ "$npm_dir" = "$(dirname "$(dirname "$node_bin")")/lib/node_modules/npm" ] || fail "npm at $npm_dir is not the npm that ships next to $node_bin"',
+  '[ -z "$(find "$npm_dir" ! -type f ! -type d -print -quit)" ] || fail "$npm_dir holds something that is neither a file nor a directory"',
+  'node_sha256="$(sha256sum "$node_bin" | cut -d " " -f 1)"',
+  'npm_sha256="$(cd "$npm_dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d " " -f 1)"',
+  'echo "node $node_bin: sha256 $node_sha256"',
+  'echo "npm  $npm_dir: sha256 $npm_sha256 (of the sha256sum of every file, sorted by path)"',
+  '[ "$node_sha256" = "$EXPECTED_NODE_SHA256" ] || fail "the node binary is not the one pinned for $EXPECTED_NODE (sha256 $EXPECTED_NODE_SHA256)"',
+  '[ "$npm_sha256" = "$EXPECTED_NPM_SHA256" ] || fail "the npm directory is not the one pinned for npm $EXPECTED_NPM (digest $EXPECTED_NPM_SHA256)"',
+  '[ "$(node --version)" = "$EXPECTED_NODE" ] || fail "Node is $(node --version), and this job is pinned to $EXPECTED_NODE"',
+  '[ "$(npm --version)" = "$EXPECTED_NPM" ] || fail "npm is $(npm --version), and this job is pinned to $EXPECTED_NPM"',
+].join('\n');
+
+/** The `env:` of the toolchain step for one pinned Node. @param {string} version @returns {Record<string, string>} */
+export function toolchainEnv(version) {
+  const pinned = /** @type {{ npm: string, nodeSha256: string, npmSha256: string }} */ (TOOLCHAINS[version]);
+  return { EXPECTED_NODE: `v${version}`, EXPECTED_NPM: pinned.npm, EXPECTED_NODE_SHA256: pinned.nodeSha256, EXPECTED_NPM_SHA256: pinned.npmSha256 };
+}
 /** Release lines the test matrix may float on (`node-version: ${{ matrix.node }}`). */
 export const NODE_MATRIX = ['22', '24', '26'];
 
@@ -122,7 +191,7 @@ const NODE_VERSION = Symbol('a pinned Node version');
 export const ACTIONS = {
   'actions/checkout': {
     // No `ref` and no `repository`: a job checks out the commit that triggered it and nothing else.
-    inputs: { 'persist-credentials': ['false'], 'fetch-depth': ['0', '1'] },
+    inputs: { 'persist-credentials': ['false'], 'fetch-depth': ['0', '1', '2'] },
     required: { 'persist-credentials': 'false' },
   },
   'actions/setup-node': {
@@ -158,6 +227,29 @@ export const ACTIONS = {
 };
 
 /**
+ * The commits an action may be pinned to: for each action repository, each
+ * version in use and the commit its tag names in that repository. A `uses:`
+ * must give exactly one of these pairs. Forty hex digits alone prove nothing:
+ * GitHub serves a commit of any fork under the parent repository's name, so
+ * `actions/checkout@<a commit someone pushed to a fork>` runs the fork's code.
+ * Each pair here was read from the action's own repository with
+ * `git ls-remote https://github.com/<repository> 'refs/tags/<version>*'`; the
+ * output is recorded in docs/repo-settings.md. To move an action (Dependabot
+ * proposes it), run that command for the new version, add the pair here, and
+ * remove the old one when nothing uses it.
+ * @type {Record<string, Record<string, string>>}
+ */
+export const ACTION_COMMITS = {
+  'actions/checkout': { 'v7.0.1': '3d3c42e5aac5ba805825da76410c181273ba90b1' },
+  'actions/setup-node': { 'v7.2.0': '8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce' },
+  'actions/upload-artifact': { 'v7.0.2': 'cf430e030ddbb5b0abf93d22962f4752f3646cd9' },
+  'actions/download-artifact': { 'v8.0.2': '9000827ccba6bdab643e8b6fd33ac0654aef8333' },
+  'actions/dependency-review-action': { 'v5.0.1': 'bbc44d14a204704ccc493733616cd1e93a0321ec' },
+  'github/codeql-action': { 'v4.39.7': '536ab0cf61cdc964bbc218ac93b5274e7c297b2c' },
+  'ossf/scorecard-action': { 'v2.6.0': '23f22cd43608bae7a1f1fa2603d7314dee9538a5' },
+};
+
+/**
  * Environment variable names a workflow may set, exactly, plus anything that
  * starts with `DOGWOOD_`. Nothing a shell, Node, npm, git or the runner reads
  * is here: no SHELLOPTS, BASH_ENV, PS4, NODE_OPTIONS, NPM_CONFIG_*, PATH,
@@ -168,7 +260,7 @@ export const ENV_NAMES = new Set([
   'GH_TOKEN', // only for `${{ github.token }}`, only in a step of a job whose scripts are pinned
   'RESULTS',
   'ZIZMOR_VERSION', 'ZIZMOR_SHA256', 'ACTIONLINT_VERSION', 'ACTIONLINT_SHA256',
-  'EXPECTED_NODE', 'EXPECTED_NPM',
+  'EXPECTED_NODE', 'EXPECTED_NPM', 'EXPECTED_NODE_SHA256', 'EXPECTED_NPM_SHA256',
   'BUILD_SHA256', 'REBUILD_SHA256',
 ]);
 const ENV_PREFIX = /^DOGWOOD_[A-Z0-9_]+$/;
@@ -176,14 +268,14 @@ const ENV_PREFIX = /^DOGWOOD_[A-Z0-9_]+$/;
 const TOKEN_ENV = new Set(['GH_TOKEN']);
 
 /**
- * Jobs outside release.yml that hold something worth stealing: a step is
- * handed `${{ github.token }}`, or the job holds a write scope. Each must
- * equal this digest of its whole definition (jobDigest below): its keys, its
- * permissions, every step in order, each action and its inputs, each
- * environment variable and its value, and the SHA-256 of each script, together
- * with the workflow-level `env`. Only names and the commit an action is pinned
- * to are left out: Dependabot moves those commits, and zizmor checks that each
- * belongs to its repository and matches its version comment.
+ * Jobs outside release.yml that hold something worth stealing, or that guard
+ * the rest: a step is handed `${{ github.token }}`, the job holds a write
+ * scope, or it is one of GUARD_JOBS. Each must equal this digest of its whole
+ * definition (jobDigest below): its keys, its permissions, every step in
+ * order, each action and its inputs, each environment variable and its value,
+ * and the SHA-256 of each script, together with the workflow-level `env`. Only
+ * names and the commit an action is pinned to are left out: Dependabot moves
+ * those commits, and ACTION_COMMITS says which commits are allowed.
  * `--job-digests` prints the current values. Change one only after reading
  * what the job does with what it holds.
  * @type {Record<string, string>}
@@ -193,12 +285,149 @@ export const PINNED_JOBS = {
   'codeql.yml#analyze': 'a496e037055a949f3bfdb6a713f6580a61562608f2ac9bb55bc763898baf0936',
   // security-events: write, to upload the Scorecard results. Actions only, no script.
   'scorecard.yml#upload': 'fd8d20d59074c73a8532b4a4e089b331fdd953cbb04d6a8508a9ff8144cdf4b2',
-  // The read-only workflow token goes to zizmor, a binary this job downloads and verifies by SHA-256.
-  'workflow-lint.yml#zizmor': '5bdd445fa35d9b3172dd44cddbcdc108910eb13d0a503de493be481b692024e4',
+  // Runs this checker. A guard job.
+  'workflow-lint.yml#invariants': '2e3f534164f4705afd4b0042a127324743b3a31b392a778c84a29f46125893df',
+  // The read-only workflow token goes to zizmor, a binary this job downloads and verifies by SHA-256. Also a guard job.
+  'workflow-lint.yml#zizmor': 'da4fd199e1c2f9f6d7b283139b81eb51b1c8edfe6fdee699933cfe9584b9150e',
+  // A guard job: how actionlint is run decides what it can be told to overlook.
+  'workflow-lint.yml#actionlint': 'e34e6558acf89ff2e7b05731eaf606fae8f0a9559cc091cdf522ef15071d8023',
 };
+
+/**
+ * Jobs that hold no token worth stealing but decide what the other checks can
+ * see: the three lint jobs. How each tool is invoked (its flags, and that it
+ * is told to read no configuration from the tree) is part of the digest, so a
+ * pull request cannot quietly run a linter with a rule switched off.
+ */
+export const GUARD_JOBS = new Set(['workflow-lint.yml#invariants', 'workflow-lint.yml#zizmor', 'workflow-lint.yml#actionlint']);
+
+// --- The repository around the workflows -----------------------------------
+
+/**
+ * Every file that may exist under `.github/`, by exact path. Anything else
+ * there is a finding: a linter's configuration, a local action, a CodeQL
+ * configuration, an issue template that nobody reviewed.
+ */
+export const GITHUB_FILES = ['.github/CODEOWNERS', '.github/dependabot.yml', ...Object.keys(WORKFLOWS).map((name) => `.github/workflows/${name}`)];
+
+/**
+ * File names that configure a tool which checks this repository from inside a
+ * pull request, wherever in the tree they are: zizmor, actionlint, shellcheck
+ * (which actionlint runs), and CodeQL. A pull request that adds one decides
+ * what its own checks report.
+ */
+export const LINTER_CONFIGS = new Set([
+  'zizmor.yml', 'zizmor.yaml', '.zizmor.yml', '.zizmor.yaml',
+  'actionlint.yml', 'actionlint.yaml', '.actionlint.yml', '.actionlint.yaml',
+  '.shellcheckrc', 'shellcheckrc',
+  'codeql-config.yml', 'codeql-config.yaml', 'lgtm.yml', '.lgtm.yml',
+]);
+
+/**
+ * The one `.gitattributes`, at the root, and its only rule. GitHub runs the
+ * workflow that is in the commit; the checker reads the file that a checkout
+ * wrote. Attributes (`ident`, `eol`, `working-tree-encoding`, a filter) are
+ * what can make the two differ, so they are fixed here.
+ */
+export const GIT_ATTRIBUTES = ['* text=auto eol=lf'];
+
+/**
+ * `.github/dependabot.yml`, exactly: two ecosystems, the root directory, a
+ * weekly schedule, a cooldown, one group each. No `registries`, no
+ * `insecure-external-code-execution`, no `vendor`, no other directory or
+ * target branch. To change the file, change this in the same diff.
+ */
+export const DEPENDABOT = {
+  version: '2',
+  updates: [
+    {
+      'package-ecosystem': 'github-actions',
+      directory: '/',
+      schedule: { interval: 'weekly', day: 'monday' },
+      cooldown: { 'default-days': '7' },
+      groups: { actions: { patterns: ['*'] } },
+      'commit-message': { prefix: 'ci' },
+      'open-pull-requests-limit': '5',
+    },
+    {
+      'package-ecosystem': 'npm',
+      directory: '/',
+      schedule: { interval: 'weekly', day: 'monday' },
+      cooldown: { 'default-days': '7', 'semver-major-days': '30' },
+      'versioning-strategy': 'increase',
+      groups: { 'dev-dependencies': { 'dependency-type': 'development' } },
+      ignore: [
+        { 'dependency-name': 'typescript', 'update-types': ['version-update:semver-major'] },
+        { 'dependency-name': '@types/node', 'update-types': ['version-update:semver-major'] },
+      ],
+      'commit-message': { prefix: 'build' },
+      'open-pull-requests-limit': '5',
+    },
+  ],
+};
+
+/**
+ * Comments that tell a tool to overlook something, as [pattern, what it is].
+ * The first three are looked for under `.github/` and `scripts/`, the last in
+ * source and tests as well. Each needs a comment marker before it, so a job
+ * named after a tool, or prose about one, is not a finding.
+ * @type {[RegExp, string][]}
+ */
+const SUPPRESSIONS = [
+  [/#.*\bzizmor\s*:/i, 'a comment addressed to zizmor (its ignore syntax)'],
+  [/#.*\bactionlint\s*:/i, 'a comment addressed to actionlint'],
+  [/#.*\bshellcheck\s+[a-z-]+=/i, 'a shellcheck directive (disable=, source=, shell=, ...)'],
+];
+/** @type {[RegExp, string][]} */
+const CODE_SUPPRESSIONS = [
+  [/(?:\/\/|\/\*|#|<!--)\s*(?:lgtm\b|codeql\s*\[)/i, 'a CodeQL alert suppression comment'],
+];
+
+/**
+ * The release path: the files that decide what the one job with `id-token:
+ * write` runs. `.github/CODEOWNERS` must give each of them to OWNER and to
+ * nobody else, and the ruleset on `main` requires a code owner's review, so a
+ * pull request that touches one cannot merge without the owner's approval.
+ * That rule is GitHub's; nothing in a pull request can switch it off.
+ *
+ * Why these three are all of it: the `publish` job checks nothing out, uses
+ * two actions pinned to commits, and otherwise runs scripts written in
+ * release.yml itself (the `publish-job` rule below keeps it so), so no other
+ * file of the repository can change what it executes. release-shape.json is
+ * the reviewed copy of release.yml that the checker compares against, and
+ * CODEOWNERS is the list itself.
+ */
+export const OWNED_PATHS = ['.github/workflows/release.yml', '.github/CODEOWNERS', 'scripts/release-shape.json'];
+export const OWNER = '@Shelnutt2';
+export const OWNED_NOTICE = "owned files changed: this pull request cannot merge without the owner's approving review";
+
+/**
+ * Files that are not owned (see .github/CODEOWNERS for why the owned set is
+ * narrow) and decide what the checks accept. A pull request that changes one
+ * is checked by its own copy of it.
+ */
+export const GUARD_PATHS = ['scripts/check-workflows.mjs', '.github/workflows/workflow-lint.yml'];
+export const GUARD_NOTICE = 'the checks themselves changed: green checks say nothing about these files';
+
+/**
+ * In the `publish` job nothing of the repository runs. These are the ways its
+ * content could arrive there or be named there; each is refused in that job's
+ * scripts (rule `publish-job`). A lint over the text, like the env-dump lint:
+ * the exact pin is release-shape.json, and the control is the owner's review
+ * of release.yml.
+ */
+export const REPOSITORY_ROOTS = ['.github', '.git', 'scripts', 'src', 'test', 'docs', 'dist', 'bench', 'node_modules'];
+const PUBLISH_URLS = ['https://registry.npmjs.org/', 'https://github.com/${GITHUB_REPOSITORY}.git'];
+const PUBLISH_NEVER = new Set(['npx', 'corepack', 'pnpm', 'yarn', 'bun', 'gh', 'wget', 'unzip', 'source', 'pip', 'python', 'python3', 'make', 'sh', 'bash', 'dash', 'zsh', 'ksh']);
 
 /** Expression contexts and functions, in the lower-case spelling that must be used. */
 const CONTEXTS = new Set(['github', 'matrix', 'needs', 'steps', 'runner']);
+/**
+ * The properties of `github` an expression may read, exactly. None of them is
+ * text an outsider writes: no title, body, branch name, label or commit
+ * message reaches a job, so none can reach a shell unquoted.
+ */
+const GITHUB_PROPERTIES = new Set(['github.event_name', 'github.event.pull_request.number', 'github.ref', 'github.token']);
 const RUNNER_PROPERTIES = new Set(['runner.temp', 'runner.os', 'runner.arch']);
 const FUNCTIONS = new Set(['always', 'failure', 'success', 'cancelled', 'join', 'format', 'contains', 'startsWith', 'endsWith', 'fromJSON']);
 const LITERALS = new Set(['true', 'false', 'null']);
@@ -522,6 +751,7 @@ export function inspectExpression(source) {
     if (after.slice(chain.length).trimStart().startsWith('[')) problems.push(`\`${reference}[…]\`; write properties as dotted names`);
     if (word === 'github') {
       if (!/^github(?:\.[a-z_][a-z0-9_]*)+$/.test(reference)) problems.push(`\`${reference}\`; github properties are lower-case dotted names, with no \`*\``);
+      else if (!GITHUB_PROPERTIES.has(reference)) problems.push(`\`${reference}\` (allowed: ${[...GITHUB_PROPERTIES].join(', ')}; GITHUB_PROPERTIES in scripts/check-workflows.mjs). Text an outsider controls, such as a title or a branch name, is not passed to jobs at all`);
       if (reference === 'github.token') token = true;
     }
     if (word === 'runner' && chain !== '' && !RUNNER_PROPERTIES.has(reference)) problems.push(`\`${reference}\` (allowed: ${[...RUNNER_PROPERTIES].join(', ')})`);
@@ -632,6 +862,45 @@ export function dumpProblem(script) {
     }
   }
   return undefined;
+}
+
+/**
+ * What a script of the `publish` job does that could bring repository content
+ * into the job or run it. A lint, like the one above: it reads words.
+ * @param {string} script @returns {string[]}
+ */
+export function publishScriptProblems(script) {
+  /** @type {string[]} */
+  const problems = [];
+  // Whole-line comments are dropped: what a comment names does not run.
+  const text = script.replace(/\\\n/g, ' ').split('\n').filter((line) => !/^\s*#/.test(line)).join('\n');
+  if (/\bGITHUB_WORKSPACE\b|\bgithub\s*\.\s*workspace\b/i.test(text)) problems.push('it names the workspace (GITHUB_WORKSPACE)');
+  for (const m of text.matchAll(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`)]*/gi)) {
+    if (!PUBLISH_URLS.some((allowed) => m[0] === allowed || (allowed.endsWith('/') && m[0].startsWith(allowed)))) problems.push(`it names ${m[0]}; the only addresses are ${PUBLISH_URLS.join(' and ')}`);
+  }
+  for (const m of text.matchAll(/[A-Za-z0-9_.@~\/-]+/g)) {
+    const token = m[0].replace(/^(?:\.\/)+/, '');
+    const first = token.split('/')[0] ?? '';
+    if (token.includes('/') && REPOSITORY_ROOTS.includes(first)) problems.push(`it names ${m[0]}, a path in the repository`);
+    if (/^\.\.(?:\/|$)/.test(token)) problems.push(`it names ${m[0]}, a path outside the job's own directory`);
+  }
+  // Commands: the first word of each part between separators, as in the env-dump lint.
+  for (const command of text.split(/[\n;|&{}`]/)) {
+    const raw = command.replace(/["']/g, ' ').trim().split(/ +/).filter((word) => word !== '');
+    const words = raw.map((word) => word.replace(/^[$<(!]+/, '').replace(/[),]+$/, ''));
+    for (let index = 0; index < words.length; index++) {
+      const starts = index === 0 || /^[$<(]/.test(raw[index] ?? '') || COMMAND_PREFIXES.has(words[index - 1] ?? '') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index - 1] ?? '');
+      if (!starts) continue;
+      const base = /** @type {string} */ (words[index]).replace(/^.*\//, '');
+      const rest = raw.slice(index + 1).map((word) => word.replace(/[),]+$/, ''));
+      if (PUBLISH_NEVER.has(base)) problems.push(`it runs \`${base}\``);
+      if (base === 'git' && rest[0] !== 'ls-remote') problems.push(`it runs \`git ${rest[0] ?? ''}\`; only \`git ls-remote\` is allowed, which fetches no content`);
+      if (base === 'npm' && !(rest[0] === '--version' || (rest[0] === 'stage' && rest[1] === 'publish'))) problems.push(`it runs \`npm ${rest[0] ?? ''}\`; only \`npm --version\` and \`npm stage publish\` are allowed`);
+      if (base === 'node' && !(rest[0] === '--version' || rest[0] === '-e' || /^\$work\//.test(rest[0] ?? ''))) problems.push(`it runs \`node ${rest[0] ?? ''}\`; only \`node --version\`, \`node -e\` and a file this job wrote under $work are allowed`);
+      if (base === 'tar' && !/^-[A-Za-z]*O[A-Za-z]*$/.test(rest[0] ?? '')) problems.push('it runs `tar` without -O: the tarball is read to standard output, never unpacked');
+    }
+  }
+  return [...new Set(problems)];
 }
 
 /** npm configuration a script might write or redirect. A lint, like the one above. */
@@ -830,6 +1099,9 @@ export function checkWorkflow(file, text, options = {}) {
     const { expressions, unclosed } = expressionsIn(v);
     if (unclosed) report(n.line, 'expression', 'a `${{` is never closed');
     const bare = key === 'if' && expressions.length === 0 && !unclosed ? [v] : [];
+    if (key === 'if' && expressions.length > 0 && !(expressions.length === 1 && v.startsWith('${{') && v.endsWith('}}'))) {
+      report(n.line, 'expression', 'an `if:` is one bare expression, or one `${{ }}` around all of it. With text outside the braces the condition is a non-empty string, which is always true');
+    }
     if (expressions.length > 0 && !expressionAllowedAt(path)) {
       report(n.line, 'expression', '`${{ }}` is not allowed here. It may appear in a name, an `if:`, `concurrency`, job `outputs`, `env:` values and `with:` values');
     }
@@ -913,9 +1185,18 @@ export function checkWorkflow(file, text, options = {}) {
     const writes = Object.entries(held).filter(([, level]) => level !== 'read' && level !== 'none').map(([scope, level]) => `${scope}: ${level}`);
     /** Why this job must be pinned, if it must. */
     let sensitive = permissions && permissions.type !== 'map' ? 'has permissions that are not a list of scopes' : writes.length > 0 ? `holds ${writes.join(', ')}` : '';
-    for (const step of steps.items) {
+    for (const [index, step] of steps.items.entries()) {
       if (step.type !== 'map') { report(step.line, 'structure', 'a step must be a mapping'); continue; }
       checkKeys(step, STEP_KEYS, 'step');
+      // A pinned Node is checked by content in the very next step, before anything runs on it.
+      const installs = /^actions\/setup-node@/.test(str(get(step, 'uses')) ?? '') ? str(get(get(step, 'with'), 'node-version')) : undefined;
+      if (installs !== undefined && Object.hasOwn(TOOLCHAINS, installs)) {
+        const next = steps.items[index + 1];
+        const script = next?.type === 'map' ? str(get(next, 'run')) : undefined;
+        if (script !== TOOLCHAIN_SCRIPT || !matches(get(next, 'env'), toolchainEnv(installs)) || get(next, 'if')) {
+          report(next?.line ?? step.line, 'toolchain', `the step after \`actions/setup-node\` with node-version ${installs} must check what was installed: a \`run:\` that is exactly TOOLCHAIN_SCRIPT in scripts/check-workflows.mjs, with \`env:\` exactly ${JSON.stringify(toolchainEnv(installs))} (TOOLCHAINS), and no \`if:\`. A version string is only what a binary says about itself`);
+        }
+      }
       for (const key of ['name', 'id', 'if', 'uses']) {
         const value = get(step, key);
         if (value && str(value) === undefined) report(value.line, 'structure', `\`${key}\` of a step must be a string`);
@@ -936,6 +1217,11 @@ export function checkWorkflow(file, text, options = {}) {
         const problem = dumpProblem(run.value);
         if (problem) report(run.line, 'env-dump', `this script has ${problem}. No shell tracing and no environment dumps (BRIEF.md "Hygiene"); this check is a lint over common spellings, so it also fires on a comment that mentions one`);
         if (NPM_CONFIG.test(run.value)) report(run.line, 'npm-config', 'scripts do not write or redirect npm configuration (an .npmrc, `npm config`, `npm login`, `--userconfig`, or a registry other than https://registry.npmjs.org/). A lint over common spellings');
+        if (name === OIDC_WORKFLOW && job.key === OIDC_JOB) {
+          for (const problem of publishScriptProblems(run.value)) {
+            report(run.line, 'publish-job', `in the ${OIDC_JOB} job, ${problem}. Nothing of the repository runs in the job that holds \`id-token: write\`: no checkout, no fetched content, no file from the tarball; what it needs is written in ${OIDC_WORKFLOW} itself`);
+          }
+        }
         if (/\bGITHUB_(?:ENV|PATH)\b/.test(run.value)) report(run.line, 'env-file', 'scripts do not write GITHUB_ENV or GITHUB_PATH: that changes the environment of every later step, including variables a shell reads');
       }
       if (uses) checkUses(uses, inputs, job.key, matrix);
@@ -944,12 +1230,13 @@ export function checkWorkflow(file, text, options = {}) {
     // A job that holds a token or a write scope must equal its committed digest.
     const pin = `${name}#${job.key}`;
     const pinned = Object.hasOwn(PINNED_JOBS, pin) ? PINNED_JOBS[pin] : undefined;
+    if (GUARD_JOBS.has(pin)) sensitive ||= 'runs a check that guards the other workflows';
     if (name !== OIDC_WORKFLOW) {
       const digest = jobDigest(root, job.key);
       if (sensitive && pinned !== digest) {
         report(job.line, 'pinned-job', `job ${job.key} ${sensitive}, so its whole definition (and the workflow-level \`env\`) must equal a committed digest. PINNED_JOBS['${pin}'] in scripts/check-workflows.mjs is ${pinned ?? 'not set'}; this job's digest is ${digest}. Update it in the same diff, only after reading what every step of the job does with what it holds`);
       } else if (!sensitive && pinned !== undefined) {
-        report(job.line, 'pinned-job', `PINNED_JOBS['${pin}'] is set, but job ${job.key} holds no token and no write scope any more; remove the entry`);
+        report(job.line, 'pinned-job', `PINNED_JOBS['${pin}'] is set, but job ${job.key} holds no token and no write scope any more, and is not a guard job; remove the entry`);
       }
     }
   }
@@ -968,6 +1255,11 @@ export function checkWorkflow(file, text, options = {}) {
     const comment = n.type === 'scalar' ? n.comment : '';
     if (!/^v\d+\.\d+\.\d+(?:[-+.][0-9A-Za-z.-]+)?$/.test(comment)) report(n.line, 'pinned-uses', `\`uses: ${written}@…\` needs a trailing comment with the exact version, like \`# v1.2.3\``);
     const action = Object.hasOwn(ACTIONS, written) ? ACTIONS[written] : undefined;
+    const repository = written.split('/').slice(0, 2).join('/');
+    const commits = Object.hasOwn(ACTION_COMMITS, repository) ? /** @type {Record<string, string>} */ (ACTION_COMMITS[repository]) : {};
+    if (action && !(Object.hasOwn(commits, comment) && commits[comment] === m[2])) {
+      report(n.line, 'action-commit', `${written}@${m[2]} # ${comment} is not a commit this repository has checked (ACTION_COMMITS in scripts/check-workflows.mjs allows: ${Object.entries(commits).map(([version, sha]) => `${sha} # ${version}`).join(', ') || 'none'}). Any commit of any fork can be named under ${repository}; before adding one, confirm it is what \`git ls-remote https://github.com/${repository} 'refs/tags/${comment}*'\` prints`);
+    }
     if (!action) {
       const lower = written.toLowerCase();
       report(n.line, 'action-allowlist', Object.hasOwn(ACTIONS, lower)
@@ -1090,7 +1382,7 @@ export function checkDirectory(dir) {
 }
 
 /**
- * The SHA-256 of every `run:` script in a workflow, for PINNED_SCRIPTS.
+ * The SHA-256 of every `run:` script in a workflow, with the job and step each belongs to.
  * @param {string} text @returns {{ job: string, step: string, line: number, sha256: string }[]}
  */
 export function scriptHashes(text) {
@@ -1108,18 +1400,302 @@ export function scriptHashes(text) {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// The repository around the workflows
+// ---------------------------------------------------------------------------
+
+/**
+ * Every file in a repository, as paths relative to its root with `/` between
+ * the parts. In a git work tree these are the files git tracks or would add
+ * (so what a checkout holds, and not what `.gitignore` names); elsewhere,
+ * every file but `.git` and `node_modules`.
+ * @param {string} root @returns {string[]}
+ */
+export function listFiles(root) {
+  if (existsSync(join(root, '.git'))) {
+    const result = spawnSync('git', ['-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    if (result.status === 0) return [...new Set(result.stdout.split('\0').filter((file) => file !== ''))].sort();
+  }
+  /** @type {string[]} */
+  const out = [];
+  /** @param {string} relative */
+  const visit = (relative) => {
+    for (const entry of readdirSync(join(root, relative), { withFileTypes: true })) {
+      const path = relative === '' ? entry.name : `${relative}/${entry.name}`;
+      if (relative === '' && (entry.name === '.git' || entry.name === 'node_modules')) continue;
+      if (entry.isDirectory()) visit(path);
+      else out.push(path);
+    }
+  };
+  if (existsSync(root)) visit('');
+  return out.sort();
+}
+
+/**
+ * Comments in a file that tell a linter or a scanner to overlook something.
+ * @param {string} path Relative to the repository root. @param {string} text
+ * @returns {{ line: number, what: string }[]}
+ */
+export function suppressionsIn(path, text) {
+  const lower = path.toLowerCase();
+  const patterns = [
+    ...(/^(?:\.github|scripts)\//.test(lower) ? SUPPRESSIONS : []),
+    ...(/^(?:\.github|scripts|src|test)\//.test(lower) ? CODE_SUPPRESSIONS : []),
+  ];
+  /** @type {{ line: number, what: string }[]} */
+  const found = [];
+  if (patterns.length === 0) return found;
+  text.split('\n').forEach((line, index) => {
+    for (const [pattern, what] of patterns) if (pattern.test(line)) found.push({ line: index + 1, what });
+  });
+  return found;
+}
+
+/**
+ * `.github/dependabot.yml` against DEPENDABOT.
+ * @param {string} file @param {string} text @returns {Finding[]}
+ */
+export function checkDependabot(file, text) {
+  /** @type {Finding[]} */
+  const findings = [];
+  const strange = strangeCharacters(text)[0];
+  if (strange) return [{ file, line: strange.line, rule: 'characters', message: `character ${codePoint(strange.code)} is not allowed: only printable ASCII and LF` }];
+  /** @type {Node} */
+  let root;
+  try {
+    root = parseYaml(text);
+  } catch (error) {
+    if (!(error instanceof YamlSubsetError)) throw error;
+    return [{ file, line: error.line, rule: 'yaml-subset', message: `${error.message}. The checker only reads a strict YAML subset, and a file it cannot read does not pass.` }];
+  }
+  /** @param {Node} n @returns {unknown} */
+  const plain = (n) => (n.type === 'map' ? Object.fromEntries(n.entries.map((entry) => [entry.key, plain(entry.value)])) : n.type === 'seq' ? n.items.map(plain) : n.value);
+  const expected = new Map();
+  const actual = new Map();
+  flatten(DEPENDABOT, '', expected);
+  flatten(plain(root), '', actual);
+  const update = 'Dependabot may be configured only as DEPENDABOT in scripts/check-workflows.mjs says: two ecosystems at the root, weekly, with a cooldown, and no registries, no `insecure-external-code-execution`, no `vendor`. Change both in the same diff';
+  for (const [path, value] of actual) {
+    const want = expected.get(path);
+    if (want !== value) findings.push({ file, line: 1, rule: 'dependabot', message: `${path} is ${value}; ${want === undefined ? 'nothing is expected there' : `${want} is expected`}. ${update}` });
+  }
+  for (const path of expected.keys()) if (!actual.has(path)) findings.push({ file, line: 1, rule: 'dependabot', message: `${path.replace(/(?:\{\}|\[\])$/, '')} is missing. ${update}` });
+  return findings;
+}
+
+/**
+ * The rules of a CODEOWNERS file, as GitHub reads one: a pattern, then owners,
+ * with `#` starting a comment. A line the checker cannot read is a problem,
+ * not a line to skip (GitHub skips it, and the paths it meant to own are then
+ * owned by nobody).
+ * @param {string} text @returns {{ rules: { line: number, pattern: string, owners: string[] }[], problems: { line: number, message: string }[] }}
+ */
+export function parseCodeowners(text) {
+  /** @type {{ line: number, pattern: string, owners: string[] }[]} */
+  const rules = [];
+  /** @type {{ line: number, message: string }[]} */
+  const problems = [];
+  text.split('\n').forEach((raw, index) => {
+    const line = index + 1;
+    const content = raw.replace(/(?:^|\s)#.*$/, '').trim();
+    if (content === '') return;
+    const [pattern = '', ...owners] = content.split(/\s+/);
+    if (/[\\[\]!]/.test(pattern) || !/^[A-Za-z0-9_.*?\/@+~-]+$/.test(pattern)) problems.push({ line, message: `the pattern ${pattern} uses something the checker does not read (an escape, a character range, a negation, or another character)` });
+    for (const owner of owners) {
+      if (!/^@[A-Za-z0-9-]+(?:\/[A-Za-z0-9_.-]+)?$/.test(owner) && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(owner)) problems.push({ line, message: `${owner} is not an owner (@user, @org/team or an email address)` });
+    }
+    rules.push({ line, pattern, owners });
+  });
+  return { rules, problems };
+}
+
+/**
+ * Whether a CODEOWNERS pattern may match a path. It errs toward yes: `/docs/*`
+ * is taken to match files in subdirectories too, which GitHub does not do.
+ * The rule built on it needs exactly that direction.
+ * @param {string} pattern @param {string} path Relative to the root, with `/` between the parts.
+ */
+export function codeownersPatternMayMatch(pattern, path) {
+  const directory = pattern.endsWith('/');
+  const trimmed = pattern.replace(/\/+$/, '');
+  const anchored = trimmed.includes('/');
+  // `**` stands for any number of directories, none included.
+  const body = trimmed.replace(/^\/+/, '').split('/').map((segment, index, all) => (segment === '**' ? (index === all.length - 1 ? '.*' : '(?:.*/)?')
+    : `${segment.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*+/g, '[^/]*').replace(/\?/g, '[^/]')}${index === all.length - 1 ? '' : '/'}`)).join('');
+  // Without regard to case, which is wider than GitHub again.
+  return new RegExp(`^${anchored ? '' : '(?:.*/)?'}${body}${directory ? '/.*' : '(?:/.*)?'}$`, 'i').test(path);
+}
+
+/**
+ * `.github/CODEOWNERS` against OWNED_PATHS: each owned path has a line of its
+ * own, written as the path itself, with OWNER as the only owner; and every
+ * line that may match an owned path has OWNER as the only owner too, because
+ * the last matching line decides.
+ * @param {string} file @param {string} text @returns {Finding[]}
+ */
+export function checkCodeowners(file, text) {
+  /** @type {Finding[]} */
+  const findings = [];
+  const strange = strangeCharacters(text)[0];
+  if (strange) return [{ file, line: strange.line, rule: 'characters', message: `character ${codePoint(strange.code)} is not allowed: only printable ASCII and LF` }];
+  // GitHub does not read a CODEOWNERS file over 3 MB at all.
+  if (text.length > 1024 * 1024) return [{ file, line: 1, rule: 'codeowners', message: 'CODEOWNERS is larger than 1 MiB; GitHub ignores the whole file past 3 MB, and then nothing is owned' }];
+  const { rules, problems } = parseCodeowners(text);
+  for (const problem of problems) findings.push({ file, line: problem.line, rule: 'codeowners', message: `${problem.message}. GitHub skips a line it cannot read, and what the line owned is then owned by nobody` });
+  const sole = (/** @type {string[]} */ owners) => owners.length === 1 && owners[0] === OWNER;
+  for (const path of OWNED_PATHS) {
+    const own = rules.filter((rule) => rule.pattern === `/${path}`);
+    if (own.length !== 1 || !sole(own[0]?.owners ?? [])) {
+      findings.push({ file, line: own[0]?.line ?? 1, rule: 'codeowners', message: `CODEOWNERS must have exactly one line \`/${path} ${OWNER}\`: the file is part of the release path (OWNED_PATHS in scripts/check-workflows.mjs), and the ruleset on main requires its owner's review` });
+    }
+    for (const rule of rules) {
+      if (rule.pattern !== `/${path}` && codeownersPatternMayMatch(rule.pattern, path) && !sole(rule.owners)) {
+        findings.push({ file, line: rule.line, rule: 'codeowners', message: `the pattern ${rule.pattern} may match ${path} and names ${rule.owners.length === 0 ? 'no owner' : rule.owners.join(' ')}. In CODEOWNERS the last matching line decides, so every line that can match a file of the release path must name ${OWNER} and nobody else` });
+      }
+    }
+  }
+  return findings;
+}
+
+/**
+ * Checks a repository: its workflows, and everything around them that decides
+ * what the workflows and the other checks do.
+ * @param {string} root @param {{ files?: string[] }} [options] `files` replaces the listing (for tests).
+ * @returns {{ files: string[], findings: Finding[] }}
+ */
+export function checkRepository(root, options = {}) {
+  const listed = options.files ?? listFiles(root);
+  const workflowDir = join(root, '.github', 'workflows');
+  const { files, findings } = checkDirectory(workflowDir);
+  /** @param {string} path @param {number} line @param {string} rule @param {string} message */
+  const report = (path, line, rule, message) => { findings.push({ file: join(root, path), line, rule, message }); };
+
+  for (const path of listed) {
+    const lower = path.toLowerCase();
+    const base = /** @type {string} */ (lower.split('/').pop());
+    if (LINTER_CONFIGS.has(base)) {
+      report(path, 1, 'linter-config', 'a configuration file for zizmor, actionlint, shellcheck or CodeQL may not exist anywhere in the tree: those tools check a pull request from inside it, so the file would let a pull request choose what its own checks report. Their settings are the command lines in workflow-lint.yml');
+    } else if (lower.startsWith('.github/') && !GITHUB_FILES.includes(path)) {
+      // A stray file in the workflow directory is already reported by the directory check.
+      if (dirname(path) !== '.github/workflows') report(path, 1, 'github-files', `this file is not one of the files that may exist under .github/ (GITHUB_FILES in scripts/check-workflows.mjs: ${GITHUB_FILES.join(', ')}). Add it there, with the reason, if it is needed`);
+    } else if (base === 'action.yml' || base === 'action.yaml') {
+      report(path, 1, 'github-files', 'this repository defines no action of its own: the steps of a local or composite action would escape the workflow checks');
+    }
+    if (GITHUB_FILES.includes(path) && !lstatSync(join(root, path), { throwIfNoEntry: false })?.isFile()) {
+      report(path, 1, 'github-files', 'this must be a regular file, not a link or a directory');
+    }
+  }
+  for (const path of GITHUB_FILES) {
+    if (!listed.includes(path)) report(path, 1, 'github-files', 'this file is missing. Every file in GITHUB_FILES must exist: the workflows, CODEOWNERS and the Dependabot configuration');
+  }
+
+  for (const path of listed) {
+    if (!/^(?:\.github|scripts|src|test)\//i.test(path)) continue;
+    const stat = lstatSync(join(root, path), { throwIfNoEntry: false });
+    if (!stat?.isFile()) continue;
+    if (stat.size > 4 * 1024 * 1024) {
+      report(path, 1, 'suppression', 'this file is too large to be read for comments that tell a tool to overlook something (more than 4 MiB); a file that is not read does not pass');
+      continue;
+    }
+    for (const { line, what } of suppressionsIn(path, readFileSync(join(root, path), 'utf8'))) {
+      report(path, line, 'suppression', `${what}. A pull request may not tell the tools that check it what to overlook; fix what the tool reports, or change how it is run in workflow-lint.yml, where that is reviewed`);
+    }
+  }
+
+  for (const path of listed) {
+    if (/** @type {string} */ (path.toLowerCase().split('/').pop()) !== '.gitattributes') continue;
+    const stat = lstatSync(join(root, path), { throwIfNoEntry: false });
+    const rules = path === '.gitattributes' && stat?.isFile() && stat.size < 65536
+      ? readFileSync(join(root, path), 'utf8').split('\n').map((line) => line.trim()).filter((line) => line !== '' && !line.startsWith('#')) : undefined;
+    if (rules === undefined || rules.length !== GIT_ATTRIBUTES.length || rules.some((rule, index) => rule !== GIT_ATTRIBUTES[index])) {
+      report(path, 1, 'git-attributes', `git attributes may be set only in .gitattributes at the root, and only as GIT_ATTRIBUTES in scripts/check-workflows.mjs says (${GIT_ATTRIBUTES.join('; ')}): an attribute can make the file a checkout writes differ from the file in the commit, which is the one GitHub runs`);
+    }
+  }
+
+  // GitHub reads the first CODEOWNERS it finds: .github/, then the root, then docs/. Only the first may exist.
+  for (const path of listed) {
+    if (/** @type {string} */ (path.toLowerCase().split('/').pop()) === 'codeowners' && path !== '.github/CODEOWNERS' && !path.toLowerCase().startsWith('.github/')) {
+      report(path, 1, 'codeowners', 'the one CODEOWNERS file is .github/CODEOWNERS; another one elsewhere is at best ignored and at worst read in its place');
+    }
+  }
+  const codeowners = '.github/CODEOWNERS';
+  if (listed.includes(codeowners) && lstatSync(join(root, codeowners), { throwIfNoEntry: false })?.isFile()) {
+    findings.push(...checkCodeowners(join(root, codeowners), readFileSync(join(root, codeowners), 'utf8')));
+  }
+
+  const dependabot = '.github/dependabot.yml';
+  if (listed.includes(dependabot) && lstatSync(join(root, dependabot), { throwIfNoEntry: false })?.isFile()) {
+    findings.push(...checkDependabot(join(root, dependabot), readFileSync(join(root, dependabot), 'utf8')));
+  }
+  return { files, findings };
+}
+
+/**
+ * What a pull request changed that the owner should know about: the files
+ * CODEOWNERS gives to the owner (by the CODEOWNERS of the revision compared
+ * with, which is the one GitHub applies to a pull request, and by the one in
+ * HEAD), and the files that decide what the checks accept.
+ * @param {string} root @param {string} revision
+ * @returns {{ owned: string[], guards: string[], error?: string }}
+ */
+export function releasePathChanges(root, revision) {
+  const git = (/** @type {string[]} */ ...args) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const result = git('diff', '--name-only', '--no-renames', '-z', `${revision}`, 'HEAD', '--');
+  if (result.status !== 0) return { owned: [], guards: [], error: (result.stderr || result.error?.message || 'git diff failed').trim() };
+  const changed = result.stdout.split('\0').filter((path) => path !== '');
+  const before = git('show', `${revision}:.github/CODEOWNERS`);
+  const after = git('show', 'HEAD:.github/CODEOWNERS');
+  const rules = [before, after].flatMap((shown) => (shown.status === 0 ? parseCodeowners(shown.stdout).rules : []));
+  const owned = changed.filter((path) => OWNED_PATHS.includes(path) || rules.some((rule) => rule.owners.length > 0 && codeownersPatternMayMatch(rule.pattern, path)));
+  return { owned: owned.sort(), guards: GUARD_PATHS.filter((path) => changed.includes(path)) };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const root = dirname(dirname(fileURLToPath(import.meta.url)));
   const args = process.argv.slice(2).filter((arg) => arg !== '--dir');
+  const since = args.indexOf('--changed-since');
+  const revision = since === -1 ? undefined : args.splice(since, 2)[1];
   const flags = args.filter((arg) => arg.startsWith('--'));
   const unknown = flags.filter((flag) => flag !== '--job-digests' && flag !== '--write-release-shape');
   const positional = args.filter((arg) => !arg.startsWith('--'));
-  if (unknown.length > 0 || positional.length > 1) {
-    console.error('usage: check-workflows.mjs [--dir] [workflow directory or repository root] [--job-digests | --write-release-shape]');
+  if (unknown.length > 0 || positional.length > 1 || (since !== -1 && (!revision || revision.startsWith('-') || flags.length > 0))) {
+    console.error('usage: check-workflows.mjs [--dir] [repository root or workflow directory] [--job-digests | --write-release-shape | --changed-since <rev>]');
     process.exit(2);
   }
   const given = resolve(positional[0] ?? root);
-  const dir = existsSync(join(given, '.github', 'workflows')) ? join(given, '.github', 'workflows') : given;
+  // A repository root, or its .github/workflows: check the repository. Anything else is a bare directory of workflows.
+  const repository = existsSync(join(given, '.github', 'workflows')) ? given
+    : basename(given) === 'workflows' && basename(dirname(given)) === '.github' ? dirname(dirname(given)) : undefined;
+  const dir = repository ? join(repository, '.github', 'workflows') : given;
+  if (revision !== undefined) {
+    // A notice for the owner, not a check: see "The release path is owned" in docs/repo-settings.md.
+    const { owned, guards, error } = releasePathChanges(repository ?? given, revision);
+    if (error) {
+      console.error(`check-workflows: could not compare with ${revision}: ${error}`);
+      process.exit(1);
+    }
+    if (owned.length === 0 && guards.length === 0) {
+      console.log(`check-workflows: no owned file and no check changed since ${revision} (owned: ${OWNED_PATHS.join(', ')}; checks: ${GUARD_PATHS.join(', ')})`);
+      process.exit(0);
+    }
+    const capital = (/** @type {string} */ text) => `${text[0]?.toUpperCase()}${text.slice(1)}`;
+    const OWNED_WHY = 'CODEOWNERS gives these files to the owner, and the ruleset on main requires a code owner\'s approving review. GitHub enforces that, whatever the checks of this pull request say. This line is a notice; the ruleset is the control.';
+    const GUARD_WHY = 'These files decide what the checks accept and are not owned, so this pull request is checked by its own copy of them. This line is a reminder and not a control: nothing here blocks the merge.';
+    const bar = '='.repeat(78);
+    /** @type {string[]} */
+    const log = [bar];
+    /** @type {string[]} */
+    const summary = [];
+    for (const [files, notice, why, title] of /** @type {[string[], string, string, string][]} */ ([[owned, OWNED_NOTICE, OWNED_WHY, 'Owned files changed'], [guards, GUARD_NOTICE, GUARD_WHY, 'Checks changed']])) {
+      if (files.length === 0) continue;
+      log.push(notice.toUpperCase(), ...files.map((path) => `  ${path}`), why, bar);
+      if (process.env['GITHUB_ACTIONS'] === 'true') log.push(`::warning title=${title}::${notice} (${files.join(', ')})`);
+      summary.push(`### ${capital(notice)}`, '', ...files.map((path) => `- \`${path}\``), '', why, '');
+    }
+    console.log(log.join('\n'));
+    if (process.env['GITHUB_STEP_SUMMARY']) appendFileSync(process.env['GITHUB_STEP_SUMMARY'], summary.join('\n'));
+    process.exit(0);
+  }
   if (flags.includes('--job-digests')) {
     for (const file of readdirSync(dir).filter((entry) => entry.endsWith('.yml') && entry !== OIDC_WORKFLOW).sort()) {
       const parsed = parseYaml(readFileSync(join(dir, file), 'utf8'));
@@ -1136,11 +1712,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     writeFileSync(RELEASE_SHAPE_FILE, `${JSON.stringify(shape, null, 2)}\n`);
     console.log(`check-workflows: wrote ${RELEASE_SHAPE_FILE} from ${join(dir, OIDC_WORKFLOW)}. Review the diff: it is what the release will run.`);
   }
-  const { files, findings } = checkDirectory(dir);
+  const { files, findings } = repository ? checkRepository(repository) : checkDirectory(dir);
   for (const finding of findings) console.error(`${finding.file}:${finding.line}: [${finding.rule}] ${finding.message}`);
   if (findings.length > 0) {
-    console.error(`check-workflows: ${findings.length} finding(s) in ${files.length} workflow(s)`);
+    console.error(`check-workflows: ${findings.length} finding(s); ${files.length} workflow(s) read`);
     process.exit(1);
   }
-  console.log(`check-workflows: ${files.length} workflows (${files.join(', ')}), 0 findings`);
+  console.log(`check-workflows: ${files.length} workflows (${files.join(', ')})${repository ? `, dependabot.yml, and the ${GITHUB_FILES.length} files allowed under .github/` : ' (a bare directory: nothing around them was checked)'}, 0 findings`);
 }

@@ -8,7 +8,11 @@ import { fileURLToPath } from 'node:url';
 import { expectedSettings, repositoryOf, settingsProblems } from './check-repo-settings.mjs';
 
 const check = (/** @type {string} */ context) => ({ context, integration_id: 15368 });
-/** The answers GitHub gave for this repository on 2027-01-01, reduced to the fields read. */
+/**
+ * The answers GitHub gave for this repository on 2027-01-01, reduced to the fields read, with one difference:
+ * `require_code_owner_review` is true here and was false then. It is switched on when the pull request that
+ * narrowed CODEOWNERS to the release path has merged, and the check expects it from then on.
+ */
 const live = () => /** @type {Record<string, any>} */ ({
   '': {
     private: false, default_branch: 'main', archived: false, allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: false, allow_auto_merge: false, delete_branch_on_merge: true,
@@ -27,7 +31,7 @@ const live = () => /** @type {Record<string, any>} */ ({
     target: 'branch', enforcement: 'active', conditions: { ref_name: { exclude: [], include: ['~DEFAULT_BRANCH'] } }, bypass_actors: [], current_user_can_bypass: 'never',
     rules: [
       { type: 'deletion' }, { type: 'non_fast_forward' }, { type: 'required_linear_history' },
-      { type: 'pull_request', parameters: { required_approving_review_count: 0, dismiss_stale_reviews_on_push: true, required_reviewers: [], require_code_owner_review: false, require_last_push_approval: false, required_review_thread_resolution: false, allowed_merge_methods: ['squash'] } },
+      { type: 'pull_request', parameters: { required_approving_review_count: 0, dismiss_stale_reviews_on_push: true, required_reviewers: [], require_code_owner_review: true, require_last_push_approval: false, required_review_thread_resolution: false, allowed_merge_methods: ['squash'] } },
       { type: 'required_status_checks', parameters: { strict_required_status_checks_policy: false, do_not_enforce_on_create: false, required_status_checks: ['CI passed', 'Repository invariants', 'zizmor', 'actionlint', 'Analyze (javascript-typescript)', 'Analyze (actions)', 'Review dependency changes'].map(check) } },
     ],
   },
@@ -85,6 +89,10 @@ const WEAKENED = [
   ['a deleted tag ruleset', /there is no ruleset named "release tags: immutable, no bypass"/, (a) => { a['rulesets?includes_parents=false'].splice(1, 1); }],
   ['a bypass on main', /main: pull requests only/, (a) => { a['rulesets/1'].bypass_actors.push({ actor_id: 5, actor_type: 'RepositoryRole', bypass_mode: 'always' }); }],
   ['force-pushes to main allowed', /main: pull requests only/, (a) => { a['rulesets/1'].rules.splice(1, 1); }],
+  ['code-owner review not required (the release path is then open to any pull request)', /a code owner must approve changes to the release path/, (a) => { a['rulesets/1'].rules[3].parameters.require_code_owner_review = false; }],
+  ['stale approvals kept after a push', /main: pull requests only/, (a) => { a['rulesets/1'].rules[3].parameters.dismiss_stale_reviews_on_push = false; }],
+  ['an agent account nobody listed, with the write role', /is the only collaborator/, (a) => { a['collaborators?affiliation=all'].push({ login: 'project-agent', role_name: 'write' }); }],
+  ['a second admin', /is the only collaborator/, (a) => { a['collaborators?affiliation=all'].push({ login: 'other', role_name: 'admin' }); }],
   ['a required check removed', /main: pull requests only/, (a) => { a['rulesets/1'].rules[4].parameters.required_status_checks.pop(); }],
   ['a required check from another app', /main: pull requests only/, (a) => { a['rulesets/1'].rules[4].parameters.required_status_checks[0].integration_id = 1; }],
   ['merge commits allowed by the ruleset', /main: pull requests only/, (a) => { a['rulesets/1'].rules[3].parameters.allowed_merge_methods.push('merge'); }],

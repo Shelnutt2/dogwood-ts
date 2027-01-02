@@ -4,14 +4,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import {
   changelogHasSection, compareVersions, distTagFor, fetchPackument, ownerDigest, parseVersion, remoteState, tarballDigests, tarballName,
-  verifyDigest, verifyRelease, versionProblems,
+  toolchainDigests, toolchainProblems, verifyDigest, verifyRelease, versionProblems,
 } from './release-verify.mjs';
+import { TOOLCHAINS, TOOLCHAIN_SCRIPT, toolchainEnv } from './check-workflows.mjs';
 
 const temp = mkdtempSync(join(tmpdir(), 'release-verify-'));
 after(() => rmSync(temp, { recursive: true, force: true }));
@@ -401,4 +402,86 @@ test('digest: one tarball with the expected name; the tag message is checked whe
   const lightweight = repository();
   git(lightweight.work, ['tag', lightweight.tag]);
   assert.match(verifyDigest({ cwd: lightweight.work, dir: packed(join(lightweight.work, '..'), ['pkg-0.1.0.tgz']), env: tagEnv(lightweight) }).problems.join('\n'), /could not read the annotated tag/);
+});
+
+// ---------------------------------------------------------------------------
+// The toolchain by content
+// ---------------------------------------------------------------------------
+
+/** A directory laid out like a Node installation: bin/node, bin/npm -> the CLI, lib/node_modules/npm/... */
+function fakeNode(/** @type {string} */ name, /** @type {Record<string, string>} */ npmFiles, node = '#!/bin/sh\necho v0.0.0\n') {
+  const root = join(temp, name);
+  mkdirSync(join(root, 'bin'), { recursive: true });
+  writeFileSync(join(root, 'bin', 'node'), node, { mode: 0o755 });
+  for (const [path, text] of Object.entries(npmFiles)) {
+    mkdirSync(join(root, 'lib', 'node_modules', 'npm', path, '..'), { recursive: true });
+    writeFileSync(join(root, 'lib', 'node_modules', 'npm', path), text, { mode: 0o755 });
+  }
+  symlinkSync('../lib/node_modules/npm/bin/npm-cli.js', join(root, 'bin', 'npm'));
+  return root;
+}
+const NPM_FILES = { 'bin/npm-cli.js': '#!/bin/sh\necho 0.0.0\n', 'package.json': '{}\n', 'lib/a.js': 'a\n', 'lib/B.js': 'b\n', 'lib/a-b.js': 'c\n', 'lib/a/b.js': 'd\n', 'node_modules/x/index.js': 'e\n', 'lib/_z.js': 'f\n' };
+
+test('toolchain digests: the JavaScript computes what the shell in the workflows computes', () => {
+  const root = fakeNode('node-a', NPM_FILES);
+  const found = toolchainDigests(join(root, 'bin', 'node'));
+  assert.deepEqual(found.problems, []);
+  assert.equal(found.files, Object.keys(NPM_FILES).length);
+  assert.equal(found.nodeSha256, createHash('sha256').update('#!/bin/sh\necho v0.0.0\n').digest('hex'));
+  // The workflow's own script, with these digests as its expectation, on a PATH that holds only this installation.
+  const run = (/** @type {Record<string, string>} */ expected) => spawnSync('bash', ['--noprofile', '--norc', '-c', TOOLCHAIN_SCRIPT], {
+    encoding: 'utf8', env: { PATH: `${join(root, 'bin')}:/usr/bin:/bin`, EXPECTED_NODE: 'v0.0.0', EXPECTED_NPM: '0.0.0', EXPECTED_NODE_SHA256: String(found.nodeSha256), EXPECTED_NPM_SHA256: String(found.npmSha256), ...expected },
+  });
+  const good = run({});
+  assert.equal(good.status, 0, `${good.stdout}${good.stderr}`);
+  assert.ok(good.stdout.includes(`sha256 ${found.npmSha256}`) && good.stdout.includes(`sha256 ${found.nodeSha256}`));
+  // And the script refuses each thing it is there to refuse.
+  assert.match(run({ EXPECTED_NODE_SHA256: '0'.repeat(64) }).stdout, /::error::the node binary is not the one pinned/);
+  assert.match(run({ EXPECTED_NPM_SHA256: '0'.repeat(64) }).stdout, /::error::the npm directory is not the one pinned/);
+  assert.match(run({ EXPECTED_NODE: 'v9.9.9' }).stdout, /::error::Node is v0\.0\.0, and this job is pinned to v9\.9\.9/);
+  assert.match(run({ EXPECTED_NPM: '9.9.9' }).stdout, /::error::npm is 0\.0\.0, and this job is pinned to 9\.9\.9/);
+  for (const result of [run({ EXPECTED_NODE_SHA256: '0'.repeat(64) }), run({ EXPECTED_NPM_SHA256: '0'.repeat(64) }), run({ EXPECTED_NODE: 'v9.9.9' }), run({ EXPECTED_NPM: '9.9.9' })]) assert.equal(result.status, 1);
+});
+
+test('toolchain digests: any change to npm or to node changes them, and a link is refused', () => {
+  const base = toolchainDigests(join(fakeNode('node-b', NPM_FILES), 'bin', 'node'));
+  const differs = (/** @type {string} */ name, /** @type {Record<string, string>} */ files, /** @type {string} */ [node] = []) => {
+    const found = toolchainDigests(join(fakeNode(name, files, node), 'bin', 'node'));
+    return { node: found.nodeSha256 !== base.nodeSha256, npm: found.npmSha256 !== base.npmSha256, problems: found.problems };
+  };
+  assert.deepEqual(differs('node-same', NPM_FILES), { node: false, npm: false, problems: [] });
+  assert.deepEqual(differs('node-byte', { ...NPM_FILES, 'lib/a.js': 'a \n' }), { node: false, npm: true, problems: [] });
+  assert.deepEqual(differs('node-added', { ...NPM_FILES, 'lib/extra.js': '' }), { node: false, npm: true, problems: [] });
+  const { 'lib/a.js': removed, ...fewer } = NPM_FILES;
+  assert.equal(removed, 'a\n');
+  assert.deepEqual(differs('node-removed', fewer), { node: false, npm: true, problems: [] });
+  assert.deepEqual(differs('node-renamed', { ...fewer, 'lib/a2.js': 'a\n' }), { node: false, npm: true, problems: [] });
+  assert.deepEqual(differs('node-binary', NPM_FILES, ['#!/bin/sh\necho v0.0.1\n']), { node: true, npm: false, problems: [] });
+  const linked = fakeNode('node-link', NPM_FILES);
+  symlinkSync('/etc/hostname', join(linked, 'lib', 'node_modules', 'npm', 'lib', 'link'));
+  assert.match(toolchainDigests(join(linked, 'bin', 'node')).problems.join(' '), /neither a file nor a directory/);
+  const bare = join(temp, 'node-bare');
+  mkdirSync(join(bare, 'bin'), { recursive: true });
+  writeFileSync(join(bare, 'bin', 'node'), 'x');
+  assert.match(toolchainDigests(join(bare, 'bin', 'node')).problems.join(' '), /there is no npm at/);
+});
+
+test('toolchain: a pinned version is compared by content, anything else is said not to be', () => {
+  const [version, pins] = /** @type {[string, { npm: string, nodeSha256: string, npmSha256: string }]} */ (Object.entries(TOOLCHAINS)[0]);
+  const found = { node: '/x/bin/node', npmDir: '/x/lib/node_modules/npm', nodeSha256: pins.nodeSha256, npmSha256: pins.npmSha256, files: 3, problems: [] };
+  const check = (/** @type {object} */ overrides = {}, /** @type {object} */ options = {}) => toolchainProblems({ version: `v${version}`, platform: 'linux', arch: 'x64', digests: () => ({ ...found, ...overrides }), npm: () => pins.npm, ...options });
+  assert.deepEqual(check().problems, []);
+  assert.match(check().note, /are the pinned ones by content/);
+  assert.match(check({ nodeSha256: '0'.repeat(64) }).problems.join(' '), /the node binary at \/x\/bin\/node is not the one pinned/);
+  assert.match(check({ npmSha256: '0'.repeat(64) }).problems.join(' '), /the npm at \/x\/lib\/node_modules\/npm is not the one pinned/);
+  assert.match(check({}, { npm: () => '0.0.1' }).problems.join(' '), /npm is 0\.0\.1/);
+  assert.equal(check({ problems: ['x is neither a file nor a directory'] }).problems.length, 1);
+  // Another version, or the pinned version on another platform, is not compared, and the note says so.
+  for (const options of [{ version: 'v0.0.1' }, { platform: 'darwin' }, { arch: 'arm64' }]) {
+    const other = check({ nodeSha256: '0'.repeat(64) }, options);
+    assert.deepEqual(other.problems, []);
+    assert.match(other.note, /is not one of the pinned toolchains .* so its content is not compared here/);
+  }
+  // The variables a workflow step is given are these pins.
+  assert.deepEqual(toolchainEnv(version), { EXPECTED_NODE: `v${version}`, EXPECTED_NPM: pins.npm, EXPECTED_NODE_SHA256: pins.nodeSha256, EXPECTED_NPM_SHA256: pins.npmSha256 });
 });

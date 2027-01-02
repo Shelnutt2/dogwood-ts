@@ -1,20 +1,26 @@
 # Lints the workflows themselves and fails on unsafe patterns.
 #
 # Three independent checks:
-# - scripts/check-workflows.mjs: this repository's own invariants (BRIEF.md
+# - scripts/check-workflows.mjs, this repository's own invariants (BRIEF.md
 #   "CI security"), written as allowlists, with a self-test proving each rule
-#   fires. The same step checks package-lock.json (scripts/check-lockfile.mjs)
-#   and runs the self-tests of the release checks.
-# - zizmor --pedantic: general GitHub Actions security audits.
-# - actionlint: workflow syntax, expression types and shell mistakes.
+#   fires. It also checks every file under .github/, dependabot.yml and
+#   package-lock.json (scripts/check-lockfile.mjs), and the same step runs
+#   the self-tests of the release checks.
+# - zizmor in pedantic mode, for general GitHub Actions security audits.
+# - actionlint, for workflow syntax, expression types and shell mistakes.
+#
+# These run on the pull request's own tree, so none of them may take orders
+# from it. zizmor and actionlint are told to read no configuration file and,
+# where the tool allows, no ignore comment; the checker refuses such files and
+# comments anywhere in the tree. How each tool is invoked is part of this
+# file, and all three jobs must match a committed digest (PINNED_JOBS in
+# check-workflows.mjs): changing a step, a flag, a variable or a script here
+# means changing that digest in the same pull request.
 #
 # zizmor and actionlint are third-party tools. They are downloaded as release
 # binaries from GitHub and verified against SHA-256 digests written in this
 # file before they run, with a read-only token and no secrets. To update one,
-# change its version and digest together (see CONTRIBUTING.md). The zizmor job
-# hands the read-only workflow token to zizmor, so the checker requires that
-# whole job to match a committed digest (PINNED_JOBS in check-workflows.mjs):
-# changing a step, a variable or a script in it means changing that digest too.
+# change its version and digest together (see CONTRIBUTING.md).
 name: Workflow lint
 
 on:
@@ -37,10 +43,13 @@ jobs:
     permissions:
       contents: read # check out the repository
     steps:
+      # Two commits deep: the notice below compares with the parent, which for
+      # a pull request is the tip of the base branch.
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -48,8 +57,46 @@ jobs:
           node-version: 24.24.0
           package-manager-cache: false
 
-      # No install step: the checker and its self-test have no dependencies.
-      - name: Check workflow invariants and run the checker's self-test
+      # What was installed, by content: a version string is only what a binary says
+      # about itself. The digests are TOOLCHAINS in scripts/check-workflows.mjs.
+      - name: Check the content of the installed Node and npm
+        env:
+          EXPECTED_NODE: v24.24.0
+          EXPECTED_NPM: 11.21.3
+          EXPECTED_NODE_SHA256: 33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f
+          EXPECTED_NPM_SHA256: 3ec2d2acf726751b19376ffa725ff434bd72e073feeb35e51969b76c25014c27
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          node_bin="$(readlink -f "$(command -v node)")"
+          npm_dir="$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")"
+          [ "$npm_dir" = "$(dirname "$(dirname "$node_bin")")/lib/node_modules/npm" ] || fail "npm at $npm_dir is not the npm that ships next to $node_bin"
+          [ -z "$(find "$npm_dir" ! -type f ! -type d -print -quit)" ] || fail "$npm_dir holds something that is neither a file nor a directory"
+          node_sha256="$(sha256sum "$node_bin" | cut -d " " -f 1)"
+          npm_sha256="$(cd "$npm_dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d " " -f 1)"
+          echo "node $node_bin: sha256 $node_sha256"
+          echo "npm  $npm_dir: sha256 $npm_sha256 (of the sha256sum of every file, sorted by path)"
+          [ "$node_sha256" = "$EXPECTED_NODE_SHA256" ] || fail "the node binary is not the one pinned for $EXPECTED_NODE (sha256 $EXPECTED_NODE_SHA256)"
+          [ "$npm_sha256" = "$EXPECTED_NPM_SHA256" ] || fail "the npm directory is not the one pinned for npm $EXPECTED_NPM (digest $EXPECTED_NPM_SHA256)"
+          [ "$(node --version)" = "$EXPECTED_NODE" ] || fail "Node is $(node --version), and this job is pinned to $EXPECTED_NODE"
+          [ "$(npm --version)" = "$EXPECTED_NPM" ] || fail "npm is $(npm --version), and this job is pinned to $EXPECTED_NPM"
+
+      # A notice in the log, as an annotation and in the job summary: which
+      # files this pull request touches that CODEOWNERS gives to the owner
+      # (it cannot merge without his review: that is the ruleset on main, not
+      # this step), and whether it touches the checker or this workflow, which
+      # are not owned. It is not a check: whatever it finds, it does not fail.
+      - name: Say so if owned files or the checks changed
+        run: node scripts/check-workflows.mjs --changed-since 'HEAD^1'
+
+      # The checker is called by its path, so that what runs here is decided by
+      # this file and the checker, and not also by a script entry in
+      # package.json. No install step: it has no dependencies.
+      - name: Check workflow invariants
+        run: node scripts/check-workflows.mjs
+
+      # The checker again, the lockfile check, and the self-tests of all of them.
+      - name: Check the lockfile and run the self-tests
         run: npm run lint:workflows
 
   zizmor:
@@ -81,12 +128,18 @@ jobs:
       # The read-only workflow token lets zizmor run its online audits too:
       # known-vulnerable actions, and pinned SHAs that do not belong to the
       # named repository or do not match their version comment.
+      #
+      # --no-config: no zizmor.yml is read, wherever it is. --no-ignores: no
+      # ignore comment is honoured. --strict-collection: a file zizmor cannot
+      # parse is an error, not a file it skips. --collect=all: files named in
+      # .gitignore are audited too.
       - name: Run zizmor
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           "$RUNNER_TEMP/zizmor/zizmor" --version
-          "$RUNNER_TEMP/zizmor/zizmor" --pedantic --no-progress .github/
+          "$RUNNER_TEMP/zizmor/zizmor" --pedantic --no-progress --no-config --no-ignores --strict-collection --collect=all .github/
 
   actionlint:
     name: actionlint
@@ -114,7 +167,18 @@ jobs:
           mkdir "$RUNNER_TEMP/actionlint"
           tar -xzf "$archive" -C "$RUNNER_TEMP/actionlint" actionlint
 
+      # -config-file /dev/null: no .github/actionlint.yaml is read. actionlint
+      # checks scripts with shellcheck and says nothing when it cannot find
+      # it, so its absence is an error here. shellcheck obeys directives
+      # written in the script itself and cannot be told not to, so a workflow
+      # that contains one is refused before the tool runs.
       - name: Run actionlint
         run: |
+          set -euo pipefail
           "$RUNNER_TEMP/actionlint/actionlint" -version
-          "$RUNNER_TEMP/actionlint/actionlint"
+          shellcheck --version
+          if grep -rnE '#.*shellcheck[[:space:]]+[a-z-]+=' .github/; then
+            echo "::error::a shellcheck directive in a workflow would switch a check off from inside the pull request"
+            exit 1
+          fi
+          "$RUNNER_TEMP/actionlint/actionlint" -config-file /dev/null -shellcheck "$(command -v shellcheck)"

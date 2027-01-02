@@ -10,6 +10,11 @@
 //   node scripts/release-verify.mjs digest <dir with the packed tarball>
 //       In release.yml, after packing: checks the tarball against the digest in
 //       the tag message (when the owner put one there) and reports its digests.
+//   node scripts/release-verify.mjs toolchain
+//       Prints the content digests of the Node running this and of the npm
+//       beside it, in the form TOOLCHAINS in check-workflows.mjs holds them.
+//       For the toolchain bump in docs/releasing.md; `preflight` compares them
+//       too when it runs on a pinned version.
 //
 // What `tag` requires (docs/releasing.md says what this does and does not
 // protect; it runs from the tagged commit, so it catches mistakes, not an
@@ -30,9 +35,10 @@
 //     twice.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, readFileSync, readdirSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { TOOLCHAINS } from './check-workflows.mjs';
 
 export const REGISTRY = 'https://registry.npmjs.org';
 export const DEFAULT_BRANCH = 'main';
@@ -326,6 +332,66 @@ export async function verifyRelease(options) {
   return { problems, notes, name, version, tag, head };
 }
 
+/**
+ * The content of a Node installation, as the workflows measure it (TOOLCHAIN_SCRIPT
+ * in check-workflows.mjs): the SHA-256 of the `node` binary, and for the npm that
+ * ships beside it the SHA-256 of the list `sha256sum` prints for every file,
+ * sorted by path as bytes.
+ * @param {string} [nodeBinary] Defaults to the Node running this.
+ * @returns {{ node: string, npmDir: string, nodeSha256?: string, npmSha256?: string, files: number, problems: string[] }}
+ */
+export function toolchainDigests(nodeBinary = process.execPath) {
+  /** @type {string[]} */
+  const problems = [];
+  const node = realpathSync(nodeBinary);
+  const npmDir = join(dirname(dirname(node)), 'lib', 'node_modules', 'npm');
+  const sha256 = (/** @type {string | Buffer} */ data) => createHash('sha256').update(data).digest('hex');
+  /** @type {string[]} */
+  const paths = [];
+  /** @param {string} relative */
+  const visit = (relative) => {
+    for (const entry of readdirSync(join(npmDir, relative), { withFileTypes: true })) {
+      const path = `${relative}/${entry.name}`;
+      if (entry.isDirectory()) visit(path);
+      else if (entry.isFile()) paths.push(path);
+      else problems.push(`${join(npmDir, path)} is neither a file nor a directory`);
+      // sha256sum writes such names in an escaped form; no npm file has one.
+      if (/[\\\n\r]/.test(entry.name)) problems.push(`${JSON.stringify(path)} has a backslash or a line break in its name`);
+    }
+  };
+  if (!lstatSync(npmDir, { throwIfNoEntry: false })?.isDirectory()) {
+    problems.push(`there is no npm at ${npmDir}: this Node does not carry the npm it shipped with`);
+    return { node, npmDir, nodeSha256: sha256(readFileSync(node)), files: 0, problems };
+  }
+  visit('.');
+  paths.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  const listing = paths.map((path) => `${sha256(readFileSync(join(npmDir, path)))}  ${path}\n`).join('');
+  return { node, npmDir, nodeSha256: sha256(readFileSync(node)), npmSha256: sha256(listing), files: paths.length, problems };
+}
+
+/**
+ * Whether the Node running this is a pinned toolchain by content. Only a
+ * linux-x64 build of a pinned version can be compared: the digests are of
+ * those binaries.
+ * @param {{ version?: string, platform?: string, arch?: string, digests?: () => ReturnType<typeof toolchainDigests>, npm?: () => string }} [options] For tests.
+ * @returns {{ problems: string[], note: string }}
+ */
+export function toolchainProblems(options = {}) {
+  const version = (options.version ?? process.version).replace(/^v/, '');
+  const where = `${options.platform ?? process.platform}-${options.arch ?? process.arch}`;
+  const pinned = Object.hasOwn(TOOLCHAINS, version) ? TOOLCHAINS[/** @type {keyof typeof TOOLCHAINS} */ (version)] : undefined;
+  if (!pinned || where !== 'linux-x64') {
+    return { problems: [], note: `toolchain: Node ${version} on ${where} is not one of the pinned toolchains (${Object.keys(TOOLCHAINS).join(', ')} on linux-x64), so its content is not compared here. Every release job compares its own before anything runs on it` };
+  }
+  const found = (options.digests ?? toolchainDigests)();
+  const problems = [...found.problems];
+  if (found.nodeSha256 !== pinned.nodeSha256) problems.push(`the node binary at ${found.node} is not the one pinned for ${version}: its SHA-256 is ${found.nodeSha256}, and ${pinned.nodeSha256} is expected (TOOLCHAINS in scripts/check-workflows.mjs)`);
+  if (found.npmSha256 !== pinned.npmSha256) problems.push(`the npm at ${found.npmDir} is not the one pinned for Node ${version} (npm ${pinned.npm}): its digest is ${found.npmSha256}, and ${pinned.npmSha256} is expected`);
+  const npm = (options.npm ?? npmVersion)();
+  if (npm !== pinned.npm) problems.push(`npm is ${npm}, and Node ${version} is pinned with npm ${pinned.npm}`);
+  return { problems, note: `toolchain: Node ${version} and npm ${pinned.npm} are the pinned ones by content (node ${pinned.nodeSha256.slice(0, 12)}..., npm ${pinned.npmSha256.slice(0, 12)}..., ${found.files} files)` };
+}
+
 function npmVersion() {
   const cli = process.env['npm_execpath'];
   const result = cli && /npm-cli\.js$/.test(cli)
@@ -411,9 +477,19 @@ async function main() {
   const cwd = dirname(dirname(fileURLToPath(import.meta.url)));
   const [command, argument, ...extra] = process.argv.slice(2);
   const env = process.env;
-  if (extra.length > 0 || !['tag', 'digest', 'preflight'].includes(command ?? '') || (command === 'digest' && !argument) || (command === 'tag' && argument)) {
-    console.error('usage: release-verify.mjs tag | digest <dir> | preflight [<dir>]');
+  if (extra.length > 0 || !['tag', 'digest', 'preflight', 'toolchain'].includes(command ?? '') || (command === 'digest' && !argument) || ((command === 'tag' || command === 'toolchain') && argument)) {
+    console.error('usage: release-verify.mjs tag | digest <dir> | preflight [<dir>] | toolchain');
     process.exit(2);
+  }
+  if (command === 'toolchain') {
+    const found = toolchainDigests();
+    finish(found.problems, false);
+    console.log(`node ${found.node}\nnpm  ${found.npmDir} (${found.files} files)\n`);
+    console.log(`  '${process.version.replace(/^v/, '')}': {\n    npm: '${npmVersion()}',\n    nodeSha256: '${found.nodeSha256}',\n    npmSha256: '${found.npmSha256}',\n  },`);
+    const compared = toolchainProblems();
+    console.log(`\nrelease-verify: ${compared.note}`);
+    finish(compared.problems, false);
+    return;
   }
   if (command === 'digest') {
     const result = verifyDigest({ cwd, dir: resolve(/** @type {string} */ (argument)), env });
@@ -424,6 +500,12 @@ async function main() {
     return;
   }
   const result = await verifyRelease({ mode: command === 'tag' ? 'tag' : 'preflight', cwd, env });
+  if (command === 'preflight') {
+    // In release.yml the step before this one has compared the content already; on the owner's machine nothing has.
+    const toolchain = toolchainProblems();
+    result.notes.push(toolchain.note);
+    result.problems.push(...toolchain.problems);
+  }
   for (const note of result.notes) console.log(`release-verify: ${note}`);
   finish(result.problems, env['GITHUB_ACTIONS'] === 'true');
   if (command === 'tag') {
