@@ -429,7 +429,8 @@ test('a name the text gives that Object.prototype also has is any other undeclar
         controls.set(first, want = named(text, made));
         // The outcome does not depend on the made-up name itself, and is an answer, not an accident.
         assert.equal(named(text, `${first}zzzzzzzz`).replaceAll(`${first}zzzzzzzz`, made), want, `${where}: the outcome does not depend on the name`);
-        assert.doesNotMatch(want, /^(TypeError|RangeError|ReferenceError|SyntaxError|Error):|NaN|undefined|\[object/, `${where}: ${want}`);
+        assert.doesNotMatch(want, /^(?:TypeError|RangeError|ReferenceError|SyntaxError|Error):/, `${where}: ${want}`);
+        assert.doesNotMatch(want, /NaN|undefined|\[object/, `${where}: ${want}`);
         kinds[want.startsWith('decided') ? 'decided' : 'refused']++;
       }
       return want;
