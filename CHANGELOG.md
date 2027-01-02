@@ -238,6 +238,20 @@ own behaviour (`onHistoryGap: 'report'`).
 - **`MemoryStore.events()` returns copies** (G-34), and so does `plan()`.
   Changing a returned event used to change history, and differently for the
   indexed and the rescanning evaluator.
+- **A stored event is an object with a fixed layout that inherits nothing.**
+  It was an object with no prototype, which V8 keeps as a hash table: reading
+  a field of one cost several times what it costs on an ordinary object, and
+  a rescanning decision reads three for every event in the window. Now the
+  engine's copy and what the Postgres store decodes are instances of one
+  class whose prototype object is empty, frozen and has no prototype itself,
+  so a field an event lacks (`principal`, `resource`, an entity's `tags`) is
+  still undefined whatever `Object.prototype` holds.
+  `Object.getPrototypeOf(event)` is therefore no longer `null`. Measured on
+  one machine: three field reads of each of 100,000 stored events, 84 to 89 ns
+  an event before and 17 to 20 ns after; a ten-rule decision that rescans a
+  key of 100,000 events (`incremental: false`), 214 ms before and 149 ms
+  after, and 113 ms before and 19.5 ms after when every event is turned away
+  at its action. An event also takes about 350 bytes less heap.
 
 - **A refused history-only event now locks its partition key** (G-04). Before,
   it was only `recorded: false` in a return value, and later decisions were

@@ -160,7 +160,12 @@ with `gapError` (the gap could not be recorded), and `engine.gaps()` and
 rejects for it: anything that is not an event is a refusal with a reason.
 
 - **One copy, read once.** Each field of the caller's object is read exactly
-  once, as an own data property, into a detached copy that has no prototype.
+  once, as an own data property, into a detached copy that inherits nothing:
+  its fields are at fixed places (so reading one costs what it costs on any
+  object), and the one object it inherits from is empty, frozen and has no
+  prototype, so a field the copy lacks is undefined whatever
+  `Object.prototype` holds. The Postgres store decodes into the same kind of
+  object.
   Everything after that (the conformance check, the partition key, what is
   stored, what is decided) uses the copy. Changing the object after the call,
   or handing in an object whose properties answer differently each time they
@@ -378,7 +383,7 @@ event holds in V8's heap.
 
 | What | Counted at |
 |---|---|
-| The event itself | 488 bytes |
+| The event itself | 136 bytes |
 | A principal or resource | 40 bytes and its two strings |
 | A string | under 13 characters: 16 bytes and two a character, rounded up to 8; longer: 48 bytes and two a character |
 | A `Long`, decimal, datetime or duration | 64 bytes |
@@ -386,15 +391,15 @@ event holds in V8's heap.
 | An IP address | 88 bytes |
 | A set | 40 bytes, 48 for its array (32 when it is empty) and 8 a member, and the members |
 | A record, and each map of fields | 40 bytes, 72 for the map and 28 for each slot of its table (a power of two, at least 4), and the fields |
-| An entity's data | 184 bytes, and its attributes, parents and tags |
+| An entity's data | 80 bytes, and its attributes, parents and tags |
 
 Text is counted at two bytes a character because JavaScript cannot see
 whether V8 holds a string at one byte a character or two. That is the whole
 of the overestimate: measured with `--expose-gc` over 27 shapes of event,
 counted bytes over heap bytes run from 1.00 (non-Latin text, numbers, empty
 records) to 2.00 (long ASCII text), and a small request of a few fields is
-counted at 1.3 times its heap. Over 19 shapes of store (many keys, indexes,
-gaps, eviction) a store's count runs from 1.00 to 1.55 times its heap. No
+counted at 1.4 times its heap. Over 19 shapes of store (many keys, indexes,
+gaps, eviction) a store's count runs from 1.00 to 1.53 times its heap. No
 shape is counted at less than it holds. `test/heap-accounting.test.ts` makes
 those measurements on every run and fails if any shape is counted at less
 than its heap (beyond 5% for the noise of measuring) or at more than 2.1

@@ -17,7 +17,7 @@ import type { Decision } from './engine.ts';
 import type { HistoryIndex, HistoryIndexer } from './history-index.ts';
 import { DogwoodError } from './lexer.ts';
 import { own } from './own.ts';
-import { arrayBytes, asUnreadable, COST, detach, mapBytes, stringBytes, UnreadableValue } from './snapshot.ts';
+import { arrayBytes, asUnreadable, COST, detach, isStored, mapBytes, storedEntity, storedEvent, stringBytes, UnreadableValue } from './snapshot.ts';
 import type { EntityData, Event } from './trace.ts';
 import type { Value } from './values.ts';
 
@@ -310,24 +310,34 @@ const cloneUid = (u: { type: string; id: string }) => ({ type: detach(u.type), i
  */
 export function cloneEvent(ev: Event): Event {
   try {
-    // The copy has the prototype of what it copies (an engine's snapshot has none), and the same own properties.
+    // The copy is the kind of object it copies (an engine's snapshot is a stored event, which inherits nothing), with the same own properties.
     const like = <T extends object>(o: T): T => (Object.getPrototypeOf(o) === null ? { __proto__: null, ...o } : { ...o });
-    const out = like(ev);
-    out.ns = detach(ev.ns);
-    out.action = detach(ev.action);
-    out.kind = detach(ev.kind);
-    if (ev.principal) out.principal = cloneUid(ev.principal);
-    if (ev.resource) out.resource = cloneUid(ev.resource);
-    out.logged = cloneFields(ev.logged);
-    out.context = cloneFields(ev.context);
-    out.entities = new Map();
+    const entities = new Map<string, EntityData>();
     for (const [id, e] of ev.entities) {
-      const data: EntityData = like(e);
-      data.attrs = cloneFields(e.attrs);
-      data.parents = e.parents.map(cloneUid);
-      if (e.tags) data.tags = cloneFields(e.tags);
-      out.entities.set(detach(id), data);
+      const tags = own(e, 'tags');
+      const attrs = cloneFields(e.attrs), parents = e.parents.map(cloneUid), tagged = tags ? cloneFields(tags) : undefined;
+      let data: EntityData;
+      if (isStored(e)) data = storedEntity(attrs, parents, tagged);
+      else {
+        data = like(e);
+        data.attrs = attrs;
+        data.parents = parents;
+        if (tagged) data.tags = tagged;
+      }
+      entities.set(detach(id), data);
     }
+    const principal = own(ev, 'principal'), resource = own(ev, 'resource');
+    const ns = detach(ev.ns), action = detach(ev.action), kind = detach(ev.kind), logged = cloneFields(ev.logged), context = cloneFields(ev.context);
+    if (isStored(ev)) return storedEvent(ev.ts, ns, action, kind, logged, context, entities, principal ? cloneUid(principal) : undefined, resource ? cloneUid(resource) : undefined);
+    const out = like(ev);
+    out.ns = ns;
+    out.action = action;
+    out.kind = kind;
+    if (principal) out.principal = cloneUid(principal);
+    if (resource) out.resource = cloneUid(resource);
+    out.logged = logged;
+    out.context = context;
+    out.entities = entities;
     return out;
   } catch {
     return structuredClone(ev);

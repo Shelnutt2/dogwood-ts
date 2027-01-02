@@ -23,6 +23,7 @@
  * below): the number every size limit of every store compares.
  */
 import { DogwoodError } from './lexer.ts';
+import { bare } from './own.ts';
 import type { EntityData, EntityUid, Event } from './trace.ts';
 import type { Value } from './values.ts';
 
@@ -102,7 +103,66 @@ export const asUnreadable = (v: unknown): UnreadableValue | null => (v instanceo
 //
 // The constants are V8's object layouts: an object is three words and a word
 // per property, a `Map` a table of 28 bytes an entry at a capacity that is a
-// power of two, an object without a prototype a dictionary.
+// power of two.
+
+/**
+ * What a stored event is: the fields of `Event` at fixed places, on an object
+ * that inherits nothing (`bare`, in own.ts). Every store's copy of an event
+ * is one of these, whether the engine copied it at the boundary or the
+ * Postgres store decoded it. An event without a principal or a resource has
+ * no such property, and reading it gives undefined whatever
+ * `Object.prototype` holds.
+ */
+class StoredEvent {
+  declare ts: number;
+  declare ns: string;
+  declare action: string;
+  declare kind: string;
+  declare logged: Map<string, Value>;
+  declare context: Map<string, Value>;
+  declare entities: Map<string, EntityData>;
+  declare principal?: EntityUid;
+  declare resource?: EntityUid;
+  constructor(ts: number, ns: string, action: string, kind: string, logged: Map<string, Value>, context: Map<string, Value>, entities: Map<string, EntityData>, principal: EntityUid | undefined, resource: EntityUid | undefined) {
+    this.ts = ts;
+    this.ns = ns;
+    this.action = action;
+    this.kind = kind;
+    this.logged = logged;
+    this.context = context;
+    this.entities = entities;
+    if (principal !== undefined) this.principal = principal;
+    if (resource !== undefined) this.resource = resource;
+  }
+}
+bare(StoredEvent);
+/** The data of one entity in a stored event, likewise. */
+class StoredEntity {
+  declare attrs: Map<string, Value>;
+  declare parents: EntityUid[];
+  declare tags?: Map<string, Value>;
+  constructor(attrs: Map<string, Value>, parents: EntityUid[], tags: Map<string, Value> | undefined) {
+    this.attrs = attrs;
+    this.parents = parents;
+    if (tags !== undefined) this.tags = tags;
+  }
+}
+bare(StoredEntity);
+const storedEventPrototype: unknown = StoredEvent.prototype, storedEntityPrototype: unknown = StoredEntity.prototype;
+
+/** A stored event of these parts; none of them is copied. */
+export function storedEvent(ts: number, ns: string, action: string, kind: string, logged: Map<string, Value>, context: Map<string, Value>, entities: Map<string, EntityData>, principal: EntityUid | undefined, resource: EntityUid | undefined): Event {
+  return new StoredEvent(ts, ns, action, kind, logged, context, entities, principal, resource);
+}
+/** A stored event's entity data of these parts; none of them is copied. */
+export function storedEntity(attrs: Map<string, Value>, parents: EntityUid[], tags: Map<string, Value> | undefined): EntityData {
+  return new StoredEntity(attrs, parents, tags);
+}
+/** Whether `o` is an event, or an entity's data, as `storedEvent` and `storedEntity` make them. */
+export function isStored(o: object): boolean {
+  const proto: unknown = getPrototypeOf(o);
+  return proto === storedEventPrototype || proto === storedEntityPrototype;
+}
 
 /** Strings shorter than this are never slices of, or ropes over, other strings (V8's `SlicedString::kMinLength`). */
 const SLICE_MIN = 13;
@@ -131,8 +191,12 @@ export function arrayBytes(n: number): number {
 }
 /** Heap bytes of parts of an event, each without what it refers to. */
 export const COST = {
-  /** The event object (nine properties, no prototype) and its timestamp. `logged`, `context` and `entities` are `mapBytes` more each. */
-  event: 488,
+  /**
+   * The event object (`StoredEvent`: seven fields in the object, 80 bytes), the
+   * two optional ones beside it (40), and a timestamp that is not a small
+   * integer (16). `logged`, `context` and `entities` are `mapBytes` more each.
+   */
+  event: 136,
   /** An entity uid: `{ type, id }`. */
   uid: 40,
   /** `{ k, v }` and a 64-bit `BigInt`: a long, a decimal, a datetime or a duration. */
@@ -147,8 +211,8 @@ export const COST = {
   record: 40,
   /** Unreadable text (`UnreadableValue`), without the text. */
   unreadable: 48,
-  /** An entity's data (up to three properties, no prototype); its maps and its parent list are more. */
-  entity: 184,
+  /** An entity's data (`StoredEntity`: two fields in the object, 40 bytes, and `tags` beside it, 40); its maps and its parent list are more. */
+  entity: 80,
 } as const;
 
 /** Running totals for one event. */
@@ -178,7 +242,8 @@ function prop(o: object, key: string, what: string): unknown {
 function plain(x: unknown, what: string): object {
   if (typeof x !== 'object' || x === null) return refuse(`${what} is not an object`);
   const proto: unknown = getPrototypeOf(x);
-  if (proto !== objectPrototype && proto !== null) return refuse(`${what} is not a plain object`);
+  // A stored event handed back (from `store.events`, say) is plain data too: its prototype is empty and frozen.
+  if (proto !== objectPrototype && proto !== null && proto !== storedEventPrototype && proto !== storedEntityPrototype) return refuse(`${what} is not a plain object`);
   return x;
 }
 /** Call `f` for every entry of a real `Map` (not a subclass's idea of one, not a proxy). */
@@ -290,10 +355,11 @@ function entitiesOf(m: unknown, t: Tally): Map<string, EntityData> {
     const up: EntityUid[] = new Array<EntityUid>(parents.length);
     for (let i = 0; i < parents.length; i++) up[i] = uidOf(parents[i], 'an entity\'s parent', t);
     const tags = prop(o, 'tags', 'an entity');
-    // No prototype: `tags` of an entity that has none is undefined, never inherited.
-    const data: EntityData = { __proto__: null, attrs: fieldsOf(prop(o, 'attrs', 'an entity'), 'an entity\'s attrs', 0, t, true), parents: up } as unknown as EntityData;
-    if (tags !== undefined) { countValue(t); data.tags = fieldsOf(tags, 'an entity\'s tags', 0, t, true); }
-    out.set(key, data);
+    const attrs = fieldsOf(prop(o, 'attrs', 'an entity'), 'an entity\'s attrs', 0, t, true);
+    let tagged: Map<string, Value> | undefined;
+    if (tags !== undefined) { countValue(t); tagged = fieldsOf(tags, 'an entity\'s tags', 0, t, true); }
+    // Nothing inherited: `tags` of an entity that has none is undefined.
+    out.set(key, storedEntity(attrs, up, tagged));
   });
   t.bytes += mapBytes(out.size);
   return out;
@@ -365,21 +431,12 @@ export interface Snapshot {
  */
 export function snapshot(raw: RawEvent, ts: number = raw.ts): Snapshot {
   const t: Tally = { values: raw.tally.values, chars: raw.tally.chars, bytes: raw.tally.bytes };
-  // Every optional field is an own property of an object with no prototype: reading one that is absent reads nothing inherited.
-  const event = {
-    __proto__: null,
-    ts,
-    principal: raw.principal,
-    resource: raw.resource,
-    ns: raw.ns,
-    action: raw.action,
-    kind: raw.kind,
-    // Unreadable text in a logged field refuses the event; in the context or in entity data it is the decision's to refuse.
-    logged: fieldsOf(raw.logged, 'logged', 0, t, false),
-    context: fieldsOf(raw.context, 'context', 0, t, true),
-    entities: entitiesOf(raw.entities, t),
-  } as unknown as Event;
-  return { event, bytes: t.bytes };
+  // Unreadable text in a logged field refuses the event; in the context or in entity data it is the decision's to refuse.
+  const logged = fieldsOf(raw.logged, 'logged', 0, t, false);
+  const context = fieldsOf(raw.context, 'context', 0, t, true);
+  const entities = entitiesOf(raw.entities, t);
+  // An object that inherits nothing: reading an optional field that is absent reads nothing inherited.
+  return { event: storedEvent(ts, raw.ns, raw.action, raw.kind, logged, context, entities, raw.principal, raw.resource), bytes: t.bytes };
 }
 
 /**

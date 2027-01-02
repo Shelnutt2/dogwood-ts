@@ -13,8 +13,8 @@ import { KeyedQueue } from '../src/keyed-queue.ts';
 import { MAX_EXPANSION_NODES } from '../src/macros.ts';
 import { parse } from '../src/parser.ts';
 import { MAX_EVENT_VALUES, UnreadableValue, readEvent, snapshot } from '../src/snapshot.ts';
-import { MAX_GAP_CAUSE_LENGTH, STORE_WIDE, partitionKey } from '../src/store.ts';
-import { approve, approved, base, pay, pinned, randomTrace, rng, schema, threshold, unpinned } from './store-fixtures.ts';
+import { MAX_GAP_CAUSE_LENGTH, STORE_WIDE, cloneEvent, partitionKey } from '../src/store.ts';
+import { approve, approved, base, pay, pinned, plainEvent, randomTrace, rng, schema, threshold, unpinned } from './store-fixtures.ts';
 
 const keyOf = (who: string) => partitionKey([{ k: 'entity', type: 'Ops::Agent', id: who }]);
 /** A policy set where rule 1, a `forbid`, is what stands between a payment and an allow. */
@@ -85,11 +85,37 @@ test('G-02/G-11: what is checked is what is stored and decided, whatever the cal
   assert.equal((stored.logged.get('input') as Extract<Value, { k: 'record' }>).fields.get('invoice'), 'inv1');
   assert.equal(e.process(pay(2, 'a', 1)).decision!.allowed, false, 'the approval of inv1 is still what history holds');
   // The copy has no prototype to inherit from: a polluted Object.prototype cannot give an event a principal.
-  assert.equal(Object.getPrototypeOf(stored), null);
+  // What it does inherit from is empty, frozen and inherits nothing itself; and the event has a fixed layout (read fast), not a hash table.
+  const inherits = Object.getPrototypeOf(stored) as object;
+  assert.equal(Object.getPrototypeOf(inherits), null);
+  assert.deepEqual(Reflect.ownKeys(inherits), []);
+  assert.ok(Object.isFrozen(inherits));
+  assert.throws(() => { (inherits as { principal?: unknown }).principal = 1; }, TypeError);
+  for (const name of ['constructor', 'toString', 'hasOwnProperty', '__proto__', 'tags']) assert.equal((stored as unknown as Record<string, unknown>)[name], undefined, name);
   const anonymous = parseTraceLine('@3 request_context(input: { invoice: "i", amount: 1 }) Ops::Action::"Pay"::request(input: { invoice: "i", amount: 1 }, callerResource: Ops::Gateway::"g", requestId: "r")');
   const proto = Object.prototype as { principal?: unknown };
   proto.principal = { type: 'Ops::Agent', id: 'a' };
-  try { assert.equal(snapshot(readEvent(anonymous)).event.principal, undefined); } finally { delete proto.principal; }
+  (Object.prototype as { tags?: unknown }).tags = new Map([['admin', true]]);
+  try {
+    const copy = snapshot(readEvent(anonymous)).event;
+    assert.equal(copy.principal, undefined);
+    assert.equal('principal' in copy, false);
+    // The same for what the Postgres store reads back, for a copy of either, and for an entity's data.
+    const entities = new Map([['Ops::Agent::"a"', { attrs: new Map(), parents: [] }]]);
+    const withEntity = snapshot(readEvent({ ...anonymous, entities })).event;
+    for (const ev of [copy, withEntity, decodeEvent(encodeEvent(withEntity), 3), cloneEvent(withEntity), cloneEvent(decodeEvent(encodeEvent(copy), 3))]) {
+      assert.equal(ev.principal, undefined);
+      assert.equal('principal' in ev, false);
+      assert.equal(Object.getPrototypeOf(ev), inherits);
+      for (const data of ev.entities.values()) {
+        assert.equal(data.tags, undefined);
+        assert.equal(Object.getPrototypeOf(Object.getPrototypeOf(data)), null);
+        assert.ok(Object.isFrozen(Object.getPrototypeOf(data)));
+      }
+    }
+    // A stored event handed back to the engine is an event like any other.
+    assert.equal(snapshot(readEvent(withEntity)).event.entities.size, 1);
+  } finally { delete proto.principal; delete (Object.prototype as { tags?: unknown }).tags; }
   // Nothing that is not an event gets as far as a store: each is a refusal with a reason, and neither call throws.
   for (const bad of [null, undefined, 7, 'event', [], new Map(), () => 1, Object.create({ kind: 'request' }), { ...pay(5, 'a', 1), logged: {} }, { ...pay(5, 'a', 1), entities: undefined }, { ...pay(5, 'a', 1), kind: 7 }]) {
     for (const o of [e.process(bad as Event), await e.processAsync(bad as Event)]) {
@@ -190,7 +216,7 @@ forbid (principal, action == App::Action::"Write", resource) when temporal { for
   // The stored form keeps it: an event round-trips exactly, and the size estimate counts it.
   const ev = line(0, 'Read', '{ d: 1.50000 }', '{ }', 'entities(App::User::"alice": { score: datetime("yesterday") }) ');
   const back = decodeEvent(encodeEvent(ev), 0);
-  assert.deepStrictEqual({ ...back }, ev);
+  assert.deepStrictEqual(plainEvent(back), ev);
   assert.equal(encodeEvent(back), encodeEvent(ev));
   assert.equal(snapshot(readEvent(ev)).bytes, estimateBytes(ev));
   assert.throws(() => decodeEvent(encodeEvent(ev).replace('"x","decimal"', '"x","float"'), 0), /unreadable text of no known type/);

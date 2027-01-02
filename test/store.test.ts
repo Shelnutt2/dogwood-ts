@@ -11,7 +11,7 @@ import { KeyedQueue } from '../src/keyed-queue.ts';
 import { storeDefinition } from '../src/postgres-store.ts';
 import { canonical, cloneEvent, partitionKey } from '../src/store.ts';
 import { equals } from '../src/values.ts';
-import { approve, approved, base, pay, paid, pinned, policies, randomEvent, randomTrace, randomValue, rng, schema, threshold, unpinned } from './store-fixtures.ts';
+import { approve, approved, base, pay, paid, pinned, plainEvent, policies, randomEvent, randomTrace, randomValue, rng, schema, threshold, unpinned } from './store-fixtures.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -381,21 +381,21 @@ test('events round-trip through the codec exactly', () => {
     const text = encodeEvent(ev);
     assert.match(text, /^[\u0020-\u007e]*$/, 'printable ASCII: storable as Postgres text whatever the strings held');
     const back = decodeEvent(text, ev.ts);
-    // A decoded event has no prototype (a missing principal is missing, whatever Object.prototype holds); its fields are the event's.
-    assert.equal(Object.getPrototypeOf(back), null);
-    assert.deepStrictEqual({ ...back }, ev);
+    // A decoded event inherits nothing (a missing principal is missing, whatever Object.prototype holds); its fields are the event's.
+    assert.equal(Object.getPrototypeOf(Object.getPrototypeOf(back)), null);
+    assert.deepStrictEqual(plainEvent(back), ev);
     // Order is part of "exactly": deepStrictEqual does not look at it for Maps.
     assert.deepStrictEqual([...back.logged.keys()], [...ev.logged.keys()]);
     assert.deepStrictEqual([...back.entities.keys()], [...ev.entities.keys()]);
     assert.equal(encodeEvent(back), text);
   }
   // The trace parser's own events too.
-  for (const ev of randomTrace(rng(4), 200)) assert.deepStrictEqual({ ...decodeEvent(encodeEvent(ev), ev.ts) }, ev);
+  for (const ev of randomTrace(rng(4), 200)) assert.deepStrictEqual(plainEvent(decodeEvent(encodeEvent(ev), ev.ts)), ev);
   // 64-bit integers beyond 2^53, field order with integer-like names, and hostile names.
   const ev = pay(1, 'a', 1);
   ev.logged.set('big', { k: 'record', fields: new Map([['10', { k: 'long', v: 2n ** 63n - 1n }], ['2', { k: 'long', v: -(2n ** 63n) }], ['__proto__', { k: 'decimal', v: 9007199254740993n }]]) });
   const back = decodeEvent(encodeEvent(ev), 1);
-  assert.deepStrictEqual({ ...back }, ev);
+  assert.deepStrictEqual(plainEvent(back), ev);
   const big = back.logged.get('big') as { fields: Map<string, { v: bigint }> };
   assert.deepStrictEqual([...big.fields.keys()], ['10', '2', '__proto__']);
   assert.equal(big.fields.get('10')!.v, 9223372036854775807n);

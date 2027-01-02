@@ -27,14 +27,18 @@ const MiB = 1024 * 1024;
 /** The most the heap may hold over what is counted: 5%. (Measured: 0.02%.) */
 const UNDER = 1.05;
 /**
- * The most that may be counted over what the heap holds. (Measured: 2.00 for one event, 1.55 for a store, and 2.25
+ * The most that may be counted over what the heap holds. (Measured: 2.00 for one event, 1.53 for a store, and 2.25
  * for an event decoded from its Postgres row, whose strings are flat where the boundary's copies are slices.)
  */
 const OVER_EVENT = 2.1, OVER_STORE = 1.75, OVER_DECODED = 2.35;
 
 function measure(flags: string[], args: string[]): Promise<Record<string, unknown>[]> {
   return new Promise((done, failed) => {
-    const child = spawn(process.execPath, [...flags, resolve(here, 'heap-accounting.ts'), ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    // What is measured is the heap a store holds. DOGWOOD_ASSERT_INCREMENTAL would have every decision of the fill made twice, once by
+    // rescanning a key of tens of thousands of events: it is not passed on.
+    const env = { ...process.env };
+    delete env['DOGWOOD_ASSERT_INCREMENTAL'];
+    const child = spawn(process.execPath, [...flags, resolve(here, 'heap-accounting.ts'), ...args], { stdio: ['ignore', 'pipe', 'pipe'], env });
     let text = '', errors = '';
     child.stdout.on('data', (d: Buffer) => { text += d.toString(); });
     child.stderr.on('data', (d: Buffer) => { errors += d.toString(); });

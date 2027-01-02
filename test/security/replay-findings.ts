@@ -310,7 +310,9 @@ forbid (principal, action == App::Action::"Check", resource) when temporal { for
 /** `node <flags> test/heap-accounting.ts <args>`: the lines of JSON it prints. */
 function heapAccounting(flags: string[], args: string[]): Promise<Record<string, unknown>[]> {
   return new Promise((done, failed) => {
-    execFile(process.execPath, [...flags, join(import.meta.dirname, '../heap-accounting.ts'), ...args], { maxBuffer: 1 << 26 }, (err, stdout, stderr) => {
+    const env = { ...process.env };
+    delete env['DOGWOOD_ASSERT_INCREMENTAL'];
+    execFile(process.execPath, [...flags, join(import.meta.dirname, '../heap-accounting.ts'), ...args], { maxBuffer: 1 << 26, env }, (err, stdout, stderr) => {
       if (err) failed(new Error(`${err.message}\n${stderr.slice(-600)}`));
       else done(stdout.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l) as Record<string, unknown>));
     });

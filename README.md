@@ -206,15 +206,15 @@ estimate of what the event holds in the JavaScript heap once it is stored
 numbers at 64 bytes, and text at two bytes a character plus 48. It is
 computed once, when the event is copied at the boundary, and both stores use
 that number, so they refuse the same events. It is not the length of the
-event as text: a request of a few hundred characters counts as about 2,600
+event as text: a request of a few hundred characters counts as about 2,400
 bytes. Measured against the heap over 27 shapes of event and 19 of store
 (`test/heap-accounting.test.ts`), it is never less than the heap holds and at
 most 2.0 times more for an event (text that V8 keeps at one byte a character)
-and 1.55 times for a store.
+and 1.53 times for a store.
 
 Counted this way, the byte limits are what a key and a store reach first. By
-default one partition key holds about 24,000 requests of a few fields
-(64 MiB), and an in-memory store about 200,000 over all its keys (512 MiB).
+default one partition key holds about 27,000 requests of a few fields
+(64 MiB), and an in-memory store about 230,000 over all its keys (512 MiB).
 `historyLimit` and `maxEvents` are reached first only once the byte limits
 are raised.
 

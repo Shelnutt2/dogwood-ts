@@ -302,8 +302,8 @@ Measured on one key of 99,800 events (just under the default
 `historyLimit`), one permit and the rule named, steps for one decision.
 Holding that many needs `maxWindowBytes` raised: sizes are estimates of heap
 ([docs/stores.md](stores.md#what-an-event-is-counted-at)), these events count
-at about 2,760 bytes each, and at the default 64 MiB a key of them is full at
-about 24,300.
+at about 2,400 bytes each, and at the default 64 MiB a key of them is full at
+about 27,900.
 
 | Rule | From the index | Rescanning |
 |---|---:|---:|
@@ -334,8 +334,8 @@ So:
   conditions have such a loop.
 
 Under the default `maxWindowBytes` a key of events of this size stops at
-about 24,300, below each of those three figures (the four rules together
-take about 136,000 steps there): they are reached by a deployment that raises
+about 27,900, below each of those three figures (the four rules together
+take about 156,000 steps there): they are reached by a deployment that raises
 `maxWindowBytes`, which is then also raising what a rescan can cost.
 
 The deny in each case is recorded and reads `policy N: temporal evaluation
@@ -396,9 +396,9 @@ limits (plus the windows of decisions in flight, which exist with or without
 the cache). The indexes are not counted. Measured with small requests (a
 principal, a resource and an input of two fields, like the events of the
 measurements below) and an index for each of two conditions: a cache
-filled to the default `maxBytes` held 47,398 events over 39 keys, each
-counted at 2,753 bytes (its stored text is 387), and took 92 MB of heap, the
-indexes included: 1,938 bytes an event. For events like these the byte bound
+filled to the default `maxBytes` held 54,324 events over 39 keys, each
+counted at 2,401 bytes (its stored text is 387), and took 86 MB of heap, the
+indexes included: 1,580 bytes an event. For events like these the byte bound
 is reached long before `maxEvents`, and the count is above the heap. An
 index can cost more than that for conditions with many distinct keys; size
 `maxBytes` for the memory the process has.
