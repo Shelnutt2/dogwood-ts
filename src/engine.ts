@@ -22,7 +22,7 @@ import { checkDerivation } from './event-schema.ts';
 import { DEFAULT_EVENT_SCHEMA, conforms, parseEventSchema, namedFieldType, parseSchema, resolve, type ActionDecl, type EventDecl, type EventSchema, type FieldSpec, type Pin, type Schema, type Type } from './schema.ts';
 import { hasOwn, member, own, ownCopy } from './own.ts';
 import { readEvent, snapshot, valueAt, type RawEvent } from './snapshot.ts';
-import { DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, MemoryStore, STORE_WIDE, partitionKey, type HistoryGap, type HistoryStore, type HistoryWindow, type PruneResult, type RecordResult, type Retention } from './store.ts';
+import { DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, MemoryStore, STORE_WIDE, gapMatches, partitionKey, type GapFilter, type HistoryGap, type HistoryStore, type HistoryWindow, type PruneResult, type RecordResult, type Retention } from './store.ts';
 import { assertsIncremental } from './internal/assert-incremental.ts';
 import { validationIsOff } from './internal/unvalidated.ts';
 import { Monitor, field, requestEnv } from './temporal.ts';
@@ -168,6 +168,22 @@ export interface Outcome {
    * closed), nothing is denying decisions on `key` on account of it.
    */
   gapError?: { key: string; cause: string; error: string; pending?: true; held?: true };
+  /**
+   * The store-wide gap is why: this refused event opened it or added to it
+   * (`gap.storeWide`, or `gapError.key` is `'*'`), or this decision was
+   * denied because of it. It denies keys that lost nothing, until it is
+   * acknowledged (`acknowledgeGap('*')`, `acknowledgeGaps()`) or ages out:
+   * alert on the first outcome that carries this.
+   */
+  storeWideGap?: true;
+  /**
+   * The event was refused because the store as a whole is full (the
+   * in-memory store's `maxEvents` or `maxBytes`), not because of its key:
+   * every key is being refused until something expires, is pruned, or (when
+   * what fills the store is keys that hold only a gap) is acknowledged.
+   * Alert on the first outcome that carries this.
+   */
+  storeFull?: true;
 }
 
 const OPTION_KEYS = ['policies', 'schema', 'eventSchema', 'macros', 'onPolicyError', 'monotonicTime', 'historyLimit', 'maxEventBytes', 'maxWindowBytes', 'store', 'stepBudget', 'providers',
@@ -544,8 +560,17 @@ export class Engine {
         // The store cannot keep the gap, so this engine does: the loss denies here all the same.
         outcome.gapError = { key: this.held.open(gap.key, gap.cause).key, cause: gap.cause, error: messageOf(e), held: true };
       }
+      const opened = own(outcome, 'gap');
+      if ((opened && own(opened, 'storeWide') === true) || own(outcome, 'gapError')?.key === STORE_WIDE) outcome.storeWideGap = true;
     }
     notifyRefused(this.onRefused, given, outcome);
+    return outcome;
+  }
+
+  /** The outcome of an event the store would not record: what `admit` makes of the store's reason, marked when the store said it is full. */
+  private unrecorded(a: Extract<Admission, { key: string }>, r: Extract<RecordResult, { recorded: false }>): Outcome {
+    const outcome = a.reject(r.reason, own(r, 'nonconforming'));
+    if (own(r, 'storeFull') === true) outcome.storeFull = true;
     return outcome;
   }
 
@@ -573,15 +598,21 @@ export class Engine {
     if (hasOwn(a, 'refused')) return this.refused(ev, a.refused, own(a, 'gap'));
     const gap = (cause: string): GapRequest | undefined => (a.decision ? undefined : { key: a.key, cause, at: a.event.ts });
     try {
+      // Set when the gap the decision is under is the store-wide one.
+      let wide = false;
       const r = answered(this.store.record({
         key: a.key, event: a.event, bytes: a.bytes, owned: true, retention: this.retention,
-        decide: a.decision ? (window, e, open) => this.decide(window, e, open ?? this.heldOver(a.key, e)) : null,
+        decide: a.decision ? (window, e, given) => {
+          const open = given ?? this.heldOver(a.key, e);
+          wide = open !== undefined && own(open, 'storeWide') === true;
+          return this.decide(window, e, open);
+        } : null,
         ...this.indexing(),
       }));
-      if (!r.recorded) return this.refused(ev, a.reject(r.reason, own(r, 'nonconforming')), gap(r.reason));
+      if (!r.recorded) return this.refused(ev, this.unrecorded(a, r), gap(r.reason));
       if (this.held.size > 0) this.held.recorded(a.key, a.event.ts, this.retention);
       const decision = own(r, 'decision');
-      return decision ? { recorded: true, decision } : { recorded: true };
+      return decision ? (wide && this.gapMode === 'deny' ? { recorded: true, decision, storeWideGap: true } : { recorded: true, decision }) : { recorded: true };
     } catch (e) {
       const reason = messageOf(e);
       return this.refused(ev, a.reject(reason), gap(reason));
@@ -620,9 +651,13 @@ export class Engine {
       // Set by `decide` when the verdict has to wait: what reaching it later needs.
       let waiting: { view: View; run: ProviderRun | undefined; pending: Promise<void> | undefined } | undefined;
       const busy = this.queue.busy(a.key);
+      let wide = false;
       const decide = (window: HistoryWindow, event: Event, given?: HistoryGap): Decision => {
         const open = given ?? this.heldOver(a.key, event);
-        if (open && this.gapMode === 'deny') return gapDenial(open);
+        if (open && this.gapMode === 'deny') {
+          wide = own(open, 'storeWide') === true;
+          return gapDenial(open);
+        }
         const full = (): Decision | undefined => {
           const why = this.queue.full(a.key);
           return why === null ? undefined : { allowed: false, rules: [], errors: [why], code: 'queue-full' };
@@ -647,10 +682,10 @@ export class Engine {
         }
       };
       const r = answered(this.store.record({ key: a.key, event: a.event, bytes: a.bytes, owned: true, retention: this.retention, decide: a.decision ? decide : null, ...this.indexing() }));
-      if (!r.recorded) return Promise.resolve(this.refused(ev, a.reject(r.reason, own(r, 'nonconforming')), gap(r.reason)));
+      if (!r.recorded) return Promise.resolve(this.refused(ev, this.unrecorded(a, r), gap(r.reason)));
       if (this.held.size > 0) this.held.recorded(a.key, a.event.ts, this.retention);
       const decided = own(r, 'decision');
-      if (!waiting) return Promise.resolve(decided ? { recorded: true, decision: decided } : { recorded: true });
+      if (!waiting) return Promise.resolve(decided ? (wide ? { recorded: true, decision: decided, storeWideGap: true } : { recorded: true, decision: decided }) : { recorded: true });
       const { view, run, pending } = waiting;
       // The store's index lives on after the store's arrays are gone, and says itself (`indexOf`) whether
       // it still covers this window when the decision is reached.
@@ -882,19 +917,52 @@ export class Engine {
   }
 
   /**
+   * Clear every open gap in one call: the operator's statement, about all of
+   * them at once, that the missing facts do not matter or have been dealt
+   * with. With a `filter`, only the gaps it names (`{ cause }`: those whose
+   * latest cause begins with that text). The store-wide gap and the gaps
+   * this engine holds itself are included. Returns how many were cleared.
+   *
+   * This is also the way back from a store that refused history events on so
+   * many keys that it is full of keys holding only a gap, or that opened its
+   * store-wide gap: afterwards it records and decides again, with no
+   * restart. Everything `acknowledgeGap` warns of applies to every gap this
+   * clears: decisions are then made on history that lacks those events.
+   */
+  acknowledgeGaps(filter?: GapFilter): number {
+    gapMatches(filter, '');
+    let cleared = this.held.acknowledgeAll(filter);
+    const all = member(this.store, 'acknowledgeGaps');
+    if (typeof all === 'function') return cleared + all.call(this.store, filter);
+    // A store that clears one key at a time: each of the gaps it lists.
+    const gaps = member(this.store, 'gaps'), one = member(this.store, 'acknowledgeGap');
+    if (typeof gaps !== 'function' || typeof one !== 'function') return cleared;
+    for (const gap of gaps.call(this.store)) {
+      if (gapMatches(filter, gap.cause) && one.call(this.store, gap.key) !== null) cleared++;
+    }
+    return cleared;
+  }
+
+  /**
    * Tell the in-memory store what time it is (seconds, in the epoch of event
    * timestamps), so that partition keys nobody is writing to drop the events
    * `max_horizon` has expired. A key that is written to prunes itself; call
-   * this periodically for the ones that are not. Every key's clock moves up
-   * to `now`. Does nothing without a `max_horizon`, or for a store that has
-   * no `prune`.
+   * this periodically for the ones that are not. The clock of every key that
+   * has recorded an event moves up to `now`. Removes nothing without a
+   * `max_horizon`, or for a store that has no `prune`.
+   *
+   * The result also says what is left of the gaps: `gaps` (every open gap,
+   * the ones this engine holds itself included) and `gapOnlyKeys` (keys that
+   * hold a gap and no event). Watch them: they grow when history events are
+   * being refused.
    */
   prune(now: number, options?: { dropEmptyKeys?: boolean }): PruneResult {
     const prune = member(this.store, 'prune');
-    const result = typeof prune === 'function' ? prune.call(this.store, now, this.retention, options) : { events: 0, keys: 0 };
+    const result: PruneResult = typeof prune === 'function' ? prune.call(this.store, now, this.retention, options) : { events: 0, keys: 0 };
     // After the store, which refuses a `now` that is not a time: the gaps this engine holds itself age as a store's do.
     this.held.prune(now, this.retention);
-    return result;
+    const gaps = own(result, 'gaps'), gapOnlyKeys = own(result, 'gapOnlyKeys');
+    return { events: result.events, keys: result.keys, gaps: (typeof gaps === 'number' ? gaps : 0) + this.held.size, gapOnlyKeys: typeof gapOnlyKeys === 'number' ? gapOnlyKeys : 0 };
   }
 }
 

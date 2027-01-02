@@ -156,7 +156,7 @@ test('an idempotency key is remembered as long as its event is kept', async () =
   now += 1;
   // Past the horizon, but nothing has written to the key or pruned it: the row is still there, and still the answer.
   assert.equal((await engine.process(pay(0, 'a', 1), { idempotencyKey: 'k' })).replayed, true);
-  assert.deepEqual(await engine.prune(), { events: 1, keys: 0 });
+  assert.deepEqual(await engine.prune(), { events: 1, keys: 0, gaps: 0, gapOnlyKeys: 0 });
   const o: PostgresOutcome = await engine.process(pay(0, 'a', 1), { idempotencyKey: 'k' });
   assert.deepEqual([o.recorded, o.replayed, o.seq], [true, undefined, 2], 'once the event is gone, the name is free: this is a new event');
   assert.equal(await count(`${prefix}events`), 1);

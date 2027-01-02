@@ -96,14 +96,14 @@ test('prune, a dropped key and a new epoch each make a cached window stale', asy
 
   // Another engine prunes the key after its events have expired (max_horizon is 2h). This engine's window still holds them.
   now = 30_000;
-  assert.deepEqual(await other.prune(), { events: 3, keys: 0 });
+  assert.deepEqual(await other.prune(), { events: 3, keys: 0, gaps: 0, gapOnlyKeys: 0 });
   const before = engine.store.cacheStats()!.stale;
   assert.equal(await ask(), true, 'the count starts again: the pruned events are gone');
   assert.equal(engine.store.cacheStats()!.stale, before + 1);
 
   // The key's row is dropped and made again: same key, another row.
   now = 60_000;
-  assert.deepEqual(await other.prune({ dropEmptyKeys: true }), { events: 1, keys: 1 });
+  assert.deepEqual(await other.prune({ dropEmptyKeys: true }), { events: 1, keys: 1, gaps: 0, gapOnlyKeys: 0 });
   assert.deepEqual([await ask(), await ask(), await ask()], [true, true, false]);
   assert.equal((await engine.history(key)).length, 3);
 

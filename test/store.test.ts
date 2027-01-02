@@ -153,7 +153,7 @@ test('eviction follows max_horizon per key, across compactions, and idle keys ar
   assert.equal(a.at(-1)!.ts, 10799);
   assert.ok(a.every((ev, i) => i === 0 || ev.ts === a[i - 1]!.ts + 2));
   // The host says what time it is: the idle key's event has expired, and the others lose what that time expires.
-  assert.deepEqual(e.prune(10800), { events: 2, keys: 0 });
+  assert.deepEqual(e.prune(10800), { events: 2, keys: 0, gaps: 0, gapOnlyKeys: 0 });
   assert.equal(store.keyCount, 2);
   assert.deepEqual(store.events(keyOf('idle')), []);
   assert.equal(store.events(keyOf('a'))[0]!.ts, 3601);
@@ -165,14 +165,14 @@ test('eviction follows max_horizon per key, across compactions, and idle keys ar
   assert.equal(store.events(keyOf('a')).length, 1);
   assert.equal(store.events(keyOf('b')).length, 3601);
   // Forgetting empty keys is a separate request, and forgets their clocks with them.
-  assert.deepEqual(e.prune(2_000_000, { dropEmptyKeys: true }), { events: 3603, keys: 3 });
+  assert.deepEqual(e.prune(2_000_000, { dropEmptyKeys: true }), { events: 3603, keys: 3, gaps: 0, gapOnlyKeys: 0 });
   assert.equal(store.size, 0);
   assert.equal(store.lastTimestampOf(keyOf('a')), undefined);
   // Pruning needs a time, and does nothing without a horizon.
   assert.throws(() => e.prune(NaN), /current time/);
   const forever = new Engine({ ...base, eventSchema: pinned('') });
   forever.process(approved(0, 'a'));
-  assert.deepEqual(forever.prune(1_000_000_000), { events: 0, keys: 0 });
+  assert.deepEqual(forever.prune(1_000_000_000), { events: 0, keys: 0, gaps: 0, gapOnlyKeys: 0 });
   // An event exactly on the horizon is kept; one second older is not.
   const s2 = new MemoryStore();
   const e2 = new Engine({ ...base, store: s2 });
@@ -264,7 +264,7 @@ test('time is monotonic per partition key, and a full key refuses instead of for
   const capped = new MemoryStore({ maxEvents: 3 });
   const c = new Engine({ ...base, store: capped, onHistoryGap: 'report' });
   for (const who of ['a', 'b', 'c']) assert.equal(c.process(approved(0, who)).recorded, true);
-  assert.deepEqual(c.process(approved(1, 'd')), { recorded: false, reason: 'the history store is full (maxEvents: 3 events over all keys)' });
+  assert.deepEqual(c.process(approved(1, 'd')), { recorded: false, reason: 'the history store is full (maxEvents: 3 events over all keys)', storeFull: true });
   assert.equal(c.process(pay(1, 'a', 1)).decision!.allowed, false);
   assert.equal(capped.size, 3);
   // What expires on the writing key makes room.
@@ -273,7 +273,7 @@ test('time is monotonic per partition key, and a full key refuses instead of for
   const byBytes = new Engine({ ...base, store: bytes, onHistoryGap: 'report' });
   assert.equal(byBytes.process(approved(0, 'a')).recorded, true);
   assert.ok(bytes.byteSize > 2500 && bytes.byteSize < 5000, `${bytes.byteSize}`);
-  assert.deepEqual(byBytes.process(approved(1, 'b')), { recorded: false, reason: 'the history store is full (maxBytes: 5000 bytes over all keys)' });
+  assert.deepEqual(byBytes.process(approved(1, 'b')), { recorded: false, reason: 'the history store is full (maxBytes: 5000 bytes over all keys)', storeFull: true });
   for (const bad of [-1, 1.5, NaN, '3']) assert.throws(() => new MemoryStore({ maxEvents: bad as number }), /maxEvents must be/);
   for (const bad of [-1, 1.5, NaN, '3']) assert.throws(() => new Engine({ ...base, historyLimit: bad as number }), /historyLimit must be/);
 

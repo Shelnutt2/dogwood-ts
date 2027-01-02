@@ -138,9 +138,9 @@ test('G-08: an event and a key\'s window are bounded in bytes, and the bound on 
   now += 7201;
   assert.deepEqual((await engine.process(pay(0, 'a', 1))).decision, ALLOW);
   assert.deepEqual(await rows(`SELECT live::text, bytes::text FROM public."${prefix}keys" WHERE key = $1`, [keyOf('a')]), [{ live: '1', bytes: String(size) }]);
-  assert.deepEqual(await engine.prune(), { events: 1, keys: 0 }, 'the one event of b, which nobody wrote to since');
+  assert.deepEqual(await engine.prune(), { events: 1, keys: 0, gaps: 0, gapOnlyKeys: 0 }, 'the one event of b, which nobody wrote to since');
   now += 7201;
-  assert.deepEqual(await engine.prune(), { events: 1, keys: 0 });
+  assert.deepEqual(await engine.prune(), { events: 1, keys: 0, gaps: 0, gapOnlyKeys: 0 });
   assert.deepEqual(await rows(`SELECT live::text, bytes::text FROM public."${prefix}keys" ORDER BY key`), [{ live: '0', bytes: '0' }, { live: '0', bytes: '0' }]);
 
   // The counter is a shortcut, not the authority. With it wrong, the window query itself stops at the bound:
@@ -198,7 +198,7 @@ test('G-14: no option, and no test switch, is read through the prototype chain',
   }
   assert.deepEqual(outcomes.map((o) => [o.recorded, o.decision?.allowed, o.replayed]), [[true, true, undefined], [true, false, undefined]]);
   assert.deepEqual([again.recorded, again.replayed, again.seq], [true, undefined, 3], 'no inherited idempotency key');
-  assert.deepEqual(pruned, { events: 0, keys: 0 });
+  assert.deepEqual(pruned, { events: 0, keys: 0, gaps: 0, gapOnlyKeys: 0 });
   // The key lock was taken and the database clock used, every time.
   assert.equal(spied.log.filter((q) => /pg_advisory_xact_lock/.test(q.text)).length, 3);
   assert.equal(spied.log.filter((q) => /^\s*UPDATE .*SET last_ts = GREATEST\(last_ts, floor\(extract\(epoch FROM clock_timestamp\(\)\)\)::bigint\)/.test(q.text)).length, 3);
@@ -360,7 +360,7 @@ test('G-04: without max_horizon a gap stays until it is acknowledged; \'report\'
   assert.equal(denied.decision!.code, 'history-gap');
   assert.match(denied.decision!.errors[0]!, /denied until the gap is acknowledged \(acknowledgeGap\)$/);
   assert.equal(asked, 0, 'no provider was asked for a decision that a gap denies');
-  assert.deepEqual(await engine.prune(), { events: 0, keys: 0 });
+  assert.deepEqual(await engine.prune(), { events: 0, keys: 0, gaps: 0, gapOnlyKeys: 0 });
   // An engine in 'report' mode on the same store decides as if there were no gap, and opens none.
   const reporting = attach({ ...guarded, onHistoryGap: 'report' }, prefix, { now: () => now });
   assert.deepEqual((await reporting.process(pay(0, 'a', 1))).decision, ALLOW);

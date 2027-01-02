@@ -17,18 +17,17 @@
  *   clears as any gap does (`clearsAt`, in store.ts).
  * - It is this engine's alone: another engine on the same store does not
  *   know of it, and it is gone when the process ends.
- * - At most `MAX_HELD_GAPS` keys, and `MAX_HELD_GAP_CHARS` characters of key
- *   text, are remembered. A loss beyond that is not dropped: it becomes the
- *   store-wide gap (`STORE_WIDE`), which bears on every key that has no gap
- *   of its own, is dated only by `prune(now)`, and clears when that date has
- *   aged out or it is acknowledged.
+ * - At most `MAX_HELD_GAPS` keys are remembered. A loss on one more is not
+ *   dropped: it becomes the store-wide gap (`STORE_WIDE`), which bears on
+ *   every key that has no gap of its own, is dated only by `prune(now)`, and
+ *   clears when that date has aged out or it is acknowledged. It takes that
+ *   many distinct keys, never one event: a key is at most `MAX_KEY_LENGTH`
+ *   characters (`partitionKey`), so the keys need no bound of their own.
  */
-import { MAX_GAP_CAUSE_LENGTH, STORE_WIDE, clearsAt, type HistoryGap, type Retention } from './store.ts';
+import { MAX_GAP_CAUSE_LENGTH, STORE_WIDE, clearsAt, gapMatches, type GapFilter, type HistoryGap, type Retention } from './store.ts';
 
-/** Most partition keys whose gap an engine keeps itself. */
+/** Most partition keys whose gap an engine keeps itself (at most 40 MB of key text, at `MAX_KEY_LENGTH` each). */
 export const MAX_HELD_GAPS = 10_000;
-/** Most characters of key text kept with them. */
-export const MAX_HELD_GAP_CHARS = 8 * 1024 * 1024;
 
 interface Held { cause: string; at: number | undefined; clearsAt: number | undefined; count: number }
 
@@ -43,7 +42,6 @@ function view(key: string, gap: Held): HistoryGap {
 export class HeldGaps {
   /** By partition key; the store-wide gap is under `STORE_WIDE`, which no partition key is. */
   private readonly gaps = new Map<string, Held>();
-  private chars = 0;
 
   /** Keys with a gap held here (the store-wide gap counts as one). */
   get size(): number { return this.gaps.size; }
@@ -55,8 +53,7 @@ export class HeldGaps {
     if (!this.gaps.has(key)) {
       const keys = this.gaps.size - (this.gaps.has(STORE_WIDE) ? 1 : 0);
       // No room to remember which key: the loss becomes every key's.
-      if (key !== STORE_WIDE && (keys >= MAX_HELD_GAPS || this.chars + key.length > MAX_HELD_GAP_CHARS)) under = STORE_WIDE;
-      else if (key !== STORE_WIDE) this.chars += key.length;
+      if (key !== STORE_WIDE && keys >= MAX_HELD_GAPS) under = STORE_WIDE;
     }
     const was = this.gaps.get(under);
     // No date, and one it had is taken away: the next event on the key dates it, no earlier than this loss.
@@ -116,6 +113,17 @@ export class HeldGaps {
     return view(key, gap);
   }
 
+  /** Clear every gap `filter` names (all of them, without one), the store-wide one included. Returns how many. */
+  acknowledgeAll(filter?: GapFilter): number {
+    let cleared = 0;
+    for (const [key, gap] of this.gaps) {
+      if (!gapMatches(filter, gap.cause)) continue;
+      this.drop(key);
+      cleared++;
+    }
+    return cleared;
+  }
+
   /**
    * It is `now`: date every gap that has no date, the store-wide one
    * included, and clear the ones `now` is past. As a store's `prune`, it does
@@ -133,6 +141,6 @@ export class HeldGaps {
   }
 
   private drop(key: string): void {
-    if (this.gaps.delete(key) && key !== STORE_WIDE) this.chars -= key.length;
+    this.gaps.delete(key);
   }
 }

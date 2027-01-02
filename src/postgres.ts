@@ -21,18 +21,18 @@ import { KeyedQueue } from './keyed-queue.ts';
 import { DogwoodError } from './lexer.ts';
 import { hasOwn, own, ownCopy } from './own.ts';
 import { CommitOutcomeUnknownError, DEFAULT_MAX_REPLAY_AGE_SECONDS, GapNotRecordedError, PostgresStore, fingerprintOf, storeDefinition, type MigrateOptions, type PendingGap, type PgPool, type PruneOptions, type PruneResult, type StoredEvent } from './postgres-store.ts';
-import { STORE_WIDE, type HistoryGap } from './store.ts';
+import { STORE_WIDE, type GapFilter, type HistoryGap } from './store.ts';
 import type { Event } from './trace.ts';
 import type { WindowCacheOptions } from './window-cache.ts';
 
-export { CommitOutcomeUnknownError, DEFAULT_MAX_PENDING_GAPS, DEFAULT_MAX_REPLAY_AGE_SECONDS, GapNotRecordedError, MAX_PENDING_GAP_CHARS, MIN_SERVER_VERSION, PostgresStore, SCHEMA_VERSION } from './postgres-store.ts';
+export { CommitOutcomeUnknownError, DEFAULT_MAX_PENDING_GAPS, DEFAULT_MAX_REPLAY_AGE_SECONDS, GapNotRecordedError, MIN_SERVER_VERSION, PostgresStore, SCHEMA_VERSION } from './postgres-store.ts';
 export type { MigrateOptions, PendingGap, PgClient, PgPool, PgResult, PostgresRecordRequest, PostgresRecordResult, PostgresStoreOptions, PruneOptions, PruneResult, StoredEvent } from './postgres-store.ts';
-export { STORE_WIDE } from './store.ts';
+export { MAX_KEY_LENGTH, STORE_WIDE } from './store.ts';
 export type { WindowCacheOptions, WindowCacheStats } from './window-cache.ts';
 export { EVENT_FORMAT, decodeEvent, encodeEvent } from './codec.ts';
 export { KeyedQueue } from './keyed-queue.ts';
 export type { KeyedQueueLimits } from './keyed-queue.ts';
-export type { HistoryGap } from './store.ts';
+export type { GapFilter, HistoryGap } from './store.ts';
 
 /**
  * Engine options for the Postgres engine. `store` is not accepted (the store
@@ -295,9 +295,14 @@ export class PostgresEngine {
     const gap = (cause: string): GapRequest | undefined => (admitted.decision ? undefined : { key: admitted.key, cause, at: undefined });
     try {
       const idempotencyKey = own(options, 'idempotencyKey');
+      // Set when the gap the decision is under is the store-wide one.
+      let wide = false;
       const work = () => this.store.record({
         key: admitted.key, event: admitted.event, bytes: admitted.bytes, owned: true, retention: this.core.retention,
-        decide: admitted.decision ? (window, e, open) => this.core.decide(window, e, open) : null,
+        decide: admitted.decision ? (window, e, open) => {
+          wide = open !== undefined && own(open, 'storeWide') === true;
+          return this.core.decide(window, e, open);
+        } : null,
         policy: this.policy, maxReplayAgeSeconds: this.maxReplayAgeSeconds, denyOnGap: this.core.gapMode === 'deny',
         ...(this.core.indexer ? { indexer: this.core.indexer } : {}),
         ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
@@ -306,6 +311,7 @@ export class PostgresEngine {
       if (!r.recorded) return await this.refused(ev, this.whilePending(admitted.key, admitted.reject(r.reason, own(r, 'nonconforming'))), gap(r.reason));
       const ts = own(r, 'ts'), decision = own(r, 'decision'), ahead = own(r, 'clockAheadSeconds');
       const outcome: PostgresOutcome = { recorded: true, ts, seq: own(r, 'seq'), ...(decision ? { decision } : {}), ...(own(r, 'replayed') ? { replayed: true } : {}) };
+      if (wide && decision && this.core.gapMode === 'deny') outcome.storeWideGap = true;
       if (ahead !== undefined) {
         outcome.clockAheadSeconds = ahead;
         if (ahead > this.skewTolerance && this.onClockSkew && ts !== undefined) {
@@ -338,6 +344,7 @@ export class PostgresEngine {
     const what = wide
       ? `the history store has a store-wide gap that is pending, which covers this partition key: ${lost} (${p.cause}) when this engine had no room to keep another key pending`
       : `the history of this partition key has a gap that is pending: ${lost} (${p.cause})`;
+    if (wide) outcome.storeWideGap = true;
     outcome.decision = {
       allowed: false, rules: [], code: 'history-gap',
       errors: [`${what}; the gap could not be recorded in the database yet (${p.error}), so this engine denies decisions on ${wide ? 'every key' : 'the key'} until it is, and this call could not record it either: ${own(outcome, 'reason') ?? 'refused'}`],
@@ -354,6 +361,8 @@ export class PostgresEngine {
           ? { key: e.key, cause: gap.cause, error: messageOf(e), pending: true }
           : { key: gap.key, cause: gap.cause, error: messageOf(e) };
       }
+      const opened = own(outcome, 'gap');
+      if ((opened && own(opened, 'storeWide') === true) || own(outcome, 'gapError')?.key === STORE_WIDE) outcome.storeWideGap = true;
     }
     notifyRefused(this.core.onRefused, given, outcome);
     return outcome;
@@ -411,6 +420,21 @@ export class PostgresEngine {
    */
   acknowledgeGap(key: string): Promise<HistoryGap | null> {
     return this.store.acknowledgeGap(key, this.core.retention);
+  }
+
+  /**
+   * Clear every open gap in the store with one statement: the operator's
+   * statement, about all of them at once, that the missing facts do not
+   * matter or have been dealt with. With a `filter`, only the gaps it names
+   * (`{ cause }`: those whose latest cause begins with that text). The
+   * store-wide gap is included, and so is what this engine still has
+   * pending. Resolves with how many were cleared; rejects if the database
+   * cannot be reached. Everything `acknowledgeGap` warns of applies to every
+   * gap this clears. Another engine's pending gaps are its own: it writes
+   * them when it can, and they open again.
+   */
+  acknowledgeGaps(filter?: GapFilter): Promise<number> {
+    return this.store.acknowledgeGaps(filter);
   }
 
   /**

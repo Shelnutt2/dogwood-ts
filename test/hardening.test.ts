@@ -383,7 +383,7 @@ test('G-04: a refused history event opens a gap on its key, and decisions on tha
   assert.notEqual(e.gap(keyOf('a')), null);
   // One second later it is gone, and only then may the key be forgotten: a key with an open gap is never dropped.
   assert.equal(e.prune(15300 + 7200, { dropEmptyKeys: true }).keys, 1, 'b, which has no gap');
-  assert.deepEqual(e.prune(15300 + 7201, { dropEmptyKeys: true }), { events: 0, keys: 1 });
+  assert.deepEqual(e.prune(15300 + 7201, { dropEmptyKeys: true }), { events: 0, keys: 1, gaps: 0, gapOnlyKeys: 0 });
   assert.deepEqual(e.gaps(), []);
 
   // An event that had no usable timestamp on a key with no history: the gap is dated by the next event recorded.
@@ -414,7 +414,7 @@ test('G-04: a full key, an oversized event and a failing store open gaps too; a 
   const flaky = new (class extends MemoryStore { override record(r: Parameters<MemoryStore['record']>[0]) { if (broken) throw new Error('disk on fire'); return super.record(r); } })();
   const g = new Engine({ ...base, policies: threshold(100), store: flaky });
   broken = true;
-  assert.deepEqual(g.process(approved(9, 'a')), { recorded: false, reason: 'disk on fire', gap: { key: keyOf('a'), cause: 'disk on fire', at: 9, clearsAt: 7210, count: 1 } });
+  assert.deepEqual(g.process(approved(9, 'a')), { recorded: false, reason: 'disk on fire', gap: { key: keyOf('a'), cause: 'disk on fire', count: 1 } }, 'a key with no clock: the gap has no date yet');
   broken = false;
   assert.equal(g.process(pay(10, 'a', 1)).decision!.code, 'history-gap');
 });
@@ -471,7 +471,7 @@ test('G-04: acknowledgeGap clears a gap, which never clears by itself without ma
   }
   assert.equal((await e.processAsync(pay(2 ** 40, 'a', 1))).decision!.code, 'history-gap');
   assert.equal(asked, 0);
-  assert.deepEqual(e.prune(2 ** 41), { events: 0, keys: 0 });
+  assert.deepEqual(e.prune(2 ** 41), { events: 0, keys: 0, gaps: 1, gapOnlyKeys: 0 });
   assert.equal(e.gaps().length, 1);
   // A gap denial is the engine failing closed: `onPolicyError: 'skip'` does not skip it.
   const skipping = new Engine({ ...options, onPolicyError: 'skip' });
@@ -652,7 +652,7 @@ forbid (principal, action == Ops::Action::"Pay", resource) when temporal { forme
     assert.equal(d.code, undefined);
     assert.equal(e.process(approved(1, 'a')).reason, 'timestamp went backwards');
     assert.equal(e.process(pay(7, 'a', 1)).decision!.code, 'history-gap', 'the gap mode is the default, not the inherited one');
-    assert.deepEqual(e.prune(8), { events: 0, keys: 0 });
+    assert.deepEqual(e.prune(8), { events: 0, keys: 0, gaps: 1, gapOnlyKeys: 0 });
     assert.equal(e.gaps().length, 1, 'dropEmptyKeys was not inherited either');
   } finally {
     for (const k of Object.keys(polluted)) delete proto[k];
@@ -698,29 +698,31 @@ test('G-32: gaps count against the store\'s limit; with no room for a new key th
   assert.ok(store.byteSize <= 40_000, `${store.byteSize}`);
   assert.equal(store.keysHeld, own + 1);
   // The one it had no room for is not forgotten: it is the store-wide gap, which says so.
-  const wide: HistoryGap = { key: STORE_WIDE, cause: 'a history event was refused (the store had no room to keep the reason)', count: 1, at: 20, clearsAt: 7221, storeWide: true };
-  assert.deepEqual(opened.at(-1), wide);
-  assert.deepEqual(e.process(malformed(25, 'another')).gap, { ...wide, count: 2, at: 25, clearsAt: 7226 });
+  const wide: HistoryGap = { key: STORE_WIDE, cause: 'a history event was refused (the store had no room to keep the reason)', count: 1, storeWide: true };
+  assert.deepEqual(opened.at(-1), wide, 'it takes no date from an event: the store has no one clock to hold a timestamp against');
+  assert.deepEqual(e.process(malformed(25, 'another')).gap, { ...wide, count: 2 });
   assert.equal(store.keysHeld, own + 1, 'and it costs nothing more');
   assert.equal(e.gaps().length, own + 1);
-  assert.deepEqual(e.gap(STORE_WIDE), { ...wide, count: 2, at: 25, clearsAt: 7226 });
+  assert.deepEqual(e.gap(STORE_WIDE), { ...wide, count: 2 });
   // A full store refuses every event, so every decision is denied already. When there is room again
-  // (here: thirty gaps acknowledged and their keys dropped), the store-wide gap still stands:
+  // (here: thirty gaps acknowledged; a key that never recorded an event goes with its gap), the store-wide gap still stands:
   for (let i = 0; i < 30; i++) assert.equal(e.acknowledgeGap(keyOf(`p${i}`))!.count, 1);
-  assert.deepEqual(e.prune(30, { dropEmptyKeys: true }), { events: 0, keys: 30 });
+  assert.equal(store.keysHeld, own + 1 - 30);
+  // `prune(now)` says what is left, and dates what had no date: the store-wide gap, and the gaps of keys that have no clock.
+  assert.deepEqual(e.prune(30, { dropEmptyKeys: true }), { events: 0, keys: 0, gaps: own - 30 + 1, gapOnlyKeys: own - 30 });
   // a key the store held when it opened is not under it (the lost event was not that key's: it would have got the gap);
   assert.deepEqual(e.process(pay(31, 'a', 1)).decision, { allowed: true, rules: [0], errors: [] });
   // a key with a gap of its own shows its own;
   assert.equal(e.gap(keyOf('p32'))!.storeWide, undefined);
   // and every other key is under it: one the store never saw, and one it dropped and so can no longer vouch for.
   for (const who of ['never-seen', 'p0']) {
-    assert.deepEqual(e.gap(keyOf(who)), { ...wide, count: 2, at: 25, clearsAt: 7226 });
+    assert.deepEqual(e.gap(keyOf(who)), { ...wide, count: 2, at: 30, clearsAt: 7231 });
     const d = e.process(pay(32, who, 1)).decision!;
     assert.equal(d.code, 'history-gap');
-    assert.match(d.errors[0]!, /^the history store has a store-wide gap, which covers this partition key: 2 history events were refused, the latest at 25 and the store had no room to record on which key/);
+    assert.match(d.errors[0]!, /^the history store has a store-wide gap, which covers this partition key: 2 history events were refused, the latest at 30 and the store had no room to record on which key/);
   }
   // It ends as any gap does: acknowledged, or aged out under `prune(now)`.
-  assert.deepEqual(e.acknowledgeGap(STORE_WIDE), { ...wide, count: 2, at: 25, clearsAt: 7226 });
+  assert.deepEqual(e.acknowledgeGap(STORE_WIDE), { ...wide, count: 2, at: 30, clearsAt: 7231 });
   assert.equal(e.acknowledgeGap(STORE_WIDE), null);
   assert.equal(e.process(pay(33, 'never-seen', 1)).decision!.allowed, true);
 
@@ -730,9 +732,10 @@ test('G-32: gaps count against the store\'s limit; with no room for a new key th
   let n = 0;
   while (f.process(malformed(50, `q${n}`)).gap!.storeWide !== true) n++;
   assert.equal(aged.keysHeld, n);
-  assert.deepEqual(f.prune(50 + 7200, { dropEmptyKeys: true }), { events: 0, keys: 0 }, 'not yet: the lost events could still be in a window');
+  assert.deepEqual(f.prune(50), { events: 0, keys: 0, gaps: n + 1, gapOnlyKeys: n }, 'dated now');
+  assert.deepEqual(f.prune(50 + 7200), { events: 0, keys: 0, gaps: n + 1, gapOnlyKeys: n }, 'not yet: the lost events could still be in a window');
   assert.equal(f.gaps().length, n + 1);
-  assert.deepEqual(f.prune(50 + 7201, { dropEmptyKeys: true }), { events: 0, keys: n });
+  assert.deepEqual(f.prune(50 + 7201), { events: 0, keys: n, gaps: 0, gapOnlyKeys: 0 }, 'the keys that held only a gap go with it, asked or not');
   assert.deepEqual([f.gaps(), aged.keysHeld, aged.byteSize, aged.size], [[], 0, 0, 0]);
 
   // A reason is cut to a bounded length, and a store with room for the gap but not for the reason keeps the gap.
