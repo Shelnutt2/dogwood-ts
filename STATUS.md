@@ -3,7 +3,7 @@
 Maintained by the orchestrator. Every number here was produced by running the
 command next to it; anything not run is listed under "Untested".
 
-Last updated: 2027-01-01, after pull request #14 (build-out in progress).
+Last updated: 2027-01-01, after pull request #15 and the security reviewer's second pass (build-out in progress).
 
 ## Conformance
 
@@ -153,10 +153,10 @@ to confirm or change:
 | D | History store interface, in-memory store, Postgres store | merged (#7) |
 | E | Benchmark suite; incremental evaluation | incremental evaluation, policy index, Postgres window cache and the G-01 fix: merged (#14); benchmark suite and CI performance check: being rebased onto #14 |
 | F | Differential, property and fuzz testing; depth limits | written against the imported prototype; being ported onto `main`, where its campaigns have not run yet |
-| G | Independent security review of CI and engine | review done; fixes merged (#9, #11, #14); the reviewer is re-testing each finding on `main` and reviewing the fixes |
+| G | Independent security review of CI and engine | two passes done; the second found 14 new findings in the fixes (1 high); their fixes are in progress (E, I, J) |
 | H | Audit of every load-time diagnostic of the reference | merged (#13) |
-| I | Fixes for the review's engine, store and package findings | merged (#11) |
-| J | Fixes for the review's CI and release findings | merged (#9) |
+| I | Fixes for the review's engine, store and package findings | first round merged (#11); second round in progress |
+| J | Fixes for the review's CI and release findings | first round merged (#9); second round in progress |
 
 ## Independent security review (workstream G)
 
@@ -215,6 +215,56 @@ attempts failed; no late provider result was accepted.
 Not reviewed: the release workflow has never run; the npm account is not
 visible; the type checker and validator files were not read line by line;
 no real failover, PgBouncer, or PostgreSQL other than 16.
+
+### Second pass, on `main` at `51752e6`
+
+The reviewer re-tested all 25 findings with its own reproducers and then
+attacked the fixes. Its verdicts: 17 fixed, 3 partly fixed (G-01, G-14, G-25),
+3 changed by Seth's decisions (G-05, G-06, G-17), 1 not fixed (G-18, the name
+on npm, which only Seth can reserve), 1 pending (G-23, nesting depth,
+workstream F).
+
+It found 14 new findings, none critical: 1 high, 3 medium, 8 low, 2
+informational. All are open on `main`. The orchestrator reran three
+reproducers (G-26, G-29, G-39); all three reproduce.
+
+| | Severity | Finding | Fix owner |
+|---|---|---|---|
+| G-26 | high | The trace reader (`parseTrace`, `parseTraceLine`) is quadratic in a run of white space: one valid event with 20,000 spaces in a string took 5.5 s (orchestrator's run); the reference takes 0.01 s. It matters only where trace text comes from outside; events passed as objects are not affected. | I |
+| G-27 | medium | Postgres: when a refused history event's gap cannot be written (key lock timeout, pool full), no gap exists and the next request on that key is allowed. | I |
+| G-28 | medium | The in-memory byte limits count 2 to 15 times less than the heap holds, so default options can exhaust the heap; the abort loses all in-memory history. | I |
+| G-29 | medium | `in` against a principal with many parents, and `like`, are undercharged by the step budget: 20,000 scope policies against 15,000 parents took 39 s with no budget error (orchestrator's run). | E |
+| G-30 | low | Three inherited property names (`target`, `indexAt`, `sum`) turn denies into allows if something else in the process has polluted `Object.prototype`. | E |
+| G-31 | low | The Postgres byte limits count encoded text, so the two stores refuse different events. | I |
+| G-32 | low | Gap records are outside every limit and `prune` does not remove them; a gap can be dated before the lost event; with no pins a malformed history event opens no gap. | I |
+| G-33 | low | With `monotonicTime: false` and pins, `previous` and `since` give ALLOW where the reference gives DENY. The default refuses out-of-order events, so this needs the non-default option. | E |
+| G-34 | low | `MemoryStore.events(key)` returns the stored objects; changing one makes the indexed and rescanning evaluators disagree. | I |
+| G-35 | low | zizmor and actionlint can be silenced from a pull request by adding their configuration files or inline ignore comments; nothing checks that a pinned action commit belongs to its repository. | J |
+| G-36 | low | Node and npm in the release jobs are pinned by version, not by content. | J |
+| G-37 | low | The release checklist has Seth `npm login` on the machine where agent sessions run. | J |
+| G-38 | informational | The publish job does not repeat the tip-of-`main` and version checks and can be re-run for 30 days. | J |
+| G-39 | informational | The default step budget of 500,000 denies ordinary role-based sets: 5,000 `principal in` policies with a principal in 100 groups is denied (orchestrator's run). | E |
+
+Costs of decisions already made, as the reviewer measured them (not findings):
+
+- One refused history event locks its key until `max_horizon` passes or the
+  gap is acknowledged; with no `max_horizon` that is until acknowledged. With
+  a schema that has no pins, one oversized response denies every principal.
+- With code-owner review off, a pull request that edits `release.yml` and
+  three lines of `scripts/release-shape.json` adds a step to the job that
+  holds `id-token: write`, with every check green. Only review of the diff
+  stops it.
+
+Held, per the reviewer: incremental against rescanning evaluation, 0
+differences in 7,749,580 decisions over 270,000 generated traces of its own;
+against the reference, 7,530 traces, 0 differences; the window cache under
+ten two-engine scenarios and eight commit-failure points; replay binding; the
+`dist/` stubs unreachable from the installed tarball; 213,000 mutated
+workflow files with no parser difference in the checker.
+
+BRIEF.md "CI security" is unchanged at 34 sub-clauses met, 3 partly met, 0
+unmet; four of the met ones now carry a note that they rest on linters G-35
+can silence.
 
 ## Repository settings applied
 
@@ -296,7 +346,13 @@ Both were rewritten before merge; no alert was dismissed.
    recorded. Opening a gap is stricter but turns a burst of refused requests
    into a lockout of that key. The orchestrator recommends leaving it as it
    is: the refused request was itself denied.
-5. A narrower GitHub credential for agent sessions, so the token that opens
+5. Required code-owner review on `.github/` and `scripts/`, or a separate
+   machine account for agent pull requests. The reviewer showed that without
+   one of them a pull request can add a step to the publishing job with every
+   check green (see the second pass above). The orchestrator recommends the
+   machine account: Seth's review then gates every workflow change, and
+   agent sessions no longer hold an owner token.
+6. A narrower GitHub credential for agent sessions, so the token that opens
    pull requests cannot also push release tags or approve the release
    environment (G-05). The orchestrator has not and will not do either.
 
@@ -337,8 +393,8 @@ ordered checklist (steps A1 to A4, then one section per release).
 - No benchmark suite is committed; 1,000,000 events on a key and every
   Postgres figure are the author's, not rerun by the orchestrator.
 - The differential and fuzz campaigns have not run against `main`.
-- The reviewer has not yet re-tested the fixes; the incremental evaluator,
-  the window cache and history gaps have had no independent review.
+- The fixes for the second-pass findings are not written yet, and nothing
+  has re-tested them.
 - The reference refuses expression nesting deeper than 32; dogwood-ts does not
   apply that limit yet (workstream F).
 - Postgres store: no real failover or network partition, no connection
