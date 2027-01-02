@@ -205,7 +205,7 @@ Against BRIEF.md "CI security", the reviewer found 34 sub-clauses met, 3
 partly met and none unmet. The three: the tag-on-default-branch check runs
 only inside the workflow the tag itself supplies; the environment approval can
 be given by the token agent sessions hold; code-owner review is not required
-(Seth's decision).
+(Seth's decision at the time; since changed, see "The release path" below).
 
 Held under attack, per the reviewer: fork pull requests cannot reach a secret,
 an OIDC token or the release; no allow without a confirmed COMMIT in 96
@@ -239,10 +239,10 @@ reproducers (G-26, G-29, G-39); all three reproduce.
 | G-32 | low | Gap records are outside every limit and `prune` does not remove them; a gap can be dated before the lost event; with no pins a malformed history event opens no gap. | I |
 | G-33 | low | With `monotonicTime: false` and pins, `previous` and `since` give ALLOW where the reference gives DENY. The default refuses out-of-order events, so this needs the non-default option. | E |
 | G-34 | low | `MemoryStore.events(key)` returns the stored objects; changing one makes the indexed and rescanning evaluators disagree. | I |
-| G-35 | low | zizmor and actionlint can be silenced from a pull request by adding their configuration files or inline ignore comments; nothing checks that a pinned action commit belongs to its repository. | J |
-| G-36 | low | Node and npm in the release jobs are pinned by version, not by content. | J |
-| G-37 | low | The release checklist has Seth `npm login` on the machine where agent sessions run. | J |
-| G-38 | informational | The publish job does not repeat the tip-of-`main` and version checks and can be re-run for 30 days. | J |
+| G-35 | low | zizmor and actionlint can be silenced from a pull request by adding their configuration files or inline ignore comments; nothing checks that a pinned action commit belongs to its repository. | J. Fixed by #17, not yet re-tested by the reviewer. |
+| G-36 | low | Node and npm in the release jobs are pinned by version, not by content. | J. Fixed by #17; the check printed the pinned digests on GitHub's runners for Node 24.24.0 and 22.0.0. |
+| G-37 | low | The release checklist has Seth `npm login` on the machine where agent sessions run. | J. Fixed by #17 (documentation). |
+| G-38 | informational | The publish job does not repeat the tip-of-`main` and version checks and can be re-run for 30 days. | J. Fixed by #17, not exercised: no release has run. |
 | G-39 | informational | The default step budget of 500,000 denies ordinary role-based sets: 5,000 `principal in` policies with a principal in 100 groups is denied (orchestrator's run). | E |
 
 Costs of decisions already made, as the reviewer measured them (not findings):
@@ -253,7 +253,8 @@ Costs of decisions already made, as the reviewer measured them (not findings):
 - With code-owner review off, a pull request that edits `release.yml` and
   three lines of `scripts/release-shape.json` adds a step to the job that
   holds `id-token: write`, with every check green. Only review of the diff
-  stops it.
+  stops it. Turning the rule on did not change that for pull requests from
+  the owner's account (see "The release path" below).
 
 Held, per the reviewer: incremental against rescanning evaluation, 0
 differences in 7,749,580 decisions over 270,000 generated traces of its own;
@@ -287,9 +288,44 @@ the command that verifies each one.
 - Environment `npm-publish`: required reviewer `Shelnutt2`, no admin bypass,
   deployable only from `v*` tags.
 
-Not applied, by Seth's decision on 2027-01-01: required code-owner review for
-`.github/`. `CODEOWNERS` is in the repo, so review is requested but not
-required.
+### The release path: what was tried, and what it did not do
+
+Seth asked on 2027-01-01 for `release.yml` to be made safe against a pull
+request that edits it together with its pinned shape. What was done:
+
+- #17 narrowed `CODEOWNERS` to the three files that decide what the publishing
+  job runs (`.github/workflows/release.yml`, `.github/CODEOWNERS`,
+  `scripts/release-shape.json`), added a checker rule that keeps that job free
+  of repository code, and added `npm run check:agent-credential`.
+- After #17 merged the orchestrator turned on `require_code_owner_review` in
+  the `main` ruleset (one value changed; read back; `npm run check:settings`
+  reports 22 groups matching).
+
+**The rule does not stop the case it was turned on for.** The orchestrator
+tested it with pull request #18: one comment line changed in
+`.github/CODEOWNERS`, authored by the owner's account, as every agent pull
+request is. With all 15 checks passed, GitHub reported it mergeable with no
+review required (`mergeStateStatus: CLEAN`, `reviewDecision` empty). It was
+closed without merging. GitHub asks for no code-owner review when the author
+is the code owner, and no approval count is required. The rule binds only a
+pull request with another author: Dependabot today, an agent account later.
+
+So today nothing GitHub enforces stops a holder of the owner's credential,
+an agent session included, from merging a change to `release.yml`. What
+stands in its place:
+
+- The orchestrator does not merge a pull request that touches any of the
+  three files without Seth's go-ahead for that pull request. A procedure, not
+  a control.
+- Releases need a `v*` tag, the environment approval and the npm approval
+  with 2FA. The first two can be given with the credential agent sessions
+  hold; the third cannot.
+- `npm run check:agent-credential` fails, as it should, until agent sessions
+  stop running as the owner.
+
+`docs/repo-settings.md` and the checker's notice, as merged in #17, still say
+such a pull request cannot merge. That is wrong; workstream J is correcting
+them and adding a check for Seth to make in the browser before tagging.
 
 ### Workflow pull requests merged by the orchestrator, for Seth's review
 
@@ -310,6 +346,14 @@ required.
   in `test` (incremental against rescan on the corpora and on a fixed seed)
   and two in `postgres` (the store tests again with the window cache off; the
   corpora through Postgres against the rescan).
+- #17: `release.yml` (a step in each of the three jobs that checks Node and
+  npm by content; a step in `publish` that stages only on the first attempt,
+  from the tip of `main`, above every published version), `ci.yml` (the same
+  toolchain step in three jobs; the reference is fetched before the unit
+  tests, which now fail if any is skipped), `workflow-lint.yml` (the toolchain
+  step, a notice when an owned file changes, linters run with configuration
+  discovery off), `CODEOWNERS` (narrowed to the release path),
+  `dependabot.yml` (a comment). No new action, secret, trigger or permission.
 
 CodeQL also flagged one line each in #11 (`scripts/build.mjs`, a check
 followed by a write) and #13 (a table-cell escaper in the audit renderer).
@@ -318,6 +362,8 @@ Both were rewritten before merge; no alert was dismissed.
 ## Decisions made by Seth
 
 - 2027-01-01: required code-owner review on `.github/` stays off for now.
+  Superseded the same day for the release path: "make the release.yaml safe".
+  The rule is on; see "The release path" above for what it does not do.
 - 2027-01-01: releases use npm staged publishing (a second approval on
   npmjs.com with 2FA). Workstream J is making it the only release path.
 - 2027-01-01: a partition key with a known gap in its history (a refused
@@ -346,15 +392,17 @@ Both were rewritten before merge; no alert was dismissed.
    recorded. Opening a gap is stricter but turns a burst of refused requests
    into a lockout of that key. The orchestrator recommends leaving it as it
    is: the refused request was itself denied.
-5. Required code-owner review on `.github/` and `scripts/`, or a separate
-   machine account for agent pull requests. The reviewer showed that without
-   one of them a pull request can add a step to the publishing job with every
-   check green (see the second pass above). The orchestrator recommends the
-   machine account: Seth's review then gates every workflow change, and
-   agent sessions no longer hold an owner token.
-6. A narrower GitHub credential for agent sessions, so the token that opens
-   pull requests cannot also push release tags or approve the release
-   environment (G-05). The orchestrator has not and will not do either.
+5. **Needed before the first release:** a separate GitHub identity for agent
+   sessions. Required code-owner review is on and was shown not to bind pull
+   requests from the owner's account ("The release path" above), so it
+   protects `release.yml` only once agent pull requests have another author.
+   The checklist is in `docs/repo-settings.md`, "A separate identity for
+   agent sessions": a machine account with 2FA invited as a collaborator, its
+   token used by agent sessions over HTTPS, and Seth's own token and SSH key
+   taken out of agents' reach on this machine. The same step closes G-05:
+   that account cannot create release tags, approve the release environment
+   or change a ruleset. The orchestrator has not done and will not do any of
+   those with the credential it holds.
 
 ## Cannot be done by the orchestrator
 
@@ -402,5 +450,3 @@ ordered checklist (steps A1 to A4, then one section per release).
   detect event rows edited behind the store's back.
 - Entity tags and `null` attributes in supplied entities have no case checked
   against the reference.
-- One unit test is skipped in CI's `npm test` step for want of the reference
-  checkout (it names the reason); the conformance step covers the same cases.
