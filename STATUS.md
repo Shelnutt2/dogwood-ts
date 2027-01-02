@@ -9,7 +9,8 @@ Last updated: 2027-01-01, after pull request #15 and the security reviewer's sec
 
 Reference pin: `dogwood-policy/dogwood` at `51a1647ba86f7d6235d7ec6a8dc417de015abbb6`
 (the pin has not moved). Every row below was rerun by the orchestrator from a
-clean clone, most recently of `cd59b83`, the branch merged as #14, with
+clean clone, most recently of the benchmark branch merged with `main` at
+`6298498` (no `src/` change since; `main` is now `f09cbcc`), with
 `onHistoryGap: 'report'` (see the next section).
 
 `DOGWOOD_REPO=/path/to/dogwood npm run conformance`:
@@ -38,10 +39,27 @@ Checks that need the reference CLI built from source at the pin
 
 | Check | Command | Result |
 |---|---|---|
-| Validator accept or reject, ours against the reference | `node test/validator-parity.ts` | 12,675 policy sets, 0 disagreements; 1 difference in which finding is reported first (`must-reject/1135_array_predicate_arg`) |
+| Validator accept or reject, ours against the reference | `node test/validator-parity.ts` | 12,890 policy sets, 0 disagreements; 1 difference in which finding is reported first (`must-reject/1135_array_predicate_arg`) |
 | Generated policy sets, accept or reject | `node test/validator-gen/run.ts --seed N --cases M` | seed 1 (3,000 cases) and seed 4242 (2,000 cases): 0 disagreements |
-| Fail-closed behaviour on each decision | `node test/reference-differential.ts` | 244 of 249 cases match, 5 differ by design (one wording; two history-gap cases; two timestamps at or beyond 2^53, refused here), 0 unexpected |
+| Fail-closed behaviour on each decision | `node test/reference-differential.ts` | 249 of 254 cases match, 5 differ by design (one wording; two history-gap cases; two timestamps at or beyond 2^53, refused here), 0 unexpected |
 | Provider behaviour beyond the corpus | `node test/provider-differential.ts` | 9 of 10 match, 1 differs by design (see "Decisions for Seth") |
+| Generated policy sets, schemas and traces: every verdict | `npm run differential -- --seed N --cases M --mode gen\|mutate` | seeds 1 (5,000 cases), 777 (3,000), 778 (2,000 mutated corpus cases), 31337 (2,000) and 4711 (1,500): 120,967 decisions compared, 0 verdict disagreements, 0 accept/reject disagreements. Two cases were not compared: the reference did not answer within 20 s (below) |
+
+The differential harness (#20) compares under `onHistoryGap: 'report'` and
+again with every option at its default, where only history-gap denials may
+differ. The author reports a further 50,000 generated cases (504,193
+decisions) with 0 verdict disagreements; those runs are the author's.
+
+**A case the reference does not finish.** Generated case `gen-31337-481`: a
+28-event trace under a policy that nests `previous within` twelve deep. The
+reference CLI did not answer in 9 minutes of CPU (orchestrator's run);
+dogwood-ts gives its 19 decisions at once, and its two evaluators agree. It is
+reported by name by the harness and cannot be compared. Not reported upstream.
+
+Fuzzing (`npm run fuzz`, 60 s over the four parsers, fixed seed, also in CI):
+0 crashes, hangs or super-linear findings in each of the orchestrator's three
+runs. The author reports 300 s per parser, about 1.9 million inputs, 0
+findings.
 
 Provider cases run the corpus's Rhai scripts through a test-only interpreter
 for the Rhai subset they use. It is not Rhai; see `docs/providers.md` for what
@@ -88,43 +106,54 @@ to the key is refused. The reference reports the refusal and carries on.
 
 ## Performance
 
-Since #14 a decision does not rescan its window: temporal conditions are
-compiled to plans over per-key indexes, and the rescanning evaluator stays as
-the oracle. The committed benchmark suite (`bench/`, `docs/performance.md`,
-a CI check) is not merged yet; its agent is rebasing it onto #14.
+A decision does not rescan its window (#14): temporal conditions are compiled
+to plans over per-key indexes, and the rescanning evaluator stays as the
+oracle. The benchmark suite is merged (#22): `bench/`, `npm run bench:quick`,
+`npm run bench`, and `docs/performance.md` with the method, every table and
+the command that produces it.
 
-Measured by the orchestrator on a clean clone of `cd59b83` with
-`node --expose-gc test/incremental/measure.ts --quick`: one run, three
-repeats per row, shared 12-thread machine at load average 5. Milliseconds per
-decision, in memory, one key, four typical rules together (separation of duty,
-rate cap, spend cap, not revoked since granted):
+**Measured by the orchestrator** on a clean clone of the suite merged with
+`main` at `6298498`, shared 12-thread machine at load average 8 to 9,
+`node --expose-gc bench/run.ts --only history-mixed-1M,history-mixed-100k`.
+Milliseconds per decision, in memory, one key, the typical ten-rule set:
 
-| Live events on the key | Indexed p50 | Indexed p99 | Rescan p50 | Rescan p99 |
-|---|---|---|---|---|
-| 100 | 0.025 | 0.055 | 0.248 | 0.745 |
-| 10,000 | 0.029 | 0.056 | 32.0 | 41.3 |
-| 100,000 | 0.032 | 0.052 | 314 | 315 |
+| Events on the key | Indexed p50 | Indexed p99 | Indexed max | Rescan p50 | Decisions (indexed / rescan) |
+|---|---|---|---|---|---|
+| 100,000 | 0.055 | 0.153 | 2.7 | 152.8 | 4,000 / 30 |
+| 1,000,000 | 0.105 | 0.480 | 39.2 | 245.4 | 2,000 / 5 |
 
-Rule sets, 2,000 events on the key:
+Memory: 2,344 bytes of heap per retained event (2.5 GB peak RSS at 1,000,000
+events).
 
-| Rules | Load | Indexed p50 | Indexed p99 | Rescan p50 |
-|---|---|---|---|---|
-| 10 | 5.8 ms | 0.012 | 0.025 | 0.014 |
-| 100 | 21 ms | 0.016 | 0.025 | 1.0 |
-| 1,000 | 129 ms | 0.032 | 0.067 | 8.7 |
-| 5,000 | 603 ms | 0.21 | 0.50 | 71 |
-| 10,000, event schema without a pin | 1.27 s | 0.40 | 1.03 | 80 |
+Postgres, the suite's quick scenarios on the throwaway test cluster (unix
+socket, fsync off: a floor, not a prediction), orchestrator's run:
 
-Many keys (20,000 keys, 10 events each): indexed p50 0.026 ms, p99 0.045 ms.
+| Scenario | Window cache on, p50 / p99 | Cache off, p50 / p99 |
+|---|---|---|
+| One caller, key of 1,000 events | 0.83 / 1.25 | 15.0 / 24.5 |
+| 4 calls in flight over 64 keys | 2.67 / 10.2 | 4.17 / 11.0 |
+| 4 calls in flight, 2 processes | 3.35 / 16.7 | 5.23 / 15.7 |
+| 4 calls in flight on one key | 4.42 / 9.03 | 12.8 / 24.2 |
 
-Not measured by the orchestrator: 1,000,000 events on a key, and anything
-through Postgres. The author of #14 reports p50 0.033 ms at 1,000,000 events
-(p99 0.084, 0.23 and 3.2 ms in three runs on a loaded machine) and, through
-Postgres with the window cache, p50 0.6 to 0.9 ms on one key and p99 8.8 ms
-for 16 concurrent writers over 2,000 keys in one process.
+**The CI performance check** (`bench` job, `npm run bench:ci`) compares eight
+within-run ratios with a recorded baseline, with a tolerance of 3 times; no
+milliseconds are compared. It also fails if the two evaluators disagree on a
+verdict. Orchestrator's runs: exit 0 in 88 s locally; with the indexes
+disabled by fault injection, exit 1 (a key of 10,000 events against one of
+100: 83.6x against a limit of 3.32x). On GitHub's runner it passed first time
+in 1 min 36 s, with size ratios of 0.77x to 1.02x.
+
+**Not rerun by the orchestrator:** the 40-minute full matrix whose results
+are committed (`bench/results/2027-01-02-10a3425-full.md`), measured by the
+author at load 5 to 14. From it: the typical set is flat from 100 to
+1,000,000 events (p50 0.056 to 0.078 ms); 10,000 rules with ten in scope
+decide in p50 0.11 to 0.14 ms; 1,000,000 events stream at about 34,000
+events per second on one thread; eight worker threads give 33,800 decisions
+per second on six cores; and the reference CLI's cost per decision grows
+from 0.33 ms at 100 events to 1,017 ms at 100,000.
 
 Incremental against rescan, run by the orchestrator: every corpus, 0
-differences; generated policies and traces, seed 1 and seed 90210, 50,000
+differences; generated policies and traces, seeds 1 and 90210, 50,000
 decisions each, 0 differences; the corpora through Postgres, 0 differences.
 CI runs the corpus and seed-1 comparisons on every pull request.
 
@@ -138,10 +167,24 @@ to confirm or change:
 
 | Scenario | Proposed target | So far |
 |---|---|---|
-| In-memory store, typical rule set, 1,000,000 events on the key | p50 ≤ 0.2 ms, p99 ≤ 2 ms | author: met at p50; p99 met in 2 of 3 runs; not rerun |
-| In-memory store, 10,000-rule set | p99 ≤ 10 ms; policy load ≤ 2 s | orchestrator: p99 1.0 ms, load 1.27 s without a pin; 5,000 rules with the default schema, p99 0.5 ms, load 0.6 s; 10,000 with a pin is refused as in the reference |
-| Postgres store, local database, concurrent writers on many keys | p99 ≤ 25 ms | author: 8.8 ms with default cache bounds, one process; not rerun |
-| Step budget exhausted (worst case) | deny returned in ≤ 50 ms | not met: author measured 78 to 214 ms at the default budget of 500,000 steps |
+| In-memory store, typical rule set, 1,000,000 events on the key | p50 ≤ 0.2 ms, p99 ≤ 2 ms | met: orchestrator 0.105 / 0.480 ms; author 0.078 / 0.242 ms |
+| Same, aggregation-heavy rule set | same | not met (author): 1.62 / 7.67 ms |
+| In-memory store, 10,000-rule set | p99 ≤ 10 ms; policy load ≤ 2 s | p99 met (author: 0.43 to 2.70 ms). Load met over 50 actions (1.4 to 2.0 s), not over 1,000 actions (12.5 to 16.1 s) |
+| Postgres store, local database, concurrent writers on many keys | p99 ≤ 25 ms | met at 4 calls in flight (orchestrator 10.2 ms; author 7.0 ms); not met at 16 and above (author: 30 ms, 108 ms at 64). Those runs are closed loops at saturation; nothing measures an offered load below it |
+| Step budget exhausted (worst case) | deny returned in ≤ 50 ms | not met (author): 89 to 262 ms |
+
+### Open performance findings
+
+From `docs/performance.md`, "Open", each with its command. All figures are
+the author's.
+
+| Finding | Figure | Owner |
+|---|---|---|
+| A count of distinct values costs what its window holds, though the plan reports it indexed | 100,000-event key: 0.05 ms over a minute, 0.63 ms over an hour, 32.6 ms over a day | E (round 2) |
+| A budget deny takes longer on a longer history | 89 ms at 3,000 events, 242 ms at 30,000 | E (round 2) |
+| The rescanning evaluator reads every event of the key, and a stored event is slow to read since #11 | `incremental: false`, 100,000 events: 8 to 11 ms; ten-rule set 4.3 times its cost before #11 | I and E (round 2) |
+| Policy load time is proportional to rules times actions; half the samples are in the type checker | 10,000 rules: 1.0 s over 10 actions, 16.1 s over 1,000 | not assigned yet |
+| A hot key written from several processes gets nothing from the window cache | 233 events per second against 215 without | not assigned yet |
 
 ## Workstreams
 
@@ -151,12 +194,12 @@ to confirm or change:
 | B | Information providers and provider corpora | merged (#3) |
 | C | Cedar type checking, validator parity, fail-closed checks | merged (#5) |
 | D | History store interface, in-memory store, Postgres store | merged (#7) |
-| E | Benchmark suite; incremental evaluation | incremental evaluation, policy index, Postgres window cache and the G-01 fix: merged (#14); benchmark suite and CI performance check: being rebased onto #14 |
-| F | Differential, property and fuzz testing; depth limits | written against the imported prototype; being ported onto `main`, where its campaigns have not run yet |
+| E | Benchmark suite; incremental evaluation | incremental evaluation, policy index, Postgres window cache and the G-01 fix: merged (#14); benchmark suite and CI performance check: merged (#22); second-round fixes in progress |
+| F | Differential, property and fuzz testing; depth limits | merged (#20) |
 | G | Independent security review of CI and engine | two passes done; the second found 14 new findings in the fixes (1 high); their fixes are in progress (E, I, J) |
 | H | Audit of every load-time diagnostic of the reference | merged (#13) |
 | I | Fixes for the review's engine, store and package findings | first round merged (#11); second round in progress |
-| J | Fixes for the review's CI and release findings | first round merged (#9); second round in progress |
+| J | Fixes for the review's CI and release findings | merged (#9, #17, #21) |
 
 ## Independent security review (workstream G)
 
@@ -178,7 +221,7 @@ with the fixes, after the reviewer has re-tested each one. On `main` today:
   original reproducer at full size: the reviewer measured 466 s ending in
   ALLOW with no budget error; it is now DENY, budget exceeded, in 0.2 s.
   `replay-findings.ts` now replays nineteen reproducers, all fixed.
-- Open: G-23 (nesting-depth limits), with workstream F.
+- G-23 (nesting-depth limits): fixed by #20, not re-tested by the reviewer.
 - Not re-tested by the reviewer yet: everything above.
 - Unchanged: the name on npm (G-18) is unreserved until Seth reserves it, and
   the agent-session credential (G-05) is the same.
@@ -230,7 +273,7 @@ reproducers (G-26, G-29, G-39); all three reproduce.
 
 | | Severity | Finding | Fix owner |
 |---|---|---|---|
-| G-26 | high | The trace reader (`parseTrace`, `parseTraceLine`) is quadratic in a run of white space: one valid event with 20,000 spaces in a string took 5.5 s (orchestrator's run); the reference takes 0.01 s. It matters only where trace text comes from outside; events passed as objects are not affected. | I |
+| G-26 | high | The trace reader (`parseTrace`, `parseTraceLine`) is quadratic in a run of white space: one valid event with 20,000 spaces in a string took 5.5 s (orchestrator's run); the reference takes 0.01 s. It matters only where trace text comes from outside; events passed as objects are not affected. | I. Fixed by #20 (linear scan); the orchestrator reran the reviewer's reproducer; the reviewer has not re-tested. |
 | G-27 | medium | Postgres: when a refused history event's gap cannot be written (key lock timeout, pool full), no gap exists and the next request on that key is allowed. | I |
 | G-28 | medium | The in-memory byte limits count 2 to 15 times less than the heap holds, so default options can exhaust the heap; the abort loses all in-memory history. | I |
 | G-29 | medium | `in` against a principal with many parents, and `like`, are undercharged by the step budget: 20,000 scope policies against 15,000 parents took 39 s with no budget error (orchestrator's run). | E |
@@ -354,6 +397,19 @@ them and adding a check for Seth to make in the browser before tagging.
   step, a notice when an owned file changes, linters run with configuration
   discovery off), `CODEOWNERS` (narrowed to the release path),
   `dependabot.yml` (a comment). No new action, secret, trigger or permission.
+- #20: `ci.yml`, 17 lines: two steps in `test` (the recorded differential
+  with the incremental assertion; 60 s of fuzzing on a fixed seed). No new
+  job, action, permission or secret.
+- #21: `workflow-lint.yml`, a comment only.
+- #22: `ci.yml`, one new job `bench` (`contents: read`; checkout without
+  credentials, the pinned `setup-node`, the toolchain content check,
+  `npm ci --ignore-scripts`, `npm run bench:ci`) and `bench` added to the
+  jobs `CI passed` waits for. No secret, artifact or new action.
+
+CodeQL failed #20 (14 warnings) and #22 (6 warnings), all in test and
+benchmark code: files under a predictable path in the temp directory, a check
+followed by a use, and two escapers. Each was fixed in code by its author
+and verified before merge; no alert was dismissed.
 
 CodeQL also flagged one line each in #11 (`scripts/build.mjs`, a check
 followed by a write) and #13 (a table-cell escaper in the audit renderer).
@@ -431,20 +487,30 @@ ordered checklist (steps A1 to A4, then one section per release).
   declared type is neither a built-in nor an entity type now admits any
   value, as in the reference; this is looser than before.
 - #13: 157 load-time differences from the reference closed
-  (`docs/validator-audit.md`, 688 rows); 12 remain open, all nesting depth.
+  (`docs/validator-audit.md`, 688 rows); 12 remained open, all nesting depth.
+- #20: the nesting-depth limits at the reference's numbers, which closes
+  those 12 rows and review finding G-23.
+- #20: an event whose `input` or `output` is not a record was denied here and
+  allowed by the reference. Fixed.
+- #20: the trace reader was quadratic on a run of white space (G-26, the
+  second pass's high finding). It is a linear scan now: the reviewer's
+  reproducer reads a 78 kB line in 0.00 s, where 39 kB took 5.45 s
+  (orchestrator's runs). The reviewer has not re-tested it.
+- #20: one new by-design difference, `cedar-schema-117`: a chain of 1,450
+  action groups, each named in a scope, is refused here by the hierarchy
+  budget; the reference loads it in 1.4 s.
 
 ## Untested
 
 - The release workflow has never run: the two builds agreeing on a runner,
   the artifact hand-off, the OIDC exchange, provenance, the environment gate
   and staged publishing are unexercised, as is everything on npmjs.com.
-- No benchmark suite is committed; 1,000,000 events on a key and every
-  Postgres figure are the author's, not rerun by the orchestrator.
-- The differential and fuzz campaigns have not run against `main`.
-- The fixes for the second-pass findings are not written yet, and nothing
-  has re-tested them.
-- The reference refuses expression nesting deeper than 32; dogwood-ts does not
-  apply that limit yet (workstream F).
+- The benchmark suite's full matrix has not been rerun by the orchestrator,
+  and no figure was taken on an idle machine, on a durable or remote
+  Postgres, or at an offered load below saturation.
+- The engine and store fixes for the second-pass findings (G-27 to G-34,
+  G-39, and the rest of G-29) are not merged, and the reviewer has re-tested
+  none of the second-pass fixes.
 - Postgres store: no real failover or network partition, no connection
   pooler, no PostgreSQL version other than 16. The window cache does not
   detect event rows edited behind the store's back.
