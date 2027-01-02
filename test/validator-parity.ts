@@ -19,8 +19,9 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { ours, referenceRunner, sameClass, type Case, type Verdict } from './reference-validator.ts';
-import { HAND_WRITTEN } from './validator-cases/index.ts';
-import { RECORDING as HAND_WRITTEN_RECORDING, readRecording, renderRecording } from './validator-recorded.ts';
+import { DIAGNOSTICS, HAND_WRITTEN } from './validator-cases/index.ts';
+import { KNOWN } from './validator-cases/known.ts';
+import { RECORDING as HAND_WRITTEN_RECORDING, readRecording, stable } from './validator-recorded.ts';
 
 const repo = process.env['DOGWOOD_REPO'] ?? process.argv[2];
 if (!repo) throw new Error('set DOGWOOD_REPO to a dogwood checkout');
@@ -137,7 +138,17 @@ for (const corpus of [...new Set(rows.map((r) => r.c.corpus))]) {
 const withProviders = rows.filter((r) => r.c.providers);
 console.log(`\ncases with provider declarations (each given to the reference with --providers): ${withProviders.length}, of which the reference accepts ${withProviders.filter((r) => r.ref.accepted).length} and rejects ${withProviders.filter((r) => !r.ref.accepted).length}`);
 
-const disagreements = rows.filter((r) => r.ref.accepted !== r.us.accepted);
+// A hand-written case under an audit row marked `by design` or `open` (docs/validator-audit.md) differs knowingly.
+const knownRow = (r: Row) => (r.c.corpus === 'hand_written' ? KNOWN[r.c.name] : undefined);
+const differing = rows.filter((r) => r.ref.accepted !== r.us.accepted);
+const known = differing.filter((r) => knownRow(r) !== undefined);
+const byRow = new Map<string, number>();
+for (const r of known) byRow.set(knownRow(r)!, (byRow.get(knownRow(r)!) ?? 0) + 1);
+console.log(`\nknown differences on hand-written cases, by the audit row that explains each: ${known.length}`);
+for (const [row, n] of [...byRow].sort()) console.log(`  ${row} (${DIAGNOSTICS.find((d) => d.id === row)?.status ?? 'NO SUCH ROW'}): ${n}`);
+for (const r of rows) if (knownRow(r) !== undefined && r.ref.accepted === r.us.accepted) { unexplained++; console.log(`  stale: ${r.c.name} is listed under ${knownRow(r)} and no longer differs`); }
+
+const disagreements = differing.filter((r) => knownRow(r) === undefined);
 console.log(`\naccept/reject disagreements: ${disagreements.length}`);
 for (const r of disagreements) {
   const why = EXPLAINED[id(r)]?.verdict;
@@ -197,9 +208,16 @@ else if (opt(RECORD) !== record) { unexplained++; console.log(`${RECORD} does no
 // The recording the test suite compares the hand-written cases with: it must be what the binary answers today.
 const handWritten: Record<string, Verdict> = {};
 for (const r of rows) if (r.c.corpus === 'hand_written') handWritten[r.c.name] = r.ref;
-const stale = renderRecording(handWritten) !== renderRecording(readRecording().cases);
+const recordedCases = readRecording().cases;
+// Compared without the names the reference quotes and the order of its messages, which it does not repeat from run to run.
+const staleCases = [...new Set([...Object.keys(handWritten), ...Object.keys(recordedCases)])].filter((k) => stable(handWritten[k]) !== stable(recordedCases[k]));
+const stale = staleCases.length > 0;
 console.log(`\nrecorded reference verdicts for the ${Object.keys(handWritten).length} hand-written cases (${HAND_WRITTEN_RECORDING}): ${stale ? 'STALE' : 'current'}`);
-if (stale) { unexplained++; console.log('  rerun `node test/validator-recorded.ts --record` with DOGWOOD_BIN set and review the change'); }
+if (stale) {
+  unexplained++;
+  for (const k of staleCases.slice(0, 20)) console.log(`  ${k}\n      recorded: ${JSON.stringify(recordedCases[k])?.slice(0, 400)}\n      today:    ${JSON.stringify(handWritten[k])?.slice(0, 400)}`);
+  console.log(`  ${staleCases.length} cases differ; rerun \`node test/validator-recorded.ts --record\` with DOGWOOD_BIN set and review the change`);
+}
 
 if (process.env['SHOW'] === 'all') for (const r of rows) if (r.c.corpus !== 'cedar_fuzz' && r.c.corpus !== 'hand_written') console.log(`${id(r)}\n${detail(r)}`);
 console.log(`\nvalidator parity: ${rows.length} cases, ${disagreements.length} accept/reject disagreements, ${classDiffs.length} class differences, ${unexplained} unexplained`);

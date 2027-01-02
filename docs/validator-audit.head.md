@@ -58,4 +58,25 @@ PRNG, no dependencies) writes small valid and near-valid policy sets that
 between them use every construct of the reference's policy grammar, temporal
 grammar and event-schema grammar, and `node test/validator-gen/run.ts --seed N
 --cases M` compares the two validators on them, printing the accept rate and
-every disagreement, minimized. GENERATED-RESULTS
+every disagreement, minimized. A third of the
+cases carry one planted fault (a token changed, dropped or doubled, or one of
+the audit's rules broken on purpose), so both verdicts occur in number.
+
+Measured against the reference at the pinned commit, after the fixes of this
+audit: seeds 1 to 8 at 3,000 cases each, 24,000 cases in all. The reference
+accepts between 56.3% and 58.4% of a seed's cases (seed 1: 1,752 of 3,000;
+1,636 of the 1,909 cases with no planted fault, 116 of the 1,091 with one),
+and refuses the others at parsing (745 in seed 1), in the temporal extension
+(227), in Cedar's type checker (174) and in lowering (116). The two
+validators disagree on none of the 24,000, and none crashes this package.
+Before the fixes, the first version of the generator found 185 disagreements
+in 9,500 cases (seeds 1 to 4 at 2,000 cases and seed 5 at 1,500); the rows
+marked `fixed` below closed them.
+
+`test/fixtures/validator-gen-reference.json` records the reference's verdicts
+for seed 1 at 3,000 cases, and `test/validator-gen.test.ts` compares this
+package with it on every `npm test`, so the check does not need the reference
+binary. What the generator does not do: it does not aim at the numeric limits
+(the rows of the stage `limits` do), it writes no provider declarations, and
+its policies are small, so it says nothing about rules that need a large
+input to reach.

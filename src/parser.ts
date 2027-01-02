@@ -39,7 +39,9 @@ function lookRef(c: Cursor): 'entity' | 'predicate' | null {
 // ---------------------------------------------------------------- Cedar expressions
 
 function expr(c: Cursor): Expr {
-  if (c.eat('if')) {
+  // `if::F(...)` and `if::T::"x"` are names: nothing that starts with `::` is a condition.
+  if (c.is('if') && !c.is('::', 1)) {
+    c.next();
     const cond = expr(c); c.expect('then');
     const a = expr(c); c.expect('else');
     return { t: 'if', c: cond, a, b: expr(c) };
@@ -57,6 +59,7 @@ function rel(c: Cursor): Expr {
   const l = add(c);
   if (c.eat('has')) {
     if (c.peek().k === 'string') return { t: 'has', e: l, path: [str(c)] };
+    if (c.is('true') || c.is('false')) c.fail('invalid right-hand side of `has`: expected an attribute name, a dotted path such as `a.b`, or a quoted name (quote a name that is `true` or `false`)');
     const path = [c.ident()];
     while (c.eat('.')) path.push(c.ident());
     return { t: 'has', e: l, path };
@@ -93,16 +96,23 @@ function mult(c: Cursor): Expr {
   return l;
 }
 function unary(c: Cursor): Expr {
-  if (c.eat('!')) return { t: 'not', e: unary(c) };
-  if (c.eat('-')) {
-    if (c.peek().k === 'int') return member(c, { t: 'lit', v: long(intLit(c, true)) });
-    return { t: 'neg', e: unary(c) };
-  }
-  return member(c, primary(c));
+  // A run of `!` or a run of `-`, never a mix (`!-x` needs parentheses), then one operand.
+  const sign = c.is('!') ? '!' : c.is('-') ? '-' : null;
+  if (!sign) return member(c, primary(c));
+  let n = 0;
+  while (c.eat(sign)) n++;
+  let e: Expr;
+  // The innermost `-` folds into a number only when the number is the whole operand:
+  // `-5.x` is `-(5.x)`, so `-9223372036854775808.x` is out of range.
+  if (sign === '-' && c.peek().k === 'int' && !c.is('.', 1) && !c.is('[', 1) && !c.is('(', 1)) { e = { t: 'lit', v: long(intLit(c, true)) }; n--; }
+  else e = member(c, primary(c));
+  for (; n > 0; n--) e = sign === '!' ? { t: 'not', e } : { t: 'neg', e };
+  return e;
 }
 function args(c: Cursor): Expr[] {
   const out: Expr[] = [];
   c.expect('(');
+  if (c.is(',') && c.is(')', 1)) c.next();
   while (!c.eat(')')) { out.push(expr(c)); if (!c.is(')')) c.expect(','); }
   return out;
 }
@@ -112,7 +122,10 @@ function member(c: Cursor, e: Expr): Expr {
       const name = c.ident();
       e = c.is('(') ? { t: 'method', e, name, args: args(c) } : { t: 'attr', e, name };
     } else if (c.eat('[')) {
+      let parens = 0;
+      while (c.eat('(')) parens++;
       e = { t: 'attr', e, name: str(c) };
+      for (; parens > 0; parens--) c.expect(')');
       c.expect(']');
     } else return e;
   }
@@ -125,12 +138,16 @@ function primary(c: Cursor): Expr {
   if (c.eat('(')) { const e = expr(c); c.expect(')'); return e; }
   if (c.eat('[')) {
     const items: Expr[] = [];
+    if (c.is(',') && c.is(']', 1)) c.next();
     while (!c.eat(']')) { items.push(expr(c)); if (!c.is(']')) c.expect(','); }
     return { t: 'set', items };
   }
   if (c.eat('{')) {
     const fields: [string, Expr][] = [];
+    if (c.is(',') && c.is('}', 1)) c.next();
     while (!c.eat('}')) {
+      // A key is a name or a string; `true` and `false` are literals, not names.
+      if ((c.peek().k !== 'string' && c.peek().k !== 'ident') || c.is('true') || c.is('false')) c.fail('record keys must be identifiers or string literals');
       const k = c.peek().k === 'string' ? str(c) : c.ident();
       c.expect(':');
       if (fields.some(([n]) => n === k)) c.fail(`duplicate record key ${k}`);
@@ -147,11 +164,14 @@ function primary(c: Cursor): Expr {
     return { t: 'temporal', cond: body };
   }
   if (t.v === 'true' || t.v === 'false') { c.next(); return { t: 'lit', v: t.v === 'true' }; }
-  if (t.v === 'principal' || t.v === 'action' || t.v === 'resource' || t.v === 'context') {
+  // Followed by `::` or `(` these four are ordinary names (an entity type, a provider namespace, a macro).
+  if ((t.v === 'principal' || t.v === 'action' || t.v === 'resource' || t.v === 'context') && !c.is('::', 1) && !c.is('(', 1)) {
     c.next();
     return { t: 'var', name: t.v };
   }
   if (lookRef(c)) { const r = entityRef(c); return { t: 'lit', v: entity(r.type, r.id) }; }
+  // `if` is a name only as the first segment of a qualified one; a macro named `if` cannot be called.
+  if (t.v === 'if' && !c.is('::', 1)) c.fail(`unknown name 'if'`);
   const parts = [c.ident()];
   while (c.eat('::')) parts.push(c.ident());
   if (!c.is('(')) c.fail(`unknown name '${parts.join('::')}'`);
@@ -172,6 +192,13 @@ function primary(c: Cursor): Expr {
 
 // ---------------------------------------------------------------- temporal
 
+/**
+ * Names that never call a macro: followed by `(` they are the built-in form,
+ * or nothing (`reserved_call_name` in the reference's temporal grammar, the
+ * same list as its `RESERVED_MACRO_NAMES`).
+ */
+export const RESERVED_CALL_NAMES: ReadonlySet<string> = new Set(['decimal', 'datetime', 'duration', 'ip', 'let', 'in', 'where', 'formerly', 'for', 'sum', 'count', 'tp', 'previous', 'since', 'true', 'false']);
+
 export function condition(c: Cursor): Cond {
   let l = sinceExpr(c);
   while (c.eat('&&')) l = { c: 'and', l, r: sinceExpr(c) };
@@ -185,7 +212,7 @@ function sinceExpr(c: Cursor): Cond {
   const left = negated(c);
   if (!c.eat('since')) return left;
   const w = within(c);
-  return { c: 'since', left, w, right: atom(c) };
+  return { c: 'since', left, w, right: operand(c) };
 }
 function within(c: Cursor): Window {
   c.expect('within');
@@ -195,6 +222,12 @@ function within(c: Cursor): Window {
 function interval(c: Cursor): { seconds: number } {
   if (c.peek().k !== 'int') c.fail('expected an interval such as 1h');
   const n = Number(c.next().v);
+  // The unit is one letter and needs no word boundary after it (`1hApp::…` is `1h`, then `App::…`):
+  // split it off the identifier it was read with.
+  const u = c.peek();
+  if (u.k === 'ident' && u.v.length > 1 && Object.hasOwn(UNITS, u.v[0]!)) {
+    c.toks.splice(c.i, 1, { k: 'ident', v: u.v[0]!, pos: u.pos }, ...lex(u.v.slice(1)).slice(0, -1).map((x) => ({ ...x, pos: x.pos + u.pos + 1 })));
+  }
   const unit = c.ident();
   const mult = UNITS[unit];
   if (!mult || !Number.isSafeInteger(n * mult)) c.fail('bad time interval');
@@ -233,30 +266,118 @@ function comparison(c: Cursor): Cond {
   return { c: 'cmp', op, l, r: arith(c) };
 }
 
+/**
+ * Where a failure was met, as a token index, when that is not where the
+ * cursor stands: an alternative that fails is rewound before its failure is
+ * reported.
+ */
+const failedAt = new WeakMap<DogwoodError, number>();
+/** The failure that read the most input: the one to report when no alternative parses. */
+interface Farthest { e?: DogwoodError; at: number }
+/** `attempt`, keeping the failure in `far` if it got at least as far as the ones before it (the later alternative is the more specific one). */
+function alternative<T>(c: Cursor, far: Farthest, f: () => T): T | null {
+  const save = c.i;
+  try { return f(); } catch (e) {
+    if (!(e instanceof DogwoodError)) throw e;
+    const at = failedAt.get(e) ?? c.i;
+    if (!far.e || at >= far.at) { far.e = e; far.at = at; }
+    c.i = save;
+    return null;
+  }
+}
+function noAlternative(c: Cursor, far: Farthest, what: string): never {
+  if (!far.e || far.at <= c.i) c.fail(what);
+  // The reference's hint, on its condition: the failure is at the token after a word `let`.
+  const before = c.toks[far.at - 1];
+  if (before?.k === 'ident' && before.v === 'let') {
+    c.i = far.at;
+    c.fail('`let` is not recognized; to bind an aggregation result, use `exists (var: Type). ((count/sum …) == var && …)`');
+  }
+  failedAt.set(far.e, far.at);
+  throw far.e;
+}
+/**
+ * A construct is read again when an alternative fails after it, and nested
+ * ones would be read a number of times exponential in their depth: each is
+ * remembered by its first token, with the number of tokens it took.
+ */
+type Memo<T> = WeakMap<object, { v: T; len: number } | DogwoodError>;
+function remembered<T>(c: Cursor, memo: Memo<T>, f: () => T): T {
+  const start = c.i;
+  const key = c.peek();
+  const hit = memo.get(key);
+  if (hit instanceof DogwoodError) throw hit;
+  if (hit) { c.i = start + hit.len; return hit.v; }
+  try {
+    const v = f();
+    memo.set(key, { v, len: c.i - start });
+    return v;
+  } catch (e) {
+    if (e instanceof DogwoodError) { if (!failedAt.has(e)) failedAt.set(e, c.i); memo.set(key, e); }
+    throw e;
+  }
+}
+function tpOp(c: Cursor): Cond {
+  c.next(); c.next();
+  const v = slot(c);
+  c.expect(')');
+  return { c: 'tp', v };
+}
+function call(c: Cursor): Cond {
+  const name = c.ident();
+  return { c: 'call', name, args: macroArgs(c) };
+}
+/**
+ * A conjunct: the alternatives of the reference grammar's `conjunct`, in its
+ * order (comparison, parenthesized, `formerly`/`previous`, `exists`, `tp`,
+ * call, predicate or parameter). A keyword is one only where its construct
+ * parses: `formerly == 1` compares a variable, `exists(1h)` calls a macro and
+ * `formerly::Action::"a"::k{}` is a predicate.
+ */
 function atom(c: Cursor): Cond {
   const t = c.peek();
-  if (t.k === 'ident') {
-    if (c.eat('formerly')) { const w = within(c); return { c: 'formerly', w, body: atom(c) }; }
-    if (c.eat('previous')) { const w = within(c); return { c: 'previous', w, body: atom(c) }; }
-    if (c.eat('exists')) {
-      const v = binder(c);
-      c.expect('.');
-      return { c: 'exists', v, body: condition(c) };
-    }
-    if (c.is('tp') && c.is('(', 1)) {
-      c.next(); c.next();
-      const v = slot(c);
-      c.expect(')');
-      return { c: 'tp', v };
-    }
-    if (lookRef(c) === 'predicate') return refinements(c, predicate(c));
-  }
-  const cmp = attempt(c, () => comparison(c));
+  const far: Farthest = { at: c.i };
+  const cmp = alternative(c, far, (): Cond => {
+    const l = arith(c);
+    const op = CMP.find((o) => c.eat(o));
+    if (op) return { c: 'cmp', op, l, r: arith(c) };
+    // Not a comparison, and the same tokens are the call alternative (nothing before it in the order starts with a callable name and `(`).
+    if (l.t === 'aggcall' && t.k === 'ident') return { c: 'call', name: l.name, args: l.args };
+    return c.fail('expected a comparison operator');
+  });
   if (cmp) return cmp;
   if (c.eat('(')) { const inner = condition(c); c.expect(')'); return inner; }
+  if (t.k === 'ident') {
+    let r: Cond | null = null;
+    if (t.v === 'formerly') r = alternative(c, far, () => { c.next(); const w = within(c); return { c: 'formerly', w, body: operand(c) }; });
+    else if (t.v === 'previous') r = alternative(c, far, () => { c.next(); const w = within(c); return { c: 'previous', w, body: operand(c) }; });
+    else if (t.v === 'exists') r = alternative(c, far, () => { c.next(); const v = binder(c); c.expect('.'); return { c: 'exists', v, body: condition(c) }; });
+    else if (t.v === 'tp' && c.is('(', 1)) r = alternative(c, far, () => tpOp(c));
+    if (r) return r;
+    if (c.is('(', 1) && !RESERVED_CALL_NAMES.has(t.v)) r = alternative(c, far, () => call(c));
+    if (r) return r;
+    if (lookRef(c) === 'predicate') return refinements(c, predicate(c));
+  }
   if (t.k === 'param') { c.next(); return refinements(c, { c: 'sigil', name: t.v }); }
-  if (t.k === 'ident' && c.is('(', 1)) { const name = c.ident(); return { c: 'call', name, args: macroArgs(c) }; }
-  return c.fail('expected a temporal condition');
+  return noAlternative(c, far, 'expected a temporal condition');
+}
+/**
+ * What `formerly`, `previous` and `since` apply to: the reference grammar's
+ * `atom` (parenthesized condition, `tp`, call, predicate or parameter,
+ * comparison, in that order). Another temporal operator, an `exists` or a
+ * negation must be parenthesized.
+ */
+function operand(c: Cursor): Cond {
+  const t = c.peek();
+  const far: Farthest = { at: c.i };
+  let r: Cond | null = null;
+  if (c.is('(')) r = alternative(c, far, () => { c.next(); const inner = condition(c); c.expect(')'); return inner; });
+  else if (t.k === 'ident' && t.v === 'tp' && c.is('(', 1)) r = alternative(c, far, () => tpOp(c));
+  else if (t.k === 'ident' && c.is('(', 1) && !RESERVED_CALL_NAMES.has(t.v)) r = alternative(c, far, () => call(c));
+  if (r) return r;
+  if (t.k === 'ident' && lookRef(c) === 'predicate') return refinements(c, predicate(c));
+  if (t.k === 'param') { c.next(); return refinements(c, { c: 'sigil', name: t.v }); }
+  return alternative(c, far, () => comparison(c)) ?? noAlternative(c, far, 'expected a temporal condition');
 }
 function refinements(c: Cursor, base: Cond): Cond {
   while (c.is('{')) base = { c: 'refine', base, args: namedArgs(c) };
@@ -276,24 +397,32 @@ function namedArgs(c: Cursor): NamedArg[] {
     while (c.eat('.')) path.push(c.ident());
     c.expect(':');
     out.push({ path, value: term(c) });
-    if (!c.is('}')) c.expect(',');
+    // No trailing comma, here or in the two lists below.
+    if (!c.is('}')) { c.expect(','); if (c.is('}')) c.fail('expected a name'); }
   }
   return out;
 }
+const argsMemo: Memo<MacroArg[]> = new WeakMap();
+const termMemo: Memo<Term> = new WeakMap();
 function macroArgs(c: Cursor): MacroArg[] {
+  return remembered(c, argsMemo, () => macroArgsOnce(c));
+}
+function macroArgsOnce(c: Cursor): MacroArg[] {
   const out: MacroArg[] = [];
   c.expect('(');
   const ends = () => c.is(',') || c.is(')');
   while (!c.eat(')')) {
     if (c.peek().k === 'int' && c.peek(1).k === 'ident' && c.peek(1).v in UNITS) out.push({ window: interval(c) });
     else {
-      const cond = attempt(c, () => { const x = condition(c); if (!ends()) c.fail('not a condition'); return x; });
+      const far: Farthest = { at: c.i };
+      const cond = alternative(c, far, () => { const x = condition(c); if (!ends()) c.fail(`expected ',' or ')'`); return x; });
       // `?x` is ambiguous until expansion: keep it as both.
       if (cond?.c === 'sigil') out.push({ cond, term: { t: 'param', name: cond.name }, window: { param: cond.name } });
       else if (cond?.c === 'call') out.push({ cond, term: { t: 'aggcall', name: cond.name, args: cond.args } });
-      else out.push(cond ? { cond } : { term: term(c) });
+      else if (cond) out.push({ cond });
+      else out.push({ term: alternative(c, far, () => { const x = term(c); if (!ends()) c.fail(`expected ',' or ')'`); return x; }) ?? noAlternative(c, far, 'expected a term') });
     }
-    if (!c.is(')')) c.expect(',');
+    if (!c.is(')')) { c.expect(','); if (c.is(')')) c.fail('expected an argument'); }
   }
   return out;
 }
@@ -318,22 +447,34 @@ function forBinders(c: Cursor): Binder[] {
 }
 export function term(c: Cursor): Term {
   const t = c.peek();
+  // Only a term with terms or conditions inside it is worth remembering.
+  if (t.k === 'punct' ? t.v === '(' || t.v === '[' : t.k === 'ident' && (t.v === 'count' || t.v === 'sum')) return remembered(c, termMemo, () => termOnce(c));
+  return termOnce(c);
+}
+function termOnce(c: Cursor): Term {
+  const t = c.peek();
   if (t.k === 'int') return { t: 'lit', v: long(intLit(c, false)) };
   if (t.k === 'string') return { t: 'lit', v: str(c) };
   if (t.k === 'param') { c.next(); return { t: 'param', name: t.v }; }
   if (t.k === 'binder') { c.next(); return { t: 'binderref', name: t.v }; }
-  if (c.eat('-')) {
-    if (c.peek().k !== 'int') c.fail('expected an integer');
+  if (c.is('-')) {
+    // The sign is part of the integer: nothing, not even a comment, separates it from the digits.
+    if (c.peek(1).k !== 'int' || c.peek(1).pos !== t.pos + 1) c.fail('expected a term');
+    c.next();
     return { t: 'lit', v: long(intLit(c, true)) };
   }
   if (c.eat('*')) return { t: 'wild' };
   if (c.eat('(')) { const inner = arith(c); c.expect(')'); return inner; }
   if (c.eat('[')) {
     const items: Term[] = [];
-    while (!c.eat(']')) { items.push(term(c)); if (!c.is(']')) c.expect(','); }
+    while (!c.eat(']')) { items.push(term(c)); if (!c.is(']')) { c.expect(','); if (c.is(']')) c.fail('expected a term'); } }
     return { t: 'array', items };
   }
   if (t.k !== 'ident') c.fail('expected a term');
+  // The grammar's order: an entity literal first, whatever its first name is (a namespace may be called `principal`).
+  if (lookRef(c) === 'entity') { const r = entityRef(c); return { t: 'lit', v: entity(r.type, r.id) }; }
+  // A name followed by `(` calls a macro, whatever the name, unless it is reserved: then it is a built-in form below, or a variable.
+  if (c.is('(', 1) && !RESERVED_CALL_NAMES.has(t.v)) { const name = c.ident(); return { t: 'aggcall', name, args: macroArgs(c) }; }
   if (t.v === '_') { c.next(); return { t: 'wild' }; }
   if (t.v === 'true' || t.v === 'false') { c.next(); return { t: 'lit', v: t.v === 'true' }; }
   if (t.v === 'count' && c.is('for', 1)) {
@@ -365,39 +506,77 @@ export function term(c: Cursor): Term {
     while (c.eat('.')) path.push(c.ident());
     return { t: 'scope', root: t.v, path };
   }
-  if (lookRef(c) === 'entity') { const r = entityRef(c); return { t: 'lit', v: entity(r.type, r.id) }; }
-  if (c.is('(', 1)) { const name = c.ident(); return { t: 'aggcall', name, args: macroArgs(c) }; }
   return { t: 'var', name: c.ident() };
 }
 
 // ---------------------------------------------------------------- policies
 
-function entityScope(c: Cursor, variable: string): EntityScope {
-  c.expect(variable);
-  const s: EntityScope = {};
+interface Scope { principal?: EntityScope; action?: ActionScope; resource?: EntityScope }
+const SCOPE_OPS = ['<=', '>=', '!=', '==', '<', '>', 'in', '='];
+/** A scope error, at the offset of the scope variable it is about. */
+function scopeError(message: string, at: number): never { throw new DogwoodError(`${message} at offset ${at}`); }
+
+/**
+ * The operand of a scope `==` or `in` is an expression that must be one entity reference (parentheses do not count).
+ * A template slot parses, as in the reference, and is refused once the whole file has parsed: the error goes to `late`.
+ */
+function scopeEntity(e: Expr, variable: 'principal' | 'action' | 'resource', at: number, late: DogwoodError[]): { type: string; id: string } {
+  if (e.t === 'lit' && typeof e.v === 'object' && e.v.k === 'entity') return { type: e.v.type, id: e.v.id };
+  if (variable === 'action') scopeError('action scope expects an action reference (`Ns::Action::"id"`)', at);
+  if (e.t === 'slot' && (e.name === 'principal' || e.name === 'resource')) {
+    // Of two slots in one scope the reference names the resource one.
+    const e = new DogwoodError(`policy is not static (contains a template slot): found slot \`?${variable}\` where slots are not allowed at offset ${at}`);
+    if (variable === 'resource') late.unshift(e); else late.push(e);
+    return { type: '', id: '' };
+  }
+  if (e.t === 'slot') scopeError(`\`?${e.name}\` is not a recognized template slot; did you mean \`?${variable}\`?`, at);
+  return scopeError('expected an entity reference (`Ns::Type::"id"`)', at);
+}
+/**
+ * One element of the scope, checked in the reference's order: its form
+ * (`is Type`, then one operator and an operand), then its name, then the
+ * operand. A variable may be written once; one that is not written is
+ * unconstrained.
+ */
+function scopeVariable(c: Cursor, scope: Scope, late: DogwoodError[]): void {
+  const at = c.peek().pos;
+  const name = c.ident();
+  if (c.is(':')) c.fail('the `principal : Type` scope form is not supported; use `principal is Type`');
+  let is: string | undefined;
   if (c.eat('is')) {
     const parts = [c.ident()];
     while (c.eat('::')) parts.push(c.ident());
-    s.is = parts.join('::');
+    is = parts.join('::');
   }
-  if (c.eat('==')) { s.op = '=='; s.target = entityRef(c); }
-  else if (c.eat('in')) { s.op = 'in'; s.target = entityRef(c); }
-  if (s.is && s.op === '==') c.fail("'is' cannot be combined with '=='");
-  return s;
+  const op = SCOPE_OPS.find((o) => c.is(o));
+  let operand: Expr | undefined;
+  if (op) { c.next(); operand = expr(c); }
+  if (is !== undefined && op && op !== 'in') scopeError(`\`is Type ${op} ...\` is not valid; only \`is Type in ...\` is allowed`, at);
+  if (op === '=') scopeError('`=` is not a valid operator in this scope; did you mean `==`?', at);
+  if (op && op !== '==' && op !== 'in') scopeError(`scope only allows \`==\` or \`in\`, found \`${op}\``, at);
+  if (name !== 'principal' && name !== 'action' && name !== 'resource') {
+    return scopeError(scope.principal && scope.action && scope.resource
+      ? `this policy has an extra element in the scope: \`${name}\``
+      : `unexpected scope variable \`${name}\`; expected \`principal\`, \`action\`, or \`resource\``, at);
+  }
+  if (scope[name]) scopeError(`duplicate \`${name}\` in scope`, at);
+  if (name === 'action') {
+    if (is !== undefined) scopeError('`action is Type` is not valid in the action scope', at);
+    if (!operand) scope.action = { op: 'any' };
+    else if (op === '==') scope.action = { op: '==', targets: [scopeEntity(operand, name, at, late)] };
+    else scope.action = { op: 'in', targets: (operand.t === 'set' ? operand.items : [operand]).map((e) => scopeEntity(e, name, at, late)) };
+    return;
+  }
+  const s: EntityScope = {};
+  if (is !== undefined) s.is = is;
+  if (operand) { s.op = op === '==' ? '==' : 'in'; s.target = scopeEntity(operand, name, at, late); }
+  scope[name] = s;
 }
-function actionScope(c: Cursor): ActionScope {
-  c.expect('action');
-  if (c.eat('==')) return { op: '==', targets: [entityRef(c)] };
-  if (!c.eat('in')) return { op: 'any' };
-  if (!c.eat('[')) return { op: 'in', targets: [entityRef(c)] };
-  const targets: { type: string; id: string }[] = [];
-  while (!c.eat(']')) { targets.push(entityRef(c)); if (!c.is(']')) c.expect(','); }
-  return { op: 'in', targets };
-}
-function policy(c: Cursor): Policy {
+function policy(c: Cursor, late: DogwoodError[]): Policy {
   const annotations: Record<string, string> = {};
-  while (c.peek().k === 'annot') {
-    const name = c.next().v;
+  while (c.peek().k === 'annot' || c.is('@')) {
+    // White space and comments may stand between `@` and the name.
+    const name = c.peek().k === 'annot' ? c.next().v : (c.next(), c.ident());
     let value = '';
     if (c.eat('(')) { value = str(c); c.expect(')'); }
     annotations[name] = value;
@@ -405,9 +584,18 @@ function policy(c: Cursor): Policy {
   const effect = c.ident();
   if (effect !== 'permit' && effect !== 'forbid') c.fail(`expected 'permit' or 'forbid'`);
   c.expect('(');
-  const principal = entityScope(c, 'principal'); c.expect(',');
-  const action = actionScope(c); c.expect(',');
-  const resource = entityScope(c, 'resource'); c.eat(','); c.expect(')');
+  // Any of the three variables, in any order, separated by commas, with one optional trailing comma.
+  const scope: Scope = {};
+  const slots: DogwoodError[] = [];
+  if (!c.is(')') && !c.is(',')) {
+    scopeVariable(c, scope, slots);
+    while (c.is(',') && !c.is(')', 1)) { c.next(); scopeVariable(c, scope, slots); }
+  }
+  c.eat(','); c.expect(')');
+  if (slots[0]) late.push(slots[0]);
+  const principal = scope.principal ?? {};
+  const action: ActionScope = scope.action ?? { op: 'any' };
+  const resource = scope.resource ?? {};
   const conditions: Policy['conditions'] = [];
   while (!c.eat(';')) {
     const kw = c.ident();
@@ -434,13 +622,24 @@ function macro(c: Cursor): Macro {
   while (!c.eat(')')) {
     if (c.peek().k !== 'param') c.fail('expected a ?parameter');
     params.push(c.next().v);
-    if (!c.is(')')) c.expect(',');
+    // No trailing comma in a parameter list.
+    if (!c.is(')')) { c.expect(','); if (c.peek().k !== 'param') c.fail('expected a ?parameter'); }
   }
   c.expect('{');
   const m: Macro = { dialect, name, params };
-  if (dialect === 'temporal') m.cond = attempt(c, () => { const x = condition(c); if (!c.is('}')) c.fail('}'); return x; }) ?? undefined;
-  // A temporal macro may expand to a bare aggregate term rather than a condition.
-  if (dialect === 'temporal' && !m.cond) m.expr = { t: 'temporal', cond: { c: 'cmp', op: '==', l: term(c), r: { t: 'wild' } } };
+  if (dialect === 'temporal') {
+    // As the reference reads a body: a value when all of it is arithmetic over at least one aggregation
+    // (a macro call is one), else a condition; a value with no aggregation that is no condition either is refused.
+    const start = c.i;
+    const value = attempt(c, () => { const x = arith(c); if (!c.is('}')) c.fail('}'); return x; });
+    const aggregates = (x: Term): boolean => x.t === 'count' || x.t === 'sum' || x.t === 'aggcall' || (x.t === 'arith' && (aggregates(x.l) || aggregates(x.r)));
+    if (value && aggregates(value)) m.expr = { t: 'temporal', cond: { c: 'cmp', op: '==', l: value, r: { t: 'wild' } } };
+    else if (value) {
+      c.i = start;
+      m.cond = attempt(c, () => { const x = condition(c); if (!c.is('}')) c.fail('}'); return x; }) ?? undefined;
+      if (!m.cond) c.fail('a `def temporal` body must be a temporal condition, an aggregation, or arithmetic over aggregations (a value body needs at least one `count`/`sum`)');
+    } else m.cond = condition(c);
+  }
   if (dialect === 'cedar') m.expr = expr(c);
   c.expect('}');
   c.expect(';');
@@ -450,9 +649,12 @@ function macro(c: Cursor): Macro {
 export function parse(source: string): PolicyFile {
   const c = new Cursor(lex(source));
   const out: PolicyFile = { macros: [], policies: [] };
+  // Refusals the reference makes after parsing (a template slot in a scope): the first is thrown once the file has parsed.
+  const late: DogwoodError[] = [];
   while (c.peek().k !== 'eof') {
     if (c.is('def')) out.macros.push(macro(c));
-    else out.policies.push(policy(c));
+    else out.policies.push(policy(c, late));
   }
+  if (late[0]) throw late[0];
   return out;
 }

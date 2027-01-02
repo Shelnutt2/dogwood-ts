@@ -57,6 +57,25 @@ export interface CedarSchema {
   actions: Map<string, ActionInfo>;
   /** Every common type, by qualified name, resolved. */
   commonTypes: Map<string, Ty>;
+  /** The declarations as written. Absent for a schema that was not parsed from text. */
+  written?: WrittenSchema;
+}
+/** A type as the schema spells it, names unresolved. */
+export type RawType =
+  | { t: 'name'; path: string[] }
+  | { t: 'set'; of: RawType }
+  | { t: 'record'; attrs: [string, { type: RawType; required: boolean; annotations: Map<string, string> }][] };
+/**
+ * The declarations as written, names unresolved: what the reference's lowering
+ * reads when it adds the hoisted leaves to the schema (`schema_augment.rs`),
+ * which it does before Cedar resolves a name. An annotation written without a
+ * value has the value `''`.
+ */
+export interface WrittenSchema {
+  commonTypes: { ns: string; name: string; def: RawType; annotations: Map<string, string> }[];
+  entityTypes: { ns: string; name: string; annotations: Map<string, string> }[];
+  /** `parents`: each entry of the `in` list; `type` is absent for a bare name or string. */
+  actions: { ns: string; id: string; context?: RawType; parents: { type?: string[]; id: string }[] }[];
 }
 
 export const BOOL: Ty = { k: 'bool' };
@@ -67,14 +86,22 @@ export const actionUid = (type: string, id: string): string => `${type}::${JSON.
 export const isActionType = (type: string): boolean => type === 'Action' || type.endsWith('::Action');
 
 const fail = (m: string): never => { throw new DogwoodError(`schema: ${m}`); };
-const RESERVED = new Set(['true', 'false', 'if', 'then', 'else', 'in', 'is', 'like', 'has', '__cedar']);
+/** The words Cedar's schema grammar refuses as an identifier (`Ident`). `__cedar` is not one: see `reservedName`. */
+const RESERVED = new Set(['true', 'false', 'if', 'then', 'else', 'in', 'is', 'like', 'has']);
+/** `__cedar` may not name a namespace, an entity type or a common type; an attribute or an action may have the name. */
+const reservedName = (name: string): void => { if (name === '__cedar') fail('use of the reserved `__cedar` namespace'); };
 const RESERVED_TYPE_NAMES = new Set(['Bool', 'Boolean', 'Entity', 'Extension', 'Long', 'Record', 'Set', 'String']);
 const BUILTINS: Record<string, Ty> = {
   Bool: BOOL, Long: LONG, String: STRING,
   ipaddr: { k: 'ext', name: 'ipaddr' }, decimal: { k: 'ext', name: 'decimal' },
   datetime: { k: 'ext', name: 'datetime' }, duration: { k: 'ext', name: 'duration' },
 };
-/** Nesting of `Set<...>` / `{...}` / alias chains before the schema is refused. */
+/**
+ * Levels of `Set<...>` / `{...}` a type may have, counted through the common
+ * types it names, before the schema is refused. The type checker and the
+ * run-time walk a type recursively, so this bounds their stack. A chain of
+ * aliases adds no level and may be of any length.
+ */
 const MAX_DEPTH = 200;
 
 // ---------------------------------------------------------------- tokens
@@ -84,14 +111,19 @@ const PUNCT = ['::', ',', ';', ':', '{', '}', '[', ']', '<', '>', '=', '?', '@',
 
 function tokenize(src: string): Tok[] {
   const out: Tok[] = [];
-  const id = /[_a-zA-Z][_a-zA-Z0-9]*/y, num = /[0-9]+/y, ws = /\s+/y;
-  let i = 0;
+  // White space is Unicode's White_Space property, which is what `\s` means in Cedar's grammar. (JavaScript's `\s`
+  // differs: it has U+FEFF and lacks U+0085.) One byte-order mark at the start is not part of the text.
+  const id = /[_a-zA-Z][_a-zA-Z0-9]*/y, num = /[0-9]+/y, ws = /[\t-\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+/y;
+  let i = src.startsWith('\uFEFF') ? 1 : 0;
   const take = (re: RegExp): string | null => { re.lastIndex = i; return re.exec(src)?.[0] ?? null; };
-  /** The quoted string starting at `i`, escapes unprocessed, or null if it is not closed. One pass. */
+  /**
+   * The quoted string starting at `i`, escapes unprocessed, or null if there is none: Cedar's token is
+   * `"(\\.|[^"\\])*"`, so the string must be closed and a backslash may not be followed by a line feed. One pass.
+   */
   const quoted = (): string | null => {
     if (src[i] !== '"') return null;
     for (let j = i + 1; j < src.length; j++) {
-      if (src[j] === '\\') j++;
+      if (src[j] === '\\') { if (src[++j] === '\n') return null; }
       else if (src[j] === '"') return src.slice(i, j + 1);
     }
     return null;
@@ -122,17 +154,13 @@ function tokenize(src: string): Tok[] {
 
 // ---------------------------------------------------------------- syntax tree
 
-type RawType =
-  | { t: 'name'; path: string[] }
-  | { t: 'set'; of: RawType }
-  | { t: 'record'; attrs: [string, { type: RawType; required: boolean }][] };
-interface RawEntity { ns: string; name: string; memberOf: string[][]; attrs: RawType; tags?: RawType; enum?: string[] }
+interface RawEntity { ns: string; name: string; annotations: Map<string, string>; memberOf: string[][]; attrs: RawType; tags?: RawType; enum?: string[] }
 interface RawAction {
   ns: string; id: string;
   parents: { type?: string[]; id: string }[];
   applies?: { principals: string[][]; resources: string[][]; context?: RawType };
 }
-interface RawCommon { ns: string; name: string; def: RawType }
+interface RawCommon { ns: string; name: string; annotations: Map<string, string>; def: RawType }
 
 class Parser {
   i = 0;
@@ -157,22 +185,24 @@ class Parser {
   }
   str(): string { const t = this.peek(); if (t.k !== 'str') this.bad('expected a string'); this.i++; return t.v; }
   name(): string { return this.peek().k === 'str' ? this.str() : this.ident(); }
-  /** `builtin`: a type reference may start with `__cedar`, the namespace of the built-in types. */
-  path(builtin = false): string[] {
-    const parts = [builtin && this.at('__cedar') ? this.toks[this.i++]!.v : this.ident()];
+  path(): string[] {
+    const parts = [this.ident()];
     while (this.at('::') && this.peek(1).k === 'id') { this.i++; parts.push(this.ident()); }
     return parts;
   }
-  annotations(): void {
-    const seen = new Set<string>();
+  /** The annotations before a declaration or an attribute: name -> value, `''` when written without one. */
+  annotations(): Map<string, string> {
+    const seen = new Map<string, string>();
     while (this.eat('@')) {
       const t = this.peek();
       if (t.k !== 'id') this.bad('expected an annotation name');
       this.i++;
       if (seen.has(t.v)) fail(`duplicate annotation @${t.v}`);
-      seen.add(t.v);
-      if (this.eat('(')) { this.str(); this.expect(')'); }
+      let value = '';
+      if (this.eat('(')) { value = this.str(); this.expect(')'); }
+      seen.set(t.v, value);
     }
+    return seen;
   }
   entTypes(): string[][] {
     if (!this.eat('[')) return [this.path()];
@@ -189,28 +219,28 @@ class Parser {
       return { t: 'set', of };
     }
     if (this.at('{')) return this.record(depth + 1);
-    return { t: 'name', path: this.path(true) };
+    return { t: 'name', path: this.path() };
   }
   record(depth: number): RawType {
-    const attrs: [string, { type: RawType; required: boolean }][] = [];
+    const attrs: [string, { type: RawType; required: boolean; annotations: Map<string, string> }][] = [];
     this.expect('{');
     while (!this.eat('}')) {
-      this.annotations();
+      const annotations = this.annotations();
       const name = this.name();
       const required = !this.eat('?');
       this.expect(':');
-      attrs.push([name, { type: this.type(depth), required }]);
+      attrs.push([name, { type: this.type(depth), required, annotations }]);
       if (!this.at('}')) this.expect(',');
     }
     return { t: 'record', attrs };
   }
 
-  decl(ns: string): void {
+  decl(ns: string, annotations: Map<string, string>): void {
     if (this.at('external') && (this.at('entity', 1) || this.at('action', 1))) fail('`external` declarations (Cedar RFC 116) are not supported');
     if (this.eat('entity')) {
       const names = [this.ident()];
       while (this.eat(',')) names.push(this.ident());
-      const e: Omit<RawEntity, 'name'> = { ns, memberOf: [], attrs: { t: 'record', attrs: [] } };
+      const e: Omit<RawEntity, 'name'> = { ns, annotations, memberOf: [], attrs: { t: 'record', attrs: [] } };
       if (this.eat('enum')) {
         this.expect('[');
         e.enum = [this.str()];
@@ -221,6 +251,7 @@ class Parser {
         if (this.eat('tags')) e.tags = this.type(1);
       }
       this.expect(';');
+      names.forEach(reservedName);
       for (const name of names) this.entities.push({ ...e, name });
       return;
     }
@@ -260,7 +291,7 @@ class Parser {
           } else if (this.eat('context')) {
             this.expect(':');
             if (context) fail(`duplicate context declaration in action ${JSON.stringify(ids[0])}`);
-            context = this.at('{') ? this.record(1) : { t: 'name', path: this.path(true) };
+            context = this.at('{') ? this.record(1) : { t: 'name', path: this.path() };
           } else this.bad("expected 'principal', 'resource' or 'context'");
           if (!this.at('}')) this.expect(',');
         }
@@ -278,7 +309,8 @@ class Parser {
       this.expect('=');
       const def = this.type(1);
       this.expect(';');
-      this.commons.push({ ns, name, def });
+      reservedName(name);
+      this.commons.push({ ns, name, annotations, def });
       return;
     }
     this.bad('expected a schema declaration');
@@ -287,17 +319,17 @@ class Parser {
   parse(): void {
     const namespaces = new Set<string>();
     while (this.peek().k !== 'eof') {
-      this.annotations();
+      const annotations = this.annotations();
       if (this.at('namespace') && !this.at('=', 1)) {
         this.i++;
         const path = this.path();
-        if (path.includes('__cedar')) fail('use of the reserved `__cedar` namespace');
+        path.forEach(reservedName);
         const ns = path.join('::');
         if (namespaces.has(ns)) fail(`duplicate namespace \`${ns}\``);
         namespaces.add(ns);
         this.expect('{');
-        while (!this.eat('}')) { this.annotations(); this.decl(ns); }
-      } else this.decl('');
+        while (!this.eat('}')) this.decl(ns, this.annotations());
+      } else this.decl('', annotations);
     }
   }
 }
@@ -337,18 +369,19 @@ export function parseCedarSchema(src: string): CedarSchema {
   // The `Action` type of a namespace that declares actions is an entity type an attribute may have.
   const actionTypes = new Set(p.actions.map((a) => qualify(a.ns, 'Action')));
 
-  const resolved = new Map<string, Ty>();
-  const visiting = new Set<string>();
-  const common = (q: string, depth: number): Ty => {
-    const done = resolved.get(q);
-    if (done) return done;
-    if (visiting.has(q)) fail(`cycle in common type references containing \`${q}\``);
-    visiting.add(q);
-    const c = commonDecls.get(q)!;
-    const t = type(c.def, c.ns, depth + 1);
-    visiting.delete(q);
-    resolved.set(q, t);
-    return t;
+  /** What a type name written in `ns` refers to, in Cedar's order: its namespace before the empty one, a common type before an entity type. */
+  const lookup = (path: string[], ns: string): { common: string } | { entity: string } | undefined => {
+    const name = path.join('::');
+    for (const q of path.length === 1 && ns ? [qualify(ns, name), name] : [name]) {
+      if (commonDecls.has(q)) return { common: q };
+      if (entityDecls.has(q) || actionTypes.has(q)) return { entity: q };
+    }
+    return undefined;
+  };
+  /** A built-in type, by `__cedar::Name` or by a bare name no declaration in the empty namespace has taken. */
+  const builtin = (path: string[]): Ty | undefined => {
+    const name = path.length === 2 && path[0] === '__cedar' ? path[1]! : path.length === 1 && !entityDecls.has(path[0]!) ? path[0]! : undefined;
+    return name !== undefined && Object.hasOwn(BUILTINS, name) ? BUILTINS[name] : undefined;
   };
   const entityRef = (path: string[], ns: string): string => {
     const name = path.join('::');
@@ -359,30 +392,91 @@ export function parseCedarSchema(src: string): CedarSchema {
     }
     return fail(`failed to resolve type: ${name}`);
   };
-  function type(t: RawType, ns: string, depth: number): Ty {
+
+  // Common types are resolved in dependency order, each once (Cedar's `CommonTypeResolver`), so a chain of aliases
+  // of any length is followed without recursion. `height` is the nesting a common type brings to where it is named.
+  const references = new Map<string, string[]>();
+  for (const [q, c] of commonDecls) {
+    const found: string[] = [];
+    const todo: RawType[] = [c.def];
+    while (todo.length) {
+      const t = todo.pop()!;
+      if (t.t === 'set') todo.push(t.of);
+      else if (t.t === 'record') for (let i = t.attrs.length - 1; i >= 0; i--) todo.push(t.attrs[i]![1].type);
+      else {
+        const hit = lookup(t.path, c.ns);
+        if (hit && 'common' in hit) found.push(hit.common);
+        else if (!hit && !builtin(t.path)) fail(`failed to resolve type: ${t.path.join('::')}`);
+      }
+    }
+    references.set(q, found);
+  }
+  const order: string[] = [];
+  const state = new Map<string, 1 | 2>();
+  for (const start of commonDecls.keys()) {
+    if (state.has(start)) continue;
+    const stack: [string, number][] = [[start, 0]];
+    state.set(start, 1);
+    while (stack.length) {
+      const top = stack.at(-1)!;
+      const next = references.get(top[0])![top[1]++];
+      if (next === undefined) { state.set(top[0], 2); order.push(top[0]); stack.pop(); continue; }
+      if (state.get(next) === 1) fail(`cycle in common type references containing \`${next}\``);
+      if (!state.has(next)) { state.set(next, 1); stack.push([next, 0]); }
+    }
+  }
+
+  const resolved = new Map<string, Ty>();
+  const height = new Map<string, number>();
+  /** The deepest level reached since it was last reset. */
+  let reach = 0;
+  const at = (depth: number): void => {
     if (depth > MAX_DEPTH) fail('type nesting is too deep');
+    if (depth > reach) reach = depth;
+  };
+  function type(t: RawType, ns: string, depth: number): Ty {
+    at(depth);
     if (t.t === 'set') return { k: 'set', of: type(t.of, ns, depth + 1) };
     if (t.t === 'record') {
       return { k: 'record', open: false, attrs: new Map(t.attrs.map(([n, a]) => [n, { ty: type(a.type, ns, depth + 1), required: a.required }])) };
     }
-    const name = t.path.join('::');
-    if (t.path[0] === '__cedar') {
-      const b = t.path.length === 2 ? BUILTINS[t.path[1]!] : undefined;
-      return b ?? fail(`failed to resolve type: ${name}`);
+    const hit = lookup(t.path, ns);
+    if (hit && 'common' in hit) {
+      at(depth + height.get(hit.common)!);
+      return resolved.get(hit.common)!;
     }
-    // In priority order: the current namespace, then the empty one; a common type before an entity type.
-    for (const q of t.path.length === 1 && ns ? [qualify(ns, name), name] : [name]) {
-      if (commonDecls.has(q)) return common(q, depth);
-      if (entityDecls.has(q) || actionTypes.has(q)) return { k: 'entity', name: q };
-    }
-    if (t.path.length === 1 && Object.hasOwn(BUILTINS, name)) return BUILTINS[name]!;
-    return fail(`failed to resolve type: ${name}`);
+    if (hit) return { k: 'entity', name: hit.entity };
+    return builtin(t.path) ?? fail(`failed to resolve type: ${t.path.join('::')}`);
   }
-
   // Every common type is resolved, used or not: a cycle among them is an error wherever it is.
-  for (const q of commonDecls.keys()) common(q, 0);
+  for (const q of order) {
+    const c = commonDecls.get(q)!;
+    reach = 0;
+    resolved.set(q, type(c.def, c.ns, 0));
+    height.set(q, reach);
+  }
+  /**
+   * A context written as a name refers to a common type and to nothing else
+   * (Cedar's `ReferenceType::Common`): an entity type of that name does not
+   * make it resolve.
+   */
+  const contextType = (t: RawType, ns: string): Ty => {
+    if (t.t !== 'name') return type(t, ns, 1);
+    const name = t.path.join('::');
+    for (const q of t.path.length === 1 && ns ? [qualify(ns, name), name] : [name]) {
+      if (commonDecls.has(q)) return resolved.get(q)!;
+    }
+    return builtin(t.path) ?? fail(`failed to resolve type: ${name}`);
+  };
 
-  const s: CedarSchema = { entityTypes: new Map(), actions: new Map(), commonTypes: resolved };
+  const s: CedarSchema = {
+    entityTypes: new Map(), actions: new Map(), commonTypes: resolved,
+    written: {
+      commonTypes: p.commons,
+      entityTypes: p.entities,
+      actions: p.actions.map((a) => ({ ns: a.ns, id: a.id, parents: a.parents, ...(a.applies?.context ? { context: a.applies.context } : {}) })),
+    },
+  };
   const parents = new Map<string, string[]>();
   for (const [q, e] of entityDecls) {
     const attrs = type(e.attrs, e.ns, 1);
@@ -409,7 +503,7 @@ export function parseCedarSchema(src: string): CedarSchema {
       info.principals = [...new Set(a.applies.principals.map((x) => entityRef(x, a.ns)))];
       info.resources = [...new Set(a.applies.resources.map((x) => entityRef(x, a.ns)))];
       if (a.applies.context) {
-        const c = type(a.applies.context, a.ns, 1);
+        const c = contextType(a.applies.context, a.ns);
         if (c.k !== 'record') fail(`the context of action ${JSON.stringify(a.id)} is declared with a type other than a record`);
         info.context = c;
         info.declaresContext = true;
@@ -417,7 +511,9 @@ export function parseCedarSchema(src: string): CedarSchema {
     }
     s.actions.set(uid, info);
     actionParents.set(uid, info.parents = a.parents.map((par) => {
-      const candidates = !par.type ? [type_] : par.type.length === 1 && a.ns ? [qualify(a.ns, par.type[0]!), par.type[0]!] : [par.type.join('::')];
+      // A parent written without a type has the type `Action`; an unqualified type is tried in the action's namespace, then in the empty one.
+      const written = par.type ?? ['Action'];
+      const candidates = written.length === 1 && a.ns ? [qualify(a.ns, written[0]!), written[0]!] : [written.join('::')];
       const hit = candidates.map((t) => actionUid(t, par.id)).find((u) => declared.has(u));
       return hit ?? fail(`undeclared action ${actionUid(candidates.at(-1)!, par.id)} in the \`in\` list of ${uid}`);
     }));
@@ -437,7 +533,7 @@ function closeDescendants(parents: Map<string, string[]>, descendants: (node: st
       if (seen.has(x)) continue;
       seen.add(x);
       if (x !== child) descendants(x).add(child);
-      todo.push(...(parents.get(x) ?? []));
+      for (const y of parents.get(x) ?? []) todo.push(y);
     }
   }
 }

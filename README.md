@@ -195,10 +195,15 @@ reference keeps is not in history here, and what follows from that.
   rejects but its test harness replays anyway. The conformance run replays
   them the same way, through a path only the tests can reach, and reports
   them separately.
-- **Diagnostics.** On every case compared, a policy set is refused exactly
-  when the reference refuses it, but the text can differ: Cedar type errors
-  are reported before temporal ones, and they follow Cedar's wording, not the
-  reference's source spans. Only the first finding is reported.
+- **Diagnostics.** A policy set is refused exactly when the reference refuses
+  it, on every corpus case and on every case of the validator audit
+  ([docs/validator-audit.md](docs/validator-audit.md)) except those the audit
+  lists under a row marked `by design` (the entries of this section) or
+  `open` (the nesting limits below). The text can differ: it carries no
+  source spans, only the first finding is reported, and when a set is wrong
+  in two ways the two sides can name different ones (Cedar type errors come
+  before temporal ones here; macro expansion and its budget come before the
+  temporal checks).
 - **Fail-closed reasons.** A decision fails closed for the reasons the
   reference gives, in its order (no principal or resource; an event that does
   not conform to the event schema, which is not recorded; a request that does
@@ -212,10 +217,19 @@ reference keeps is not in history here, and what follows from that.
   account of why (`too many digits after the decimal in ...`) and this ends it
   by quoting the text.
 - **Cedar schemas.** Only the Cedar schema syntax is read (not the JSON
-  format), and `external` declarations are refused by name.
-- **Nesting.** The reference refuses a condition nested more than 32 levels
-  deep. That limit is not applied here; expressions are bounded only for
-  stack safety (128 levels in the type checker).
+  format), and `external` declarations are refused by name. The reference
+  reports an `external` name once per policy, so it loads such a schema with
+  no policies; here it is refused either way.
+- **Nesting.** The reference refuses text nested more than 32 levels deep (a
+  condition, a temporal block, an event-schema record, a condition after macro
+  expansion) and a Cedar schema with more than 64 brackets open at once. Those
+  limits are not applied here yet (the audit lists each as `open`);
+  expressions are bounded only for stack safety (128 levels in the type
+  checker, 192 in macro expansion). In the other direction, a schema type
+  nested more than 200 levels through the common types it names is refused
+  here (`type nesting is too deep`) and loads in the reference: types are
+  walked recursively here, and 200 levels takes at least four declarations
+  each at the reference's own 64-bracket limit.
 - **A refused history event locks its key.** When the reference refuses a
   history-only event it reports that and carries on: later decisions are made
   over history that lacks the event, so a `forbid` that depends on it does not
@@ -264,6 +278,11 @@ reference keeps is not in history here, and what follows from that.
 - **Timestamps are exact to 2^53 - 1 seconds.** The reference keeps a
   timestamp as a 64-bit integer. Here it is a JavaScript number, and an event
   stamped beyond 2^53 - 1 is refused.
+- **Intervals longer than 2^53 - 1 seconds** (285 million years) are refused,
+  in a `within` window and in the event schema's `max_window` and
+  `max_horizon`. The reference reads them up to 2^63 - 1 seconds. Time is a
+  JavaScript number here, so a longer interval could not be compared exactly;
+  everything the reference refuses is still refused.
 - **Traces.** `parseTrace` reads what the reference's trace reader reads and
   refuses what it refuses (`test/reference-differential.ts` holds 59
   spellings with recorded reference output); the timestamps above are the
@@ -303,6 +322,11 @@ of these in full, under the same numbers.
    with the provider named where the reference names the policy.
 10. Output size limits count UTF-16 code units and entries, not Rhai's bytes
     and elements, and arguments are not size-limited.
+11. Each structure of `providers.json` must be written as an object. The
+    reference also reads one written as an array of its members in the order
+    of its Rust source, which nothing documents.
+12. Declarations passed as a JavaScript object may nest 127 levels, read or
+    not; as text, only what is read is limited (to 127, as in the reference).
 
 ## Before relying on it
 

@@ -121,7 +121,7 @@ test('policies that can never work are rejected at load', () => {
   assert.throws(load(`formerly within 3h ${P}{}`), /max_window/);
   assert.throws(load(`formerly within 2h (formerly within 2h ${P}{})`), /max_horizon/);
   assert.throws(load(`formerly within 1h ${P}{ input.nope: 1 }`), /not a field/);
-  assert.throws(load(`formerly within 1h ${P}{ input.amount: "ten" }`), /expects Long/);
+  assert.throws(load(`formerly within 1h ${P}{ input.amount: "ten" }`), /expects `int` but got `string`/);
   assert.throws(load(`formerly within 1h ${P}{} || true`), DogwoodError);
   assert.throws(load(`context.input.amount > 5`), /monitors nothing/);
   assert.throws(() => new Engine({ ...base, policies: 'permit (principal, action, resource) when { Risk::Score(context.input.invoice).ok };' }), /provider `Risk::Score` is not present in the provider declarations/);

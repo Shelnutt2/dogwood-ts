@@ -443,7 +443,37 @@ const UNREADABLE: Case[] = [
   }),
 ];
 
-export const CASES: Case[] = [...FAIL_CLOSED, ...NAMES, ...TIME, ...SPELLED, ...UNREADABLE];
+// ---------------------------------------------------------------- spellings the validator audit made loadable
+
+/**
+ * Ways of writing a policy that the reference reads and this package used to
+ * refuse or read differently (docs/validator-audit.md). Each now loads; these
+ * cases check that it also decides as the reference does.
+ */
+const policySpelled = (name: string, policies: string, trace: string[], more: Partial<Case> = {}): Case => ({ name: `spelling: ${name}`, schema: APP, policies, trace, ...more });
+const bob = 'App::User::"bob"';
+const POLICY_SPELLINGS: Case[] = [
+  policySpelled('a forbid after a comment that a carriage return ends', 'permit (principal, action, resource); // the rest of this line is a comment\rforbid (principal, action == App::Action::"Write", resource);',
+    [request(), write()]),
+  policySpelled('a temporal condition after a comment that a carriage return ends', `permit (principal, action, resource);
+forbid (principal, action == App::Action::"Write", resource) when temporal { // c\r formerly within 1h App::Action::"Read"::request{} };`, [request(), write()]),
+  policySpelled('a scope that names no variable', 'permit ();', [request(), write()]),
+  policySpelled('a scope that is one comma', 'permit (,);', [request()]),
+  policySpelled('a scope in another order, one variable left out', 'permit (resource == App::Doc::"d1", principal is App::User);',
+    [request(), request({ ts: 1, resource: 'App::Doc::"d2"' })]),
+  policySpelled('a scope with only the action', 'permit (action == App::Action::"Read");', [request(), write()]),
+  policySpelled('parenthesized scope operands', 'permit (principal == (App::User::"alice"), action in ([(App::Action::"Read")]), resource in ((App::Doc::"d1")));',
+    [request(), request({ ts: 1, principal: bob }), write()]),
+  policySpelled('a string continued over a line', 'permit (principal, action == App::Action::"Read", resource) when { context.input.document == "d\\\n       oc" };',
+    [request({ context: 'input: { document: "doc" }', input: '{ document: "doc" }' }), request({ ts: 1 })]),
+  policySpelled('an annotation with space after the @', '@ id("one")\n@// c\nreason("x")\npermit (principal, action, resource);', [request()]),
+  policySpelled('a lone comma for no arguments, and a parenthesized index', `def cedar yes() { true };
+permit (principal, action == App::Action::"Read", resource) when { yes(,) && context[("input")].document == "d" };`, [request(), request({ ts: 1, context: 'input: { document: "e" }', input: '{ document: "e" }' })]),
+  policySpelled('a macro named after a request variable', `def cedar principal(?x) { ?x == App::User::"alice" };
+permit (principal, action, resource) when { principal(principal) };`, [request(), request({ ts: 1, principal: bob })]),
+];
+
+export const CASES: Case[] = [...FAIL_CLOSED, ...NAMES, ...TIME, ...SPELLED, ...UNREADABLE, ...POLICY_SPELLINGS];
 
 // ---------------------------------------------------------------- running and comparing
 

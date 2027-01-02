@@ -7,6 +7,7 @@
  */
 import { ours, type Verdict } from '../reference-validator.ts';
 import { DIAGNOSTICS, HAND_WRITTEN } from './index.ts';
+import { KNOWN } from './known.ts';
 import type { Diagnostic, Stage } from './types.ts';
 
 /** What the reference did with each hand-written case: `test/fixtures/validator-reference.json`. */
@@ -50,8 +51,15 @@ export function auditProblems(recording: Recording): string[] {
       if (ref.accepted !== (role === 'accept')) bad(`the reference ${ref.accepted ? 'accepts' : 'refuses'} its ${role} case "${id}"`);
       const us = oursOn(id);
       const agree = us.accepted === ref.accepted;
+      if (!agree && KNOWN[id] === undefined) bad(`this package ${us.accepted ? 'accepts' : 'refuses'} the ${role} case "${id}", which test/validator-cases/known.ts does not list`);
       if ((d.status === 'match' || d.status === 'fixed') && !agree) bad(`the status is \`${d.status}\`, but this package ${us.accepted ? 'accepts' : 'refuses'} the ${role} case "${id}"`);
     }
+  }
+  const status = new Map(DIAGNOSTICS.map((d) => [d.id, d.status]));
+  for (const [id, row] of Object.entries(KNOWN)) {
+    const s = status.get(row);
+    if (s === undefined) out.push(`known.ts: "${id}" is listed under ${row}, which is not a row`);
+    else if (s !== 'by design' && s !== 'open') out.push(`known.ts: "${id}" is listed under ${row}, whose status is \`${s}\`; only a \`by design\` or \`open\` row explains a difference`);
   }
   return out;
 }
@@ -82,8 +90,22 @@ export function renderAudit(recording: Recording, preamble: string): string {
   for (const stage of STAGE_ORDER) lines.push(row(stage, DIAGNOSTICS.filter((d) => d.stage === stage)));
   lines.push(row('**all**', DIAGNOSTICS), '');
   const strict = DIAGNOSTICS.filter((d) => d.overStrict);
-  lines.push(`Of these rows, ${strict.length} record the converse: a form the reference accepts that this package refused before the audit. `
+  const sites = new Set(DIAGNOSTICS.map((d) => d.ref.replace(/^.*?(dogwood-|~?\/?\.cargo)/, '$1')));
+  lines.push(`The ${DIAGNOSTICS.length} rows name ${sites.size} distinct places in the reference (a place reached through two stages, or raised for two conditions, has a row for each). `
+    + `Of these rows, ${strict.length} record the converse: a form the reference accepts that this package refused before the audit. `
     + `Hand-written cases: ${HAND_WRITTEN.length}, of which the reference accepts ${HAND_WRITTEN.filter((h) => recording.cases[h.id]?.accepted).length}.`, '');
+
+  const byRow = new Map<string, string[]>();
+  for (const [id, row] of Object.entries(KNOWN)) byRow.set(row, [...(byRow.get(row) ?? []), id]);
+  lines.push('## Known differences', '', `On ${Object.keys(KNOWN).length} of the ${HAND_WRITTEN.length} hand-written cases this package gives another verdict than the reference. `
+    + 'Each is listed in `test/validator-cases/known.ts` under the row that explains it; a difference on any other case fails the test suite.', '',
+    '| Row | Status | Cases | Reference | This package |', '|---|---|---|---|---|');
+  for (const [row, ids] of [...byRow].sort()) {
+    const d = DIAGNOSTICS.find((x) => x.id === row);
+    const ref = ids.filter((i) => recording.cases[i]?.accepted).length;
+    lines.push(`| ${row} | ${d?.status ?? '?'} | ${ids.length} | accepts ${ref}, refuses ${ids.length - ref} | refuses ${ref}, accepts ${ids.length - ref} |`);
+  }
+  lines.push('');
 
   for (const stage of STAGE_ORDER) {
     const rows = DIAGNOSTICS.filter((d) => d.stage === stage);

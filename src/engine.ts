@@ -1,5 +1,5 @@
 /** The authorizer: load policies once, then `process` events in the order observed. */
-import type { Cond, Expr, Macro, NamedArg, Policy, Term } from './ast.ts';
+import type { Cond, Expr, NamedArg, Policy, Term } from './ast.ts';
 import { evaluate, isIn, type Ctx } from './cedar.ts';
 import { DEFAULT_MACROS } from './default-macros.ts';
 import { CedarEvaluationError, EngineLimitError, messageOf, type LimitCode } from './errors.ts';
@@ -10,8 +10,10 @@ import { assertWellTypedWithProviders } from './provider-typecheck.ts';
 import { validateProviders } from './provider-validate.ts';
 import { DEFAULT_TIMEOUT_MS, ProviderRun, ProviderSuspend, exportEnums, loadImplementations, parseDeclarations, renameEnumLiterals, requireImplementations, resolveProviders, type Declarations, type ProviderOptions, type ProviderSet } from './providers.ts';
 import { KeyedQueue } from './keyed-queue.ts';
+import { checkLeafBudgets } from './relativize-budget.ts';
 import { failsClosed, nonconformingDecisionEvent } from './request-conformance.ts';
 import { checkTemporalValidity } from './temporal-validity.ts';
+import { checkDerivation } from './event-schema.ts';
 import { DEFAULT_EVENT_SCHEMA, conforms, parseEventSchema, parseSchema, resolve, type ActionDecl, type EventDecl, type EventSchema, type FieldSpec, type Pin, type Schema, type Type } from './schema.ts';
 import { own, ownCopy } from './own.ts';
 import { readEvent, snapshot, valueAt, type RawEvent } from './snapshot.ts';
@@ -196,6 +198,7 @@ export class Engine {
     this.queue = new KeyedQueue({ maxPerKey: limitOf(o.maxPendingPerKey, 1000, 'maxPendingPerKey'), maxTotal: limitOf(o.maxPending, 10_000, 'maxPending') });
     this.schema = parseSchema(o.schema);
     this.events = parseEventSchema(o.eventSchema ?? DEFAULT_EVENT_SCHEMA);
+    checkDerivation(this.schema, this.events);
     this.store = o.store ?? new MemoryStore();
     // No prototype: an absent `maxHorizon` is absent, whatever `Object.prototype` holds.
     this.retention = Object.freeze({
@@ -208,17 +211,7 @@ export class Engine {
     });
     const declared: Declarations = providerOptions ? parseDeclarations(providerOptions.declarations) : { providers: new Map(), enums: new Map() };
     const file = parse(o.policies);
-    const macros = new Map<string, Macro>();
-    const library = parse(o.macros ?? DEFAULT_MACROS);
-    for (const m of library.macros) macros.set(`${m.dialect}:${m.name}`, m);
-    const local = new Set<string>();
-    for (const m of file.macros) {
-      const key = `${m.dialect}:${m.name}`;
-      if (local.has(key)) throw new DogwoodError(`duplicate macro ${m.name}`);
-      local.add(key);
-      macros.set(key, m);
-    }
-    const resolved = resolveProviders(expandPolicies(file.policies, macros));
+    const resolved = resolveProviders(expandPolicies(file, o.macros ?? DEFAULT_MACROS));
     const names = exportEnums(this.schema, declared, resolved.sites);
     this.policies = renameEnumLiterals(resolved.policies, names);
     const timeoutMs = providerOptions?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -228,6 +221,7 @@ export class Engine {
     // Validation is skipped only inside this repository's own conformance tests (`internal/unvalidated.ts`).
     // In the published build that module is an inert stub and this is always true.
     if (!validationIsOff()) {
+      checkLeafBudgets(this.policies, this.schema, this.events);
       this.warnings = validateProviders(this.policies, this.providers, this.schema);
       assertWellTypedWithProviders(this.policies, this.schema.cedar, this.providers);
       validate(this.policies, this.schema, this.events, o);

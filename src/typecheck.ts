@@ -18,7 +18,7 @@
  * `Bool`, as it is after the reference hoists it to `context.<id>`.
  */
 import type { ActionScope, EntityScope, Expr, Policy } from './ast.ts';
-import { BOOL, LONG, STRING, actionUid, isActionType, showType, type ActionInfo, type Attr, type CedarSchema, type ExtName, type Ty } from './cedar-schema.ts';
+import { BOOL, LONG, STRING, actionUid, isActionType, showType, type ActionInfo, type Attr, type CedarSchema, type ExtName, type Ty, type WrittenSchema } from './cedar-schema.ts';
 import { DogwoodError } from './lexer.ts';
 import { extension } from './values.ts';
 
@@ -71,9 +71,10 @@ type Core = { id: number } & (
   /**
    * A hoisted leaf (temporal block, provider call): typed by declaration.
    * `path` is the context attribute the reference's lowering reads it from,
-   * which is how Cedar's messages name it.
+   * which is how Cedar's messages name it. `hoisted` says which of the
+   * reference's two passes adds that attribute to the schema.
    */
-  | { k: 'leaf'; ty: Ty; path: string[] }
+  | { k: 'leaf'; ty: Ty; path: string[]; hoisted?: 'temporal' | 'provider' }
 );
 
 const ext = (name: ExtName): Ty => ({ k: 'ext', name });
@@ -108,6 +109,10 @@ class Lowering {
   /** Does the rule read `context` other than through one of its attributes? */
   wholeContext = false;
   hoistedAttr: string | null = null;
+  /** The context attribute of each temporal leaf of the rule, in order. */
+  temporal: string[] = [];
+  /** Does the rule have a provider leaf? */
+  provider = false;
   /** What the reference's parser refuses but Cedar's own would pass on to its type checker. */
   syntax: string[] = [];
   private options: TypecheckOptions;
@@ -234,18 +239,26 @@ class Lowering {
         }
         return node;
       }
-      case 'temporal': return { k: 'leaf', ty: BOOL, path: [`${this.rule}__temporal_${this.leaves}`], id: this.intern(`T${this.leaves++}`) };
+      case 'temporal': {
+        const name = `${this.rule}__temporal_${this.leaves}`;
+        this.temporal.push(name);
+        return { k: 'leaf', ty: BOOL, path: [name], hoisted: 'temporal', id: this.intern(`T${this.leaves++}`) };
+      }
       // A provider call with its output methods is one value, read from `context.providers`.
-      case 'provider': return this.leaf(e, `unresolved call to \`${e.call.name}\``, ['providers', `${this.rule}_p_${this.leaves}`]);
+      case 'provider': {
+        const leaf = this.leaf(e, `unresolved call to \`${e.call.name}\``, ['providers', `${this.rule}_p_${this.leaves}`], 'provider');
+        this.provider = true;
+        return leaf;
+      }
       case 'slot': throw new DogwoodError(`unexpanded macro parameter ?${e.name}`);
       case 'call': case 'pcall': return this.leaf(e, `unresolved call to \`${e.name}\``, [`${this.rule}_leaf_${this.leaves}`]);
       default: return this.leaf(e, 'unsupported expression', [`${this.rule}_leaf_${this.leaves}`]);
     }
   }
-  private leaf(e: Expr, otherwise: string, path: string[]): Core {
+  private leaf(e: Expr, otherwise: string, path: string[], hoisted?: 'provider'): Core {
     const ty = this.options.leafType?.(e);
     if (!ty) throw new DogwoodError(otherwise);
-    return { k: 'leaf', ty, path, id: this.intern(`T${this.leaves++}`) };
+    return { k: 'leaf', ty, path, ...(hoisted ? { hoisted } : {}), id: this.intern(`T${this.leaves++}`) };
   }
 }
 
@@ -324,15 +337,16 @@ export function leastUpperBound(a: Ty, b: Ty): Ty | null {
   return null;
 }
 
+const str = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
+/** Cedar's ordering of names: by the last segment, then by the namespace. */
+const compareNames = (x: string, y: string): number => {
+  const p = x.split('::'), q = y.split('::');
+  return str(p.pop()!, q.pop()!) || str(p.join('\0'), q.join('\0')) || p.length - q.length;
+};
 /** Cedar's ordering of types (the derived `Ord` of its `Type`): the order diagnostics list them in. */
 function compareTypes(a: Ty, b: Ty): number {
   const rank = (t: Ty) => ['never', 'bool', 'long', 'string', 'anyEntity', 'entity', 'set', 'record', 'ext'].indexOf(t.k);
-  const str = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
-  // A name orders by its last segment, then by its namespace.
-  const name = (x: string, y: string) => {
-    const p = x.split('::'), q = y.split('::');
-    return str(p.pop()!, q.pop()!) || str(p.join('\0'), q.join('\0')) || p.length - q.length;
-  };
+  const name = compareNames;
   if (a.k !== b.k) return rank(a) - rank(b);
   switch (a.k) {
     case 'bool': { const n = (v?: boolean) => (v === undefined ? 0 : v ? 1 : 2); return n(a.v) - n((b as typeof a).v); }
@@ -394,7 +408,8 @@ class EnvChecker {
   private s: CedarSchema;
   private env: Env;
   private lower: Lowering;
-  constructor(s: CedarSchema, env: Env, lower: Lowering) { this.s = s; this.env = env; this.lower = lower; }
+  private grafted: Grafted;
+  constructor(s: CedarSchema, env: Env, lower: Lowering, grafted: Grafted) { this.s = s; this.env = env; this.lower = lower; this.grafted = grafted; }
 
   private err(m: string): void { this.errors.push(m); }
 
@@ -487,7 +502,7 @@ class EnvChecker {
       case 'var':
         if (e.name === 'context') return succ(this.env.action.context);
         return succ({ k: 'entity', name: e.name === 'action' ? this.env.action.type : this.env[e.name] });
-      case 'leaf': return succ(e.ty);
+      case 'leaf': return e.hoisted ? this.hoisted(e, e.hoisted) : succ(e.ty);
       case 'if':
         return then(this.expect(prior, e.c, [BOOL], d), (test, testCaps) => {
           // A test known to be true or false decides which branch is checked at all.
@@ -563,6 +578,42 @@ class EnvChecker {
       case 'ext': return this.extension(prior, e, d);
       case 'bin': return this.binary(prior, e, d);
     }
+  }
+
+  /**
+   * A hoisted leaf is a read of the context attribute the reference's lowering
+   * adds for it, and it adds that only to some actions (see `graftTargets`).
+   * A temporal leaf is `context.<name>`; a provider leaf is
+   * `context.providers.<name>`, where `providers` may already be declared by
+   * a schema that an earlier lowering wrote: the reference then keeps the
+   * attribute as declared, optional included, and fills the shared type it
+   * names, unless no rule with a provider call reaches any action, in which
+   * case it changes nothing and the declaration is all there is.
+   */
+  private hoisted(e: Extract<Core, { k: 'leaf' }>, pass: 'temporal' | 'provider'): Ans {
+    const where = `in context for ${this.env.action.type}::"${rustEscape(this.env.action.id, true)}"`;
+    const context = this.env.action.context;
+    const declared = pass === 'provider' && context.k === 'record' ? context.attrs.get('providers') : undefined;
+    if (!declared) {
+      if (this.grafted[pass].has(this.env.action.uid)) return succ(e.ty);
+      this.err(`attribute \`${e.path[0]}\` ${where} not found`);
+      return failed(null);
+    }
+    if (!declared.required) {
+      this.err(`unable to guarantee safety of access to optional attribute \`providers\` ${where}`);
+      return failed(e.ty);
+    }
+    if (this.grafted.provider.size) return succ(e.ty);
+    const field = e.path[1]!;
+    if (declared.ty.k !== 'record' && declared.ty.k !== 'entity') {
+      this.err(`unexpected type: expected ${showType(ANY_ENTITY)}, or ${showType(ANY_RECORD)} but saw ${showType(declared.ty)}`);
+      return failed(null);
+    }
+    const a = this.lookupAttr(declared.ty, field);
+    if (!a) { this.err(`attribute \`providers.${field}\`${declared.ty.k === 'entity' ? ` on entity type \`${declared.ty.name}\`` : ` ${where}`} not found`); return failed(null); }
+    if (a.required) return succ(a.ty);
+    this.err(`unable to guarantee safety of access to optional attribute \`providers.${field}\` ${where}`);
+    return failed(a.ty);
   }
 
   private has(prior: Caps, base: Core, attr: string, d: number): Ans {
@@ -775,10 +826,98 @@ function actionExpr(l: Lowering, c: ActionScope): Core {
   return l.bin('in', v, c.targets.length === 1 ? l.entity(c.targets[0]!) : l.set(c.targets.map((t) => l.entity(t))));
 }
 
+/** The actions whose context the reference's lowering adds a rule's leaves to, by uid: one set for each of its two passes. */
+interface Grafted { temporal: ReadonlySet<string>; provider: ReadonlySet<string> }
+
+/**
+ * The actions the reference's lowering adds the leaves of a rule with this
+ * scope to (`cedarify/schema_augment.rs`, `scope_target_actions`): the action
+ * of `==`, every action of an unconstrained scope, and for `in` each listed
+ * action with the members its own walk of the schema finds.
+ *
+ * That walk reads the schema as written, before Cedar resolves a name, and it
+ * reads a parent written without a namespace (`g`, `"g"`, `Action::"g"`) as an
+ * action of the child's own namespace. Cedar resolves such a parent to the
+ * empty namespace when the child's namespace declares no action of that id, so
+ * a member of a group in the empty namespace that is declared in another
+ * namespace is missed: its context never gets the leaf, and Cedar then reports
+ * the leaf's attribute as not found on it. This is the walk as the reference
+ * writes it, so that the same policy sets are refused.
+ */
+export function graftTargets(s: CedarSchema, c: ActionScope): Set<string> {
+  // A schema that was not parsed from text has only Cedar's own hierarchy, which misses nothing.
+  if (!s.written) return new Set(scopeActions(s, c).filter(appliable).map((a) => a.uid));
+  const uid = (ns: string, id: string) => actionUid(ns ? `${ns}::Action` : 'Action', id);
+  const out = new Set<string>();
+  if (c.op === 'any') for (const a of s.actions.values()) out.add(a.uid);
+  else {
+    // An action is keyed by its namespace and id, whatever the last segment of its type.
+    const named = c.targets.map((t) => ({ ns: t.type.split('::').slice(0, -1).join('::'), id: t.id }));
+    const todo = c.op === '==' ? [] : [...named];
+    for (const a of c.op === '==' ? named.slice(0, 1) : named) out.add(uid(a.ns, a.id));
+    const members = writtenMembers(s.written);
+    while (todo.length) {
+      const parent = todo.pop()!;
+      for (const child of members.get(memberKey(parent.ns, parent.id)) ?? []) {
+        const u = uid(child.ns, child.id);
+        if (!out.has(u)) { out.add(u); todo.push(child); }
+      }
+    }
+  }
+  // An action that is declared but applies to nothing (a group) is not a target; one that is not declared stays, to be reported.
+  for (const u of out) { const a = s.actions.get(u); if (a && !appliable(a)) out.delete(u); }
+  return out;
+}
+const appliable = (a: ActionInfo): boolean => a.principals.length > 0 && a.resources.length > 0;
+const memberKey = (ns: string, id: string): string => `${ns}\0${id}`;
+type Members = Map<string, { ns: string; id: string }[]>;
+const membersOf = new WeakMap<WrittenSchema, Members>();
+/** Parent (namespace, id) -> the actions that name it in their `in` list, the parent's namespace read as the reference reads it. */
+function writtenMembers(written: WrittenSchema): Members {
+  let out = membersOf.get(written);
+  if (out) return out;
+  membersOf.set(written, (out = new Map()));
+  for (const child of written.actions) {
+    for (const m of child.parents) {
+      const ns = m.type && m.type.length > 1 ? m.type.slice(0, -1).join('::') : child.ns;
+      const key = memberKey(ns, m.id);
+      const list = out.get(key);
+      if (list) list.push(child); else out.set(key, [child]);
+    }
+  }
+  return out;
+}
+
+/**
+ * The reference refuses a schema in which the context of any action declares
+ * the name of one of the policy set's temporal leaves, whatever its type
+ * (`schema_augment.rs`, `reject_declared_leaf_names`): on an action the leaf
+ * is added to, its value would replace the attribute, and on any action a
+ * request could supply a value under the leaf's name.
+ */
+function declaredLeafName(s: CedarSchema, leaves: string[]): string | undefined {
+  if (!leaves.length) return undefined;
+  const namespace = (a: ActionInfo) => a.type.split('::').slice(0, -1).join('::');
+  const actions = [...s.actions.values()].sort((a, b) => {
+    const m = namespace(a), n = namespace(b);
+    return (m === n ? 0 : !m ? -1 : !n ? 1 : compareNames(m, n)) || str(a.id, b.id);
+  });
+  for (const a of actions) {
+    if (a.context.k !== 'record') continue;
+    const attrs = a.context.attrs;
+    const leaf = leaves.find((name) => attrs.has(name));
+    if (leaf !== undefined) {
+      return `schema augmentation failed: action \`${rustEscape(a.id, true)}\` declares a context attribute \`${leaf}\`, a name lowering reserves for the value of a temporal leaf; rename the attribute`;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Type check every policy against the schema. Returns what Cedar's validator,
  * as the Dogwood reference applies it, would report as errors; an empty list
- * means the policy set is accepted.
+ * means the policy set is accepted. `policies` is the whole policy set: the
+ * names of its leaves and the actions they are added to depend on all of it.
  */
 export function typecheckPolicies(policies: Policy[], schema: CedarSchema, options: TypecheckOptions = {}): TypeFinding[] {
   const out: TypeFinding[] = [];
@@ -789,11 +928,10 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
   // Lowering adds each leaf's value to the context, so a set with leaves may not read the context whole.
   const hasLeaves = policies.some((p) => p.conditions.some((c) => containsLeaf(c.expr)));
 
-  policies.forEach((p, index) => {
-    const found = new Map<string, TypeFinding['kind']>();
-    const report = (m: string, kind: TypeFinding['kind'] = 'type') => { if (!found.has(m)) found.set(m, kind); };
+  // Every rule is lowered before the schema is looked at again, as in the reference.
+  const lowered = policies.map((p, index): { lower: Lowering; body?: Core; error?: string } => {
+    const lower = new Lowering(options, `policy_${index}`);
     try {
-      const lower = new Lowering(options, `policy_${index}`);
       // Clauses are conjoined as a balanced tree in clause order, as the reference lowers them.
       let level = p.conditions.map((c) => (c.unless ? lower.not(lower.expr(c.expr)) : lower.expr(c.expr)));
       while (level.length > 1) {
@@ -801,7 +939,28 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
         for (let i = 0; i < level.length; i += 2) next.push(i + 1 < level.length ? lower.and(level[i]!, level[i + 1]!) : level[i]!);
         level = next;
       }
-      const body = level[0] ?? lower.lit(true);
+      return { lower, body: level[0] ?? lower.lit(true) };
+    } catch (e) {
+      if (!(e instanceof DogwoodError)) throw e;
+      return { lower, error: e.message };
+    }
+  });
+  // Where lowering succeeds, the reference next adds the leaves to the schema, and stops if a context already has one's name.
+  if (lowered.every((l) => l.error === undefined && !l.lower.syntax.length)) {
+    const declared = declaredLeafName(schema, lowered.flatMap((l) => l.lower.temporal));
+    if (declared !== undefined) return [{ policy: -1, kind: 'schema', message: declared }];
+  }
+  const targets = (c: ActionScope): Set<string> => graftTargets(schema, c);
+  // The provider values are one record, added to every action some rule with a provider leaf reaches.
+  const provider = new Set<string>();
+  policies.forEach((p, index) => { if (lowered[index]!.lower.provider) for (const u of targets(p.action)) provider.add(u); });
+
+  policies.forEach((p, index) => {
+    const found = new Map<string, TypeFinding['kind']>();
+    const report = (m: string, kind: TypeFinding['kind'] = 'type') => { if (!found.has(m)) found.set(m, kind); };
+    const { lower, body, error } = lowered[index]!;
+    try {
+      if (body === undefined) throw new DogwoodError(error!);
       for (const m of lower.syntax) report(m, 'syntax');
       if (lower.hoistedAttr) report(`the rule reads the request context attribute \`${lower.hoistedAttr}\`, a name reserved for the value of a temporal or provider leaf`, 'context');
       if (lower.wholeContext && hasLeaves) report('the rule reads the request context whole, not through one of its attributes, in a policy set with temporal or provider leaves', 'context');
@@ -823,9 +982,10 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
         report('unable to find an applicable action given the policy scope constraints', 'promoted');
       }
 
+      const grafted: Grafted = { temporal: lower.temporal.length ? targets(p.action) : new Set(), provider };
       let impossible = true;
       for (const env of envs) {
-        const checker = new EnvChecker(schema, env, lower);
+        const checker = new EnvChecker(schema, env, lower, grafted);
         const answer = checker.expect(NO_CAPS, condition, [BOOL], 0);
         for (const m of checker.errors) report(m);
         if (!isFalse(answer.ty)) impossible = false;
@@ -853,10 +1013,11 @@ function containsLeaf(e: Expr): boolean {
     const x = todo.pop();
     if (!x || typeof x !== 'object' || seen.has(x)) continue;
     seen.add(x);
-    if (Array.isArray(x)) { todo.push(...x); continue; }
+    // A loop, not an argument spread: a set literal may have a million elements.
+    if (Array.isArray(x)) { for (const y of x) todo.push(y); continue; }
     const t = (x as { t?: string }).t;
     if (t === 'temporal' || t === 'provider' || t === 'pcall') return true;
-    if ((x as { t?: string }).t !== undefined) todo.push(...Object.values(x));
+    if ((x as { t?: string }).t !== undefined) for (const y of Object.values(x)) todo.push(y);
   }
   return false;
 }

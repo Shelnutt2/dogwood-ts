@@ -99,6 +99,10 @@ const FAULTS = [
   'duplicate-macro', 'reserved-macro-name', 'scope-wrong-type', 'unknown-scope-action', 'cedar-type-error', 'template-slot', 'bad-effect',
   'event-duplicate-kind', 'event-pin-without-rhs', 'event-rhs-without-pin', 'event-unknown-type', 'event-wrong-binder', 'event-duplicate-field',
   'event-window-over-horizon', 'event-no-decision', 'event-pin-record', 'event-duplicate-directive', 'event-zero-cap', 'predicate-on-undeclared-principal',
+  // Rules the audit found (docs/validator-audit.md).
+  'trailing-comma-temporal', 'nested-past-unparenthesized', 'binder-reserved-name', 'macro-in-macro', 'cross-dialect-duplicate', 'has-true',
+  'record-key-true', 'mixed-unary', 'undeclared-action-literal', 'scope-duplicate-variable', 'def-trailing-comma', 'bare-cr-in-string', 'odd-whitespace',
+  'macro-plain-identifier', 'macro-undeclared-parameter', 'macro-constant-value', 'event-spaced-dots', 'event-bare-context-pin', 'event-odd-whitespace',
 ] as const;
 type Fault = (typeof FAULTS)[number];
 
@@ -126,9 +130,9 @@ class Gen {
   // ------------------------------------------------------------ spelling
 
   /** Optional space. */
-  o(): string { return this.r.weighted([[12, ''], [6, ' '], [1, '\n'], [1, '  '], [1, '\t'], [1, ' // note\n']]); }
+  o(): string { return this.r.weighted([[12, ''], [6, ' '], [1, '\n'], [1, '  '], [1, '\t'], [1, ' // note\n'], [0.3, ' // note\r'], [0.3, '\r\n']]); }
   /** Required space. */
-  s(): string { return this.r.weighted([[14, ' '], [2, '\n'], [1, '  '], [1, '\n  '], [1, ' // note\n']]); }
+  s(): string { return this.r.weighted([[14, ' '], [2, '\n'], [1, '  '], [1, '\n  '], [1, ' // note\n'], [0.3, ' // note\r'], [0.3, '\r\n']]); }
   list(items: string[], trailing = true): string {
     return items.join(`,${this.o() || ' '}`) + (trailing && items.length && this.r.chance(0.15) ? ',' : '');
   }
@@ -243,6 +247,7 @@ class Gen {
   evType(t: EvType, binder: string): string {
     if (t === 'principalType' || t === 'resourceType') return `${t}(${binder})`;
     if ('rec' in t) return `{${this.o()}${this.evFields(t.rec, binder)}${this.o()}}`;
+    if (t.k === 'Bool' && this.r.chance(0.3)) { this.tag('event:Boolean'); return 'Boolean'; }
     return t.k === 'entity' ? this.q(t.name) : this.renderTy(t);
   }
   evFields(fields: EvField[], binder: string): string {
@@ -279,6 +284,9 @@ class Gen {
       if (this.take('event-wrong-binder')) fields = `extra: principalType(Z), ${fields}`;
       if (this.take('event-duplicate-field')) fields = `${this.r.pick(['requestId: String, requestId: String', 'input: String', 'extra: Long, extra: String'])}, ${fields}`;
       if (this.take('event-pin-record')) fields = `pin grp: { a: String } = context.input, ${fields}`;
+      if (this.take('event-spaced-dots')) fields = `. . .inputs(${e.binder})`;
+      if (this.take('event-bare-context-pin')) fields = `pin extra: String = context, ${fields}`;
+      if (this.take('event-odd-whitespace')) fields = `${this.r.pick(['\f', '\v', '\u00a0', '\uFEFF', '\u2028'])}${fields}`;
       if (k.decision) this.tag('event:decision');
       return `${k.decision ? `decision${this.s()}` : ''}event${this.o()}<${this.o()}${e.binder}${this.o()}>${this.o()}::${this.o()}${k.name}${this.o()}{${this.o()}${fields}${this.o()}}`;
     });
@@ -460,6 +468,7 @@ class Gen {
       const cut = 1 + r.int(shuffled.length - 1);
       return `${head}{${this.o()}${shuffled.slice(0, cut).join(', ')}${this.o()}}{${shuffled.slice(cut).join(', ')}}`;
     }
+    if (shuffled.length && this.take('trailing-comma-temporal')) return `${head}{${shuffled.join(', ')},}`;
     if (r.chance(0.05)) { this.tag('temporal:field_block'); return `${head}{${shuffled.join(', ')}}{}`; }
     return `${head}${this.o()}{${this.o()}${shuffled.join(`,${this.o() || ' '}`)}${this.o()}}`;
   }
@@ -489,6 +498,7 @@ class Gen {
       return `formerly${this.s()}${this.window()}${this.s()}(${this.predicate(bind)} && ${this.past([], depth + 1)})`;
     }
     this.tag(`temporal:${op}`);
+    if (this.take('nested-past-unparenthesized')) return `${op} ${this.window()} ${r.pick(['formerly', 'previous'])} ${this.window()} ${this.predicate(bind)}`;
     if (this.take('bare-conjunction-body')) return `${op} ${this.window()} ${this.predicate(bind)} && ${this.predicate()} since`;
     return `${op}${this.s()}${this.window()}${this.s()}${this.atom(bind, depth + 1)}`;
   }
@@ -526,7 +536,7 @@ class Gen {
   exists(depth: number): string {
     const r = this.r;
     this.tag('temporal:exists');
-    const v = { name: this.varName(), ty: this.bindableTy() };
+    const v = { name: this.take('binder-reserved-name') ? r.pick(['context', 'action', 'principal', 'resource']) : this.varName(), ty: this.bindableTy() };
     const head = `exists${this.o() || ' '}${this.binder(v.name, v.ty)}${this.o()}.${this.o() || ' '}`;
     if (this.take('unused-exists')) return `${head}${this.past([], depth + 1)}`;
     if (this.take('restrictor-negated')) return `${head}!${this.past([v], depth + 1)}`;
@@ -623,6 +633,15 @@ class Gen {
         const w = this.window().replace(/^within\s+/, '');
         if (this.take('recursive-macro')) { this.defs.set(name, `def temporal ${name}(?w, ?p) { formerly within ?w ${name}(?w, ?p) };`); return `${name}(${w}, ${this.predicate()})`; }
         if (this.take('sigil-in-policy')) return r.pick([`formerly within ?w ${this.predicate()}`, `exists ($t: Timepoint). formerly within 1h (${this.predicate()} && tp($t))`, `?p`, `formerly within 1h ?p{ requestId: "a" }`]);
+        if (this.take('macro-plain-identifier')) { this.defs.set(name, `def temporal ${name}(?w, ?p) { exists (t: Timepoint). formerly within ?w (?p && tp(t)) };`); return r.chance(0.5) ? `${name}(${w}, ${this.predicate()})` : this.predicate(); }
+        if (this.take('macro-undeclared-parameter')) { this.defs.set(name, `def temporal ${name}(?w, ?p) { formerly within ${r.pick(['?v ?p', '?w ?q', '?w ?p{ requestId: ?z }'])} };`); return r.chance(0.5) ? `${name}(${w}, ${this.predicate()})` : this.predicate(); }
+        if (this.take('macro-constant-value')) { this.defs.set(name, `def temporal ${name}(?w, ?p) { ${r.pick(['1', '"a"', '*', 'context.input', '[count for ($t: Timepoint). where (formerly within ?w (?p && tp($t)))]'])} };`); return this.predicate(); }
+        if (r.chance(0.15)) {
+          // A value body that is arithmetic over aggregations loads as long as nothing calls it (arithmetic is refused where it is used).
+          this.tag('temporal:arithmetic-value-body');
+          this.defs.set(name, `def temporal ${name}(?w, ?p) { ${r.pick(['(count for ($t: Timepoint). where (formerly within ?w (?p && tp($t)))) + 1', '2 * (count for ($t: Timepoint). where (formerly within ?w (?p && tp($t))))', '(count for ($t: Timepoint). where (formerly within ?w (?p && tp($t)))) - (count for ($u: Timepoint). where (previous within ?w (?p && tp($u))))'])} };`);
+          return this.predicate();
+        }
         const shape = r.pick(['once', 'refine', 'fresh', 'value']);
         if (shape === 'once') { this.defs.set(name, `def temporal ${name}(?w, ?p) { formerly within ?w ?p };`); return `${name}(${w}, ${this.predicate()})`; }
         if (shape === 'refine') { this.tag('temporal:sigil-refinement'); this.defs.set(name, `def temporal ${name}(?w, ?p) { formerly within ?w ?p{ requestId: * } };`); return `${name}(${w}, ${this.predicate().replace(/\{[^]*$/, '{}')})`; }
@@ -644,6 +663,7 @@ class Gen {
     const parts = Array.from({ length: n }, () => this.conjunct(depth));
     if (this.take('static-conjunct')) parts.splice(r.int(parts.length + 1), 0, r.pick(['1 == 1', 'true == true', `${this.contextTerm(LONG) ?? '2'} > 1`, '"a" != "b"']));
     if (this.take('unbound-variable')) parts.push(r.pick([`formerly within 1h ${this.predicate().replace(/\{[^]*$/, '{ requestId: loose }')}`, `loose > 1`, `formerly within 1h (${this.predicate()} && tp(loose))`]));
+    if (this.take('undeclared-action-literal')) parts.push(`exists (ax: ${this.q('User')}). formerly within 1h (${this.predicate([{ name: 'ax', ty: ent('User') }])} && ax != ${this.action('Nope')})`);
     if (this.ev?.maxHorizon && this.take('horizon-over-cap')) {
       // A chain of windows, each within the window cap, that together look back further than the horizon.
       const cap = this.maxWindow();
@@ -669,7 +689,7 @@ class Gen {
     const options: [number, () => string][] = [
       [of('Long').length ? 5 : 0, () => { this.tag('policy:comparison'); return `${r.pick(of('Long')).path}${this.o() || ' '}${r.pick(['<', '<=', '>', '>=', '==', '!='])}${this.o() || ' '}${this.literal(LONG, false)}`; }],
       [of('Long').length ? 2 : 0, () => { this.tag('policy:arithmetic'); const p = r.pick(of('Long')).path; return r.pick([`${p} + 1 > 2`, `${p} - ${p} == 0`, `${p} * 2 < 100`, `-${p} < 0`, `- - ${p} > 0`, `2 * ${p} + 1 != 3`]); }],
-      [of('String').length ? 4 : 0, () => { this.tag('policy:string-test'); const p = r.pick(of('String')).path; return r.pick([`${p} == ${this.literal(STRING, false)}`, `${p} like "a*"`, `${p} like "*"`, `${p} like "a\\*b"`, `${p} != "x"`, `[${this.str('a')}, "b"].contains(${p})`]); }],
+      [of('String').length ? 4 : 0, () => { this.tag('policy:string-test'); const p = r.pick(of('String')).path; if (r.chance(0.08)) { this.tag('policy:string-continuation'); return `${p} != "a\\\n      b"`; } return r.pick([`${p} == ${this.literal(STRING, false)}`, `${p} like "a*"`, `${p} like "*"`, `${p} like "a\\*b"`, `${p} != "x"`, `[${this.str('a')}, "b"].contains(${p})`]); }],
       [of('Bool').length ? 3 : 0, () => { this.tag('policy:bool-attr'); const p = r.pick(of('Bool')).path; return r.pick([p, `!${p}`, `${p} == true`, `!!${p}`, `(${p})`]); }],
       [of('decimal').length ? 2 : 0, () => { this.tag('policy:method-call'); return `${r.pick(of('decimal')).path}.${r.pick(['lessThan', 'lessThanOrEqual', 'greaterThan', 'greaterThanOrEqual'])}(${this.literal(DECIMAL, false)})`; }],
       [of('set').length ? 2 : 0, () => { this.tag('policy:method-call'); const p = r.pick(of('set')).path; return r.pick([`${p}.contains("a")`, `${p}.containsAll(["a", "b"])`, `${p}.containsAny(["a"])`, `!${p}.isEmpty()`, `${p}.contains("a",)`]); }],
@@ -687,7 +707,7 @@ class Gen {
       [principalIsUser ? 3 : 0, () => {
         this.tag('policy:attribute');
         const attr = r.pick(user.attrs);
-        const p = r.chance(0.8) ? `principal.${attr.name}` : `principal[${this.str(attr.name)}]`;
+        const p = r.chance(0.8) ? `principal.${attr.name}` : r.chance(0.7) ? `principal[${this.str(attr.name)}]` : `principal[(${this.str(attr.name)})]`;
         const guard = attr.opt ? `principal has ${attr.name} && ` : '';
         const test = attr.ty.k === 'Long' ? `${p} >= 1` : attr.ty.k === 'String' ? `${p} == "a"` : attr.ty.k === 'Bool' ? p : attr.ty.k === 'decimal' ? `${p}.lessThan(decimal("2.0"))`
           : attr.ty.k === 'set' ? `${p}.contains("a")` : attr.ty.k === 'entity' ? `${p} == principal` : `${p}.city == "x"`;
@@ -703,6 +723,15 @@ class Gen {
         this.tag('policy:def-cedar'); this.tag('policy:macro-call');
         const name = this.name('check');
         const long = of('Long');
+        if (this.take('macro-in-macro')) { this.defs.set(name, `def cedar ${name}a(?x) { ?x > 1 };\ndef cedar ${name}(?x) { ${name}a(?x) };`); return r.chance(0.5) ? `${name}(3)` : 'true'; }
+        if (this.take('cross-dialect-duplicate')) { this.defs.set(name, r.pick([`def cedar ${name}(?x) { ?x > 1 };\ndef temporal ${name}(?w, ?p) { formerly within ?w ?p };`, `def temporal ${name}(?w, ?p) { formerly within ?w ?p };\ndef cedar ${name}(?x) { ?x > 1 };`])); return r.chance(0.5) ? `${name}(3)` : 'true'; }
+        if (this.take('def-trailing-comma')) { this.defs.set(name, `def cedar ${name}(?x, ?y,) { ?x > ?y };`); return r.chance(0.5) ? `${name}(3, 2)` : 'true'; }
+        if (r.chance(0.12)) {
+          // No parameters: the call takes nothing, or a lone comma.
+          this.tag('policy:zero-argument-macro');
+          this.defs.set(name, `def cedar ${name}() { ${long.length ? `${r.pick(long).path} >= 0` : 'true'} };`);
+          return `${name}(${r.pick(['', '', ',', ' , '])})`;
+        }
         if (this.take('duplicate-macro')) { this.defs.set(name, `def cedar ${name}(?x) { ?x > 1 };\ndef cedar ${name}(?x) { ?x > 2 };`); return `${name}(3)`; }
         if (this.take('reserved-macro-name')) { const bad = r.pick(['decimal', 'ip', 'formerly', 'count', 'tp', 'true', 'in', 'where']); this.defs.set(bad, `def ${r.pick(['cedar', 'temporal'])} ${bad}(?x) { ?x };`); return 'true'; }
         this.defs.set(name, `def cedar ${name}(?x, ?y) { ?x > ?y${r.chance(0.3) ? ' && ?y >= 0' : ''} };`);
@@ -710,6 +739,10 @@ class Gen {
       }],
     ];
     const expr = r.weighted(options.map(([w, f]) => [w, f] as const))();
+    if (this.take('has-true')) return r.pick(['context has true', '{ a: 1 } has false', `${expr} && principal has true`]);
+    if (this.take('record-key-true')) return r.pick(['{ true: 1 }["true"] == 1', '{ a: 1, false: 2 }.a == 1']);
+    if (this.take('mixed-unary')) return r.pick(['!-1 < 2', '-!true == 1', `!-(1) == 2 || ${expr}`]);
+    if (this.take('bare-cr-in-string')) return r.pick(['"a\rb" == "a"', `${expr} && "\r" != ""`]);
     if (this.take('cedar-type-error')) return r.pick([`${expr} && 1`, `"a" < 2`, `principal.nope == 1`, `context.nope`, `1 + "a" == 2`, `principal like "a"`, `[1, "a"].contains(1)`, `${expr} == 3`]);
     return expr;
   }
@@ -725,12 +758,18 @@ class Gen {
     this.tag(`policy:scope-${form}`);
     const parent = t === 'User' ? 'Team' : t;
     switch (form) {
-      case 'eq': return `${v}${this.o() || ' '}==${this.o() || ' '}${this.uid(t, r.pick(['alice', 'd1']))}`;
-      case 'in': return `${v} in ${this.uid(parent, 'g')}`;
+      case 'eq': { const e = this.uid(t, r.pick(['alice', 'd1'])); return `${v}${this.o() || ' '}==${this.o() || ' '}${this.paren(e)}`; }
+      case 'in': return `${v} in ${this.paren(this.uid(parent, 'g'))}`;
       case 'is': return `${v} is ${this.q(t)}`;
       case 'is-in': return `${v} is ${this.q(t)} in ${this.uid(parent, 'g')}`;
       default: return v;
     }
+  }
+  /** A scope operand, now and then in parentheses (the scope takes an expression there). */
+  paren(e: string): string {
+    if (!this.r.chance(0.1)) return e;
+    this.tag('policy:scope-parenthesized');
+    return this.r.chance(0.8) ? `(${e})` : `((${this.o()}${e}))`;
   }
   policy(index: number): string {
     const r = this.r;
@@ -744,8 +783,8 @@ class Gen {
     let actionScope: string;
     this.tag(`policy:action-${form}`);
     if (this.take('unknown-scope-action')) actionScope = `action == ${this.action('Nope')}`;
-    else if (form === 'eq') actionScope = `action${this.o() || ' '}==${this.o() || ' '}${this.action(one.id)}`;
-    else if (form === 'in-list') actionScope = `action in [${this.list(r.sample(actions, 1 + r.int(2)).map((a) => this.action(a.id)))}]`;
+    else if (form === 'eq') actionScope = `action${this.o() || ' '}==${this.o() || ' '}${this.paren(this.action(one.id))}`;
+    else if (form === 'in-list') actionScope = `action in ${this.paren(`[${this.list(r.sample(actions, 1 + r.int(2)).map((a) => this.paren(this.action(a.id))))}]`)}`;
     else if (form === 'in-group') { const g = this.world.actions.find((a) => a.id === 'All'); actionScope = g ? `action in ${this.action('All')}` : `action in ${this.action(one.id)}`; }
     else actionScope = 'action';
     const principal = this.entityScope('principal', this.scopeAction?.principals ?? ['User']);
@@ -772,10 +811,17 @@ class Gen {
     }
     const annotations: string[] = [];
     if (r.chance(0.2)) { this.tag('policy:annotation'); annotations.push(r.pick([`@id("p${index}")`, '@note', '@reason("why")', '@if("x")', '@permit', `@id("p${index}")\n@tag("t")`])); }
+    else if (r.chance(0.04)) { this.tag('policy:annotation-spaced'); annotations.push(r.pick(['@ note', '@\n  reason("why")', '@ // c\nnote("x")'])); }
     let effect = r.chance(0.6) ? 'permit' : 'forbid';
     if (this.take('bad-effect')) effect = r.pick(['allow', 'Permit', 'deny', 'if']);
     this.tag(`policy:${effect}`);
-    const scope = `${principal},${this.o() || ' '}${actionScope},${this.o() || ' '}${resource}${r.chance(0.1) ? ',' : ''}`;
+    // The scope names each variable at most once, in any order; one that is left out is unconstrained.
+    let parts = [principal, actionScope, resource];
+    if (r.chance(0.12)) { this.tag('policy:scope-omitted'); parts = parts.filter((x) => !['principal', 'action', 'resource'].includes(x) || r.chance(0.3)); }
+    if (r.chance(0.1)) { this.tag('policy:scope-reordered'); parts = r.shuffle(parts); }
+    if (this.take('scope-duplicate-variable')) parts.splice(r.int(parts.length + 1), 0, r.pick(['principal', 'action', 'resource', 'context', 'principal == ?principal', 'x']));
+    let scope = `${parts.join(`,${this.o() || ' '}`)}${r.chance(0.1) ? ',' : ''}`;
+    if (this.take('odd-whitespace')) scope = `${r.pick(['\f', '\v', '\u00a0', '\uFEFF', '\u2028', '\u0085'])}${scope}`;
     return `${annotations.length ? annotations.join('\n') + '\n' : ''}${effect}${this.o()}(${this.o()}${scope}${this.o()})${clauses.length ? '\n' + clauses.join('\n') : ''}${this.o()};`;
   }
 }
