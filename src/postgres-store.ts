@@ -45,7 +45,7 @@ import { LIMIT_CODES, messageOf, type LimitCode } from './errors.ts';
 import { testHooks } from './internal/test-hooks.ts';
 import { DogwoodError } from './lexer.ts';
 import { member, own, ownCopy } from './own.ts';
-import { DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, MAX_GAP_CAUSE_LENGTH, STORE_WIDE, checkedKeyLength, estimateBytes, gapMatches, type AsyncDecideFn, type AsyncHistoryStore, type GapFilter, type HistoryGap, type HistoryWindow, type PruneResult, type RecordRequest, type RecordResult, type Retention } from './store.ts';
+import { DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, MAX_GAP_CAUSE_LENGTH, STORE_WIDE, checkedKeyLength, causeFilter, estimateBytes, type AsyncDecideFn, type AsyncHistoryStore, type GapFilter, type HistoryGap, type HistoryWindow, type PruneResult, type RecordRequest, type RecordResult, type Retention } from './store.ts';
 import type { Event } from './trace.ts';
 import { CachedWindow, WindowCache, type WindowCacheOptions, type WindowCacheStats } from './window-cache.ts';
 
@@ -386,7 +386,7 @@ export class PostgresStore implements AsyncHistoryStore {
    * `written` the ones a confirmed commit wrote: a loss is never taken out
    * on the strength of anything else.
    */
-  private pending = new Map<string, { total: number; written: number; cause: string; error: string }>();
+  private pending = new Map<string, Pending>();
   private maxPendingGaps: number;
   private retry: { timer: ReturnType<typeof setTimeout> | undefined; delay: number; running: Promise<void> | undefined } = { timer: undefined, delay: RETRY_FIRST_MS, running: undefined };
   private closed = false;
@@ -915,12 +915,13 @@ export class PostgresStore implements AsyncHistoryStore {
     const k = checkedKey(key), why = causeOut(cause), maxHorizon = own(retention, 'maxHorizon');
     const view = (row: Record<string, unknown>): HistoryGap => gapView(k, int(row['gap_at'], 'gap time'), int(row['gap_count'], 'gap count'), why, maxHorizon);
     // Where the loss is kept meanwhile: under its key, or (no room for another key) as the pending store-wide gap.
-    const kept = this.closed ? undefined : this.keep(k, why, 'not attempted yet');
+    const loss = this.closed ? undefined : this.keep(k, why, 'not attempted yet');
+    const kept = loss?.key;
     try {
       // Kept under its own key, the write is of everything pending on the key. Kept store-wide, this is an
       // attempt to file this one loss under its key after all, and the store-wide gap is left to the others.
       const row = await this.writeNow(k, why, kept === k ? 0 : 1, kept === k, true);
-      if (kept !== undefined && kept !== k) this.settleOne(kept);
+      if (loss && kept !== k) this.settleOne(loss);
       return view(row!);
     } catch (e) {
       const error = messageOf(e);
@@ -982,8 +983,8 @@ export class PostgresStore implements AsyncHistoryStore {
     const wrote: Wrote[] = [];
     for (const k of key === undefined || key === STORE_WIDE ? [STORE_WIDE] : [key, STORE_WIDE]) {
       const entry = this.pending.get(k);
-      if (!entry || entry.total <= entry.written) continue;
-      const upTo = entry.total, n = upTo - entry.written;
+      if (!entry) continue;
+      const upTo = entry.total, n = outstanding(entry);
       if (k !== key) await this.lock(client, this.lockId(STORE_WIDE));
       await this.writeGap(client, k, entry.cause, n);
       wrote.push({ key: k, entry, upTo });
@@ -1004,7 +1005,7 @@ export class PostgresStore implements AsyncHistoryStore {
       await this.lock(client, this.lockId(key), this.gapLockTimeout);
       const entry = this.pending.get(key);
       const upTo = entry ? entry.total : 0;
-      const n = extra + (entry ? Math.max(upTo - entry.written, 0) : 0);
+      const n = extra + (entry ? outstanding(entry) : 0);
       let row: Record<string, unknown> | undefined;
       if (n > 0) {
         row = await this.writeGap(client, key, cause ?? entry!.cause, n);
@@ -1023,40 +1024,46 @@ export class PostgresStore implements AsyncHistoryStore {
     return row;
   }
 
-  /** Put one refused history event on the pending list. Returns the key it is kept under. */
-  private keep(key: string, cause: string, error: string): string {
+  /** Put one refused history event on the pending list. Returns where: the key and entry it is kept under, and its number there. */
+  private keep(key: string, cause: string, error: string): Loss {
     if (this.pending.size === 0) this.retry.delay = RETRY_FIRST_MS;
     let entry = this.pending.get(key);
     if (!entry) {
       const keys = this.pending.size - (this.pending.has(STORE_WIDE) ? 1 : 0);
       // No room to remember which key: the loss is not dropped, so it becomes every key's.
       if (key !== STORE_WIDE && keys >= this.maxPendingGaps) return this.keep(STORE_WIDE, cause, error);
-      entry = { total: 0, written: 0, cause, error };
+      entry = { total: 0, written: 0, filed: new Set(), cause, error };
       this.pending.set(key, entry);
     }
     entry.total++;
     entry.cause = cause;
     entry.error = error;
-    return key;
+    return { key, entry, n: entry.total };
   }
-  private forget(key: string): void {
-    this.pending.delete(key);
+  /** The losses of `entry` up to number `upTo` are dealt with: off the list with them, and with the entry when nothing later is on it. */
+  private dealtWith(key: string, entry: Pending, upTo: number): void {
+    // The entry as it was: one made since, for the same key, holds losses this is not about.
+    if (this.pending.get(key) !== entry) return;
+    if (upTo > entry.written) {
+      entry.written = upTo;
+      for (const n of entry.filed) if (n <= upTo) entry.filed.delete(n);
+    }
+    while (entry.filed.delete(entry.written + 1)) entry.written++;
+    if (entry.written >= entry.total) this.pending.delete(key);
   }
   /** A commit that wrote these is confirmed: they are in the database. */
   private settle(wrote: readonly Wrote[]): void {
-    for (const w of wrote) {
-      // The entry as it was written from: one made since, for the same key, holds losses this commit did not write.
-      if (this.pending.get(w.key) !== w.entry) continue;
-      if (w.upTo > w.entry.written) w.entry.written = w.upTo;
-      if (w.entry.written >= w.entry.total) this.forget(w.key);
-    }
+    for (const w of wrote) this.dealtWith(w.key, w.entry, w.upTo);
   }
-  /** One of the losses kept under `key` is in the database after all (under its own key). */
-  private settleOne(key: string): void {
-    const entry = this.pending.get(key);
-    if (!entry) return;
-    entry.written = Math.min(entry.total, entry.written + 1);
-    if (entry.written >= entry.total) this.forget(key);
+  /**
+   * One loss that was kept store-wide, for want of room, is in the database
+   * under its own key after all. That one and no other: a loss kept since is
+   * still pending, whatever has happened to this one's entry meanwhile.
+   */
+  private settleOne(loss: Loss): void {
+    if (this.pending.get(loss.key) !== loss.entry || loss.n <= loss.entry.written) return;
+    loss.entry.filed.add(loss.n);
+    this.dealtWith(loss.key, loss.entry, loss.entry.written);
   }
 
   /** Try again later: one attempt at every pending gap, then a longer wait, for as long as any is pending. */
@@ -1079,7 +1086,7 @@ export class PostgresStore implements AsyncHistoryStore {
     const keys = [...this.pending.keys()].sort((a, b) => Number(b === STORE_WIDE) - Number(a === STORE_WIDE));
     for (const key of keys) {
       const entry = this.pending.get(key);
-      if (!entry || entry.total <= entry.written) continue;
+      if (!entry) continue;
       try { await this.writeNow(key, undefined, 0, false, false); } catch (e) {
         entry.error = messageOf(e);
         // A key that is busy (lock_timeout, SQLSTATE 55P03) says nothing about the next key. Anything else does: stop until the next round.
@@ -1099,8 +1106,8 @@ export class PostgresStore implements AsyncHistoryStore {
   }
   private pendingOn(key: string): PendingGap | undefined {
     const entry = this.pending.get(key);
-    if (!entry || entry.total <= entry.written) return undefined;
-    const gap: PendingGap = { key, cause: entry.cause, count: entry.total - entry.written, error: entry.error };
+    if (!entry) return undefined;
+    const gap: PendingGap = { key, cause: entry.cause, count: outstanding(entry), error: entry.error };
     if (key === STORE_WIDE) gap.storeWide = true;
     return gap;
   }
@@ -1142,9 +1149,9 @@ export class PostgresStore implements AsyncHistoryStore {
       this.checkBinding(bound);
       // What this process still had pending for the key is part of what is acknowledged: written, then cleared with the rest.
       const entry = this.pending.get(k);
-      if (entry && entry.total > entry.written) {
+      if (entry) {
         const upTo = entry.total;
-        await this.writeGap(client, k, entry.cause, upTo - entry.written);
+        await this.writeGap(client, k, entry.cause, outstanding(entry));
         wrote.push({ key: k, entry, upTo });
       }
       const r = await client.query(
@@ -1164,8 +1171,14 @@ export class PostgresStore implements AsyncHistoryStore {
   /**
    * Clear every gap `filter` names (all of them, the store-wide one
    * included, without a filter), in one statement. Resolves with how many
-   * were cleared. What this process had pending and had not written is
-   * cleared with them.
+   * were cleared. What this process had pending when this was called is
+   * cleared with them, and counted (a key with both counts twice).
+   *
+   * Nothing refused after the call is cleared from the pending list: a loss
+   * that arrives while this runs stays pending, and denies. Nor is a pending
+   * gap that another transaction (the background retry, a call on the key)
+   * is writing at this moment: it commits after this, and its key has a gap
+   * again. Look at `gaps()` and `pendingGaps()` afterwards.
    *
    * No key's lock is taken: the statement locks the rows it clears, each key's
    * before the store-wide one, which is the order every other writer takes
@@ -1174,8 +1187,9 @@ export class PostgresStore implements AsyncHistoryStore {
    * while this runs opens its gap again afterwards.
    */
   async acknowledgeGaps(filter?: GapFilter): Promise<number> {
-    gapMatches(filter, '');
-    const prefix = filter === undefined || filter === null ? undefined : own(filter, 'cause');
+    const prefix = causeFilter(filter);
+    // What is acknowledged of the pending list is what is on it now, before the database is asked.
+    const acknowledged = [...this.pending].filter(([, entry]) => entry.cause.startsWith(prefix ?? '')).map(([key, entry]): Wrote => ({ key, entry, upTo: entry.total }));
     const { keys } = this.t;
     const cleared = await this.transaction(async (client) => {
       this.checkBinding(one(await client.query(`SELECT ${this.bound}`, []), 'binding'));
@@ -1189,11 +1203,11 @@ export class PostgresStore implements AsyncHistoryStore {
       );
       return int(one(r, 'acknowledge gaps')['n'], 'gaps cleared');
     });
-    // Pending losses the database has not seen are acknowledged with the rest; one being written now by another call commits after this, and stands.
     let pending = 0;
-    for (const [key, entry] of [...this.pending]) {
-      if (entry.total <= entry.written || !gapMatches(filter, entry.cause)) continue;
-      this.pending.delete(key);
+    for (const { key, entry, upTo } of acknowledged) {
+      // Written by another transaction since: it is in the database, and was cleared there or stands.
+      if (this.pending.get(key) !== entry || upTo <= entry.written) continue;
+      this.dealtWith(key, entry, upTo);
       pending++;
     }
     return cleared + pending;
@@ -1333,7 +1347,19 @@ export class PostgresStore implements AsyncHistoryStore {
 class Refusal extends Error {}
 
 /** A pending gap as a transaction wrote it: which entry, and how many of its refused events that covers. */
-interface Wrote { key: string; entry: { total: number; written: number; cause: string; error: string }; upTo: number }
+interface Wrote { key: string; entry: Pending; upTo: number }
+/**
+ * The refused events of one key whose gap is not known to be in the database.
+ * They are numbered from 1 as they come: `total` have come, the first
+ * `written` are dealt with (written and committed, or acknowledged), and so
+ * are the later ones in `filed` (each written under its own key; only the
+ * store-wide entry has any).
+ */
+interface Pending { total: number; written: number; filed: Set<number>; cause: string; error: string }
+/** One refused event on the pending list: its number in `entry`, which was kept under `key`. */
+interface Loss { key: string; entry: Pending; n: number }
+/** How many refused events of `entry` are still to be written. Never 0 for an entry that is on the list. */
+const outstanding = (entry: Pending): number => entry.total - entry.written - entry.filed.size;
 const NOTHING: readonly Wrote[] = Object.freeze([]);
 
 /**

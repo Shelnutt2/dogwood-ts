@@ -459,4 +459,4 @@ export class PostgresEngine {
 
 /** The engine options the Postgres engine passes on. */
 const ENGINE_KEYS = ['policies', 'schema', 'eventSchema', 'macros', 'onPolicyError', 'historyLimit', 'maxEventBytes', 'maxWindowBytes', 'stepBudget', 'providers',
-  'maxPendingPerKey', 'maxPending', 'onHistoryGap', 'onRefused', 'experimentalArithmetic', 'incremental'] as const satisfies readonly (keyof Options)[];
+  'maxPendingPerKey', 'maxPending', 'maxPendingBytes', 'onHistoryGap', 'onRefused', 'experimentalArithmetic', 'incremental'] as const satisfies readonly (keyof Options)[];

@@ -252,6 +252,21 @@ function entries(m: unknown, what: string, f: (v: unknown, k: unknown) => void):
   try { size = mapSizeOf.call(m as Map<unknown, unknown>); } catch { return refuse(`${what} is not a Map`); }
   if (size > 0) mapForEach.call(m as Map<unknown, unknown>, f);
 }
+/**
+ * The length of a caller's array, read once: a number that is a length,
+ * whatever a proxy answers, and no more than one event's values can be at
+ * `each` values an element. Everything sized or counted by it uses this.
+ */
+function lengthOf(a: unknown, what: string, each: number, t: Tally): { items: readonly unknown[]; n: number } {
+  if (!isArray(a)) return refuse(`${what} are not an array`);
+  const items: readonly unknown[] = a;
+  const n: unknown = items.length;
+  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) return refuse(`${what} are an array whose length is not a length`);
+  // Each element counts itself when it is read; this only fails early on a huge array.
+  countValue(t, each * n);
+  t.values -= each * n;
+  return { items, n };
+}
 
 function uidOf(x: unknown, what: string, t: Tally): EntityUid {
   const o = plain(x, what);
@@ -312,13 +327,10 @@ function valueOf(x: unknown, depth: number, t: Tally, keep: boolean): Value {
       return { k, v, prefix, bits };
     }
     case 'set': {
-      const items = prop(o, 'items', 'a value');
-      if (!isArray(items)) return refuse('not a value: a set whose items are not an array');
-      const n = items.length;
-      countValue(t, 1 + n);
+      countValue(t);
+      const { items, n } = lengthOf(prop(o, 'items', 'a value'), 'not a value: a set whose items', 1, t);
       t.bytes += COST.set + arrayBytes(n);
       const out: Value[] = new Array<Value>(n);
-      t.values -= n; // each item counts itself below; the line above only fails early on a huge set
       for (let i = 0; i < n; i++) out[i] = valueOf(items[i], depth + 1, t, keep);
       return { k, items: out };
     }
@@ -349,11 +361,10 @@ function entitiesOf(m: unknown, t: Tally): Map<string, EntityData> {
     const o = plain(x, 'an entity');
     // The entity, its uid and the uid's two strings, its attribute record and its parent list.
     countValue(t, 6);
-    const parents = prop(o, 'parents', 'an entity');
-    if (!isArray(parents)) return refuse('an entity\'s parents are not an array');
-    t.bytes += COST.entity + arrayBytes(parents.length);
-    const up: EntityUid[] = new Array<EntityUid>(parents.length);
-    for (let i = 0; i < parents.length; i++) up[i] = uidOf(parents[i], 'an entity\'s parent', t);
+    const { items: parents, n } = lengthOf(prop(o, 'parents', 'an entity'), 'an entity\'s parents', 3, t);
+    t.bytes += COST.entity + arrayBytes(n);
+    const up: EntityUid[] = new Array<EntityUid>(n);
+    for (let i = 0; i < n; i++) up[i] = uidOf(parents[i], 'an entity\'s parent', t);
     const tags = prop(o, 'tags', 'an entity');
     const attrs = fieldsOf(prop(o, 'attrs', 'an entity'), 'an entity\'s attrs', 0, t, true);
     let tagged: Map<string, Value> | undefined;

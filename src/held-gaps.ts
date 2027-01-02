@@ -24,7 +24,7 @@
  *   many distinct keys, never one event: a key is at most `MAX_KEY_LENGTH`
  *   characters (`partitionKey`), so the keys need no bound of their own.
  */
-import { MAX_GAP_CAUSE_LENGTH, STORE_WIDE, clearsAt, gapMatches, type GapFilter, type HistoryGap, type Retention } from './store.ts';
+import { MAX_GAP_CAUSE_LENGTH, STORE_WIDE, clearsAt, causeFilter, type GapFilter, type HistoryGap, type Retention } from './store.ts';
 
 /** Most partition keys whose gap an engine keeps itself (at most 40 MB of key text, at `MAX_KEY_LENGTH` each). */
 export const MAX_HELD_GAPS = 10_000;
@@ -115,9 +115,10 @@ export class HeldGaps {
 
   /** Clear every gap `filter` names (all of them, without one), the store-wide one included. Returns how many. */
   acknowledgeAll(filter?: GapFilter): number {
+    const prefix = causeFilter(filter) ?? '';
     let cleared = 0;
     for (const [key, gap] of this.gaps) {
-      if (!gapMatches(filter, gap.cause)) continue;
+      if (!gap.cause.startsWith(prefix)) continue;
       this.drop(key);
       cleared++;
     }

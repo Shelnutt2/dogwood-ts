@@ -19,7 +19,7 @@ import { DogwoodError } from './lexer.ts';
  * - `hierarchy-budget`: following a hierarchy took more than `MAX_HIERARCHY_STEPS`: at load, the entity
  *   types and action groups the policies name; in a decision made without a step budget, the entities above one.
  * - `history-gap`: the key has an open gap in its history (`onHistoryGap: 'deny'`).
- * - `queue-full`: too many decisions are waiting (`maxPendingPerKey`, `maxPending`).
+ * - `queue-full`: too many decisions are waiting (`maxPendingPerKey`, `maxPending`), or they hold too much history (`maxPendingBytes`).
  * - `stale-replay`: an idempotency-key replay found a stored allow it may not
  *   return (made under other policies, too old, or on a key with a gap).
  */
