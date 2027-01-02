@@ -37,18 +37,30 @@ binaries installed; no Docker):
 - src/cedar-schema.ts: the Cedar schema as Cedar resolves it (types, hierarchy, actions)
 - src/typecheck.ts: Cedar's strict-mode validator for scopes and plain `when { ... }`
 - src/internal/unvalidated.ts: the key to loading without validation; tests only, never exported
+- src/internal/test-hooks.ts: `unsafeSetTestHooks` (the Postgres store's test clock, hash and lock
+  switches); tests only, never exported
+- scripts/dist-stubs.mjs: the inert stubs `npm run build` puts in `dist/internal/` in place of those
+  two modules, so the published package has no way to skip validation and no test hooks;
+  `npm run pack:check` proves it from the installed tarball by importing every shipped file by path
+- src/errors.ts: `EngineLimitError` (with a `code`: step budget, hierarchy budget, history gap, full
+  queue, stale replay) and `CedarEvaluationError`, the only kind `onPolicyError: 'skip'` may skip
+- src/own.ts: own-property reads; options and records are never read through the prototype chain
+- src/snapshot.ts: the boundary: the caller's event is read once into a detached copy, payloads are
+  checked, and the reference's bounds on one event are applied
 - src/cedar.ts: Cedar expression evaluator
-- src/temporal.ts: past-time evaluation over a history array (naive rescans)
+- src/temporal.ts: past-time evaluation over one partition key's history array (naive rescans)
 - src/schema.ts: the run-time view of the Cedar schema (derived from cedar-schema.ts) and Dogwood event schemas
-- src/engine.ts: `Engine.process(event)`, `processAsync`; event conformance, pins, decision rule;
+- src/engine.ts: `Engine.process(event)`, `processAsync`; event conformance, pins, decision rule,
+  history gaps (`onHistoryGap`, `onRefused`, `gaps`, `acknowledgeGap`);
   `engineCore` (internal) is what the Postgres engine is built from
 - src/request-conformance.ts: what fails a decision closed before policies run (scope, request, supplied entities)
-- src/store.ts: the history store interface, partition keys, `MemoryStore` (the default)
+- src/store.ts: the history store interface, partition keys, `MemoryStore` (the default). Time,
+  eviction, limits and gaps are per partition key; quiet keys are pruned by `Engine.prune`
 - src/keyed-queue.ts: per-partition-key serialization inside one process
 - src/postgres.ts: the `dogwood-ts/postgres` entry point, `PostgresEngine` (docs/stores.md)
 - src/postgres-store.ts, src/codec.ts: the Postgres store (one transaction per event, key lock,
-  database clock, retention, idempotency keys) and the exact event encoding. Internal, with the
-  test-only hooks; not reachable through the package's `exports`
+  database clock, retention, byte bounds, gaps, idempotency keys) and the exact event encoding.
+  Internal; not reachable through the package's `exports`
 - src/providers.ts, src/provider-validate.ts: information providers (docs/providers.md)
 - src/provider-typecheck.ts: provider calls typed by the Cedar type checker, with their declared output types
 - test/conformance.ts, test/cedar-corpus.ts: replay Dogwood's and Cedar's corpora
@@ -59,6 +71,12 @@ binaries installed; no Docker):
 - test/reference-validator-rejections.json: what the reference validator rejects in the passing corpora
   (regenerate with `UPDATE=1` on the differential; conformance reads it)
 - test/store.test.ts, test/store-async.test.ts: the store interface, the in-memory store, `processAsync` ordering
+- test/hardening.test.ts, test/postgres/hardening.pgtest.ts: one regression test per engine, store and
+  package finding of the security review, and the history-gap tests
+- test/security/replay-findings.ts: replays the review's reproducers, one line per finding
+  (needs `npm run build`, and `DOGWOOD_PG_URL` for the store findings)
+- test/fixtures/history-gap-differences.json: the corpus cases the default gap denial denies where the
+  reference allows; conformance fails if the list changes
 - test/postgres/: the Postgres tests (`*.pgtest.ts`, not run by `npm test`) and `conformance-pg.ts`
 - scripts/pg-test-cluster.sh: a throwaway local PostgreSQL cluster for them
 
@@ -93,4 +111,13 @@ binaries installed; no Docker):
   Node (`node:crypto`), and nothing may import `pg`: the caller hands in a pool.
 - The Postgres store may return `allowed: true` only after a confirmed COMMIT,
   and takes its timestamps from the database. The one way to feed it a clock is
-  `unsafeSetTestHooks`, for tests; never export it.
+  `unsafeSetTestHooks` in `src/internal/test-hooks.ts`, for tests; never export
+  it, and keep its stub in `scripts/dist-stubs.mjs` inert.
+- A partition key with a known gap in its history (a refused history-only
+  event) denies by default (`onHistoryGap: 'deny'`). The reference reports and
+  carries on, so a comparison of verdicts with the reference or its corpora
+  runs with `onHistoryGap: 'report'` and says so (`test/conformance.ts`,
+  `test/postgres/conformance-pg.ts`). `test/conformance.ts` also replays every
+  case under the default and pins the cases that then differ;
+  `test/reference-differential.ts` runs under the default and lists each gap
+  denial as a by-design difference.
