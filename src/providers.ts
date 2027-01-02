@@ -31,87 +31,140 @@ export interface Declarations {
   providers: Map<string, ProviderDecl>;
   /** Enum entity types the file declares (`entityTypes`), by declared name. */
   enums: Map<string, string[]>;
+  /** The annotation names each enum is declared with. Only their spelling matters, and only for an enum a call uses. */
+  enumAnnotations?: Map<string, string[]>;
 }
 
 const KNOWN_PARAM_TYPES = new Set(['string', 'integer', 'long', 'bool', 'boolean', 'decimal', 'set', 'record', 'entity']);
 /** Cedar's built-in methods. A provider output method cannot have one of these names. */
 export const CEDAR_METHODS = new Set('lessThan lessThanOrEqual greaterThan greaterThanOrEqual contains containsAll containsAny isEmpty hasTag getTag isIpv4 isIpv6 isLoopback isMulticast isInRange offset durationSince toDate toTime toMilliseconds toSeconds toMinutes toHours toDays'.split(' '));
 
-type Json = null | boolean | number | string | Json[] | Map<string, Json>;
+/**
+ * A string value with a `\u` escape of half a surrogate pair. serde_json, which
+ * the reference reads the file with, refuses one in a string it decodes, and
+ * does not decode a value nothing reads.
+ */
+class LoneSurrogate {
+  offset: number;
+  constructor(offset: number) { this.offset = offset; }
+}
+type Json = null | boolean | number | string | Json[] | Map<string, Json> | LoneSurrogate;
+/** Of each array and object of a text: how many arrays and objects it is inside of, itself included. */
+const nesting = new WeakMap<object, number>();
+/** Of an object with a key that has half a surrogate pair: where. */
+const loneSurrogateKey = new WeakMap<object, number>();
+/** serde_json's recursion limit is 128: it refuses to enter the 128th nested array or object it reads. */
+const MAX_READ_NESTING = 127;
 
 /**
  * A strict JSON reader that keeps every object key, so a key written twice is
  * seen (JSON.parse keeps the last one silently) and `__proto__` is just a key.
+ * It does not recurse, and nesting is not limited here: the limit is on what
+ * a declaration reads (`read`), as in the reference.
  */
 function parseJson(text: string, onDuplicate: (key: string, path: string[]) => never): Json {
   let i = 0;
-  let depth = 0;
   const bad = (what: string): never => fail(`providers.json: ${what} at offset ${i}`);
+  // The reference reads the file as UTF-8, which has no lone surrogates.
+  if (/\p{Cs}/u.test(text)) fail('providers.json: the text is not well-formed Unicode');
   const ws = () => { while (i < text.length && ' \t\n\r'.includes(text[i]!)) i++; };
-  const string = (): string => {
+  const string = (): { s: string; lone?: number } => {
     i++;
     let out = '';
+    let lone: number | undefined;
     for (;;) {
       const ch = text[i++];
       if (ch === undefined) return bad('unterminated string');
-      if (ch === '"') return out;
+      if (ch === '"') return lone === undefined ? { s: out } : { s: out, lone };
       if (ch < ' ') return bad('control character in string');
       if (ch !== '\\') { out += ch; continue; }
       const e = text[i++];
       const simple = ({ '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' } as Record<string, string>)[e ?? ''];
       if (simple !== undefined) out += simple;
-      else if (e === 'u' && /^[0-9a-fA-F]{4}$/.test(text.slice(i, i + 4))) { out += String.fromCharCode(parseInt(text.slice(i, i + 4), 16)); i += 4; }
-      else return bad('invalid escape');
+      else if (e === 'u' && /^[0-9a-fA-F]{4}$/.test(text.slice(i, i + 4))) {
+        const at = i - 2;
+        const unit = parseInt(text.slice(i, i + 4), 16);
+        i += 4;
+        out += String.fromCharCode(unit);
+        if (unit >= 0xd800 && unit <= 0xdbff) {
+          // The first half of a pair: the second must follow at once, as an escape.
+          const low = /^\\u[dD][c-fC-F][0-9a-fA-F]{2}$/.test(text.slice(i, i + 6)) ? parseInt(text.slice(i + 2, i + 6), 16) : undefined;
+          if (low === undefined) lone ??= at;
+          else { out += String.fromCharCode(low); i += 6; }
+        } else if (unit >= 0xdc00 && unit <= 0xdfff) lone ??= at;
+      } else return bad('invalid escape');
     }
   };
-  const value = (path: string[]): Json => {
-    ws();
-    const ch = text[i];
-    if (ch === '"') return string();
-    if (ch === '{' || ch === '[') {
-      if (++depth > 64) bad('nesting is too deep');
-      i++;
-      let out: Json;
-      if (ch === '[') {
-        const items: Json[] = [];
-        for (ws(); text[i] !== ']'; ws()) {
-          if (items.length) { if (text[i] !== ',') bad('expected `,` or `]`'); i++; }
-          items.push(value(path));
-        }
-        out = items;
-      } else {
-        const map = new Map<string, Json>();
-        for (ws(); text[i] !== '}'; ws()) {
-          if (map.size) { if (text[i] !== ',') bad('expected `,` or `}`'); i++; ws(); }
-          if (text[i] !== '"') bad('expected a string key');
-          const key = string();
-          ws();
-          if (text[i] !== ':') bad('expected `:`');
-          i++;
-          if (map.has(key)) onDuplicate(key, path);
-          map.set(key, value([...path, key]));
-        }
-        out = map;
-      }
-      i++;
-      depth--;
-      return out;
-    }
-    const m = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(text.slice(i, i + 64));
+  const literal = /(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/y;
+  const scalar = (): Json => {
+    if (text[i] === '"') { const at = i; const r = string(); return r.lone === undefined ? r.s : new LoneSurrogate(at); }
+    literal.lastIndex = i;
+    const m = literal.exec(text);
     if (!m) return bad('expected a value');
     i += m[0].length;
     return m[0] === 'true' ? true : m[0] === 'false' ? false : m[0] === 'null' ? null : Number(m[0]);
   };
-  const out = value([]);
-  ws();
-  if (i < text.length) bad('trailing characters');
-  return out;
+  type Frame = { list: Json[]; map?: undefined } | { map: Map<string, Json>; list?: undefined; key: string };
+  const stack: Frame[] = [];
+  /** Read `"key":` of the object on top of the stack. */
+  const key = (top: Frame & { map: Map<string, Json> }): void => {
+    ws();
+    if (text[i] !== '"') bad('expected a string key');
+    const at = i;
+    const k = string();
+    if (k.lone !== undefined && !loneSurrogateKey.has(top.map)) loneSurrogateKey.set(top.map, at);
+    ws();
+    if (text[i] !== ':') bad('expected `:`');
+    i++;
+    if (top.map.has(k.s)) onDuplicate(k.s, stack.slice(0, -1).flatMap((f) => (f.map ? [f.key] : [])));
+    top.key = k.s;
+  };
+  for (;;) {
+    // A value starts here.
+    ws();
+    let v: Json;
+    const ch = text[i];
+    if (ch === '[' || ch === '{') {
+      i++;
+      const frame: Frame = ch === '[' ? { list: [] } : { map: new Map(), key: '' };
+      stack.push(frame);
+      nesting.set(frame.list ?? frame.map, stack.length);
+      ws();
+      if (text[i] !== (ch === '[' ? ']' : '}')) {
+        if (frame.map) key(frame);
+        continue;
+      }
+      i++;
+      stack.pop();
+      v = frame.list ?? frame.map;
+    } else v = scalar();
+    // A value ended: put it where it belongs, and close every array and object that ends with it.
+    for (;;) {
+      const top = stack.at(-1);
+      if (!top) {
+        ws();
+        if (i < text.length) bad('trailing characters');
+        return v;
+      }
+      if (top.map) top.map.set(top.key, v); else top.list.push(v);
+      ws();
+      if (text[i] === ',') {
+        i++;
+        if (top.map) key(top);
+        break;
+      }
+      if (text[i] !== (top.map ? '}' : ']')) bad(top.map ? 'expected `,` or `}`' : 'expected `,` or `]`');
+      i++;
+      stack.pop();
+      v = top.list ?? top.map;
+    }
+  }
 }
 
-/** A JS value as the same tree `parseJson` builds. Only plain data is accepted. */
-function fromObject(x: unknown, depth = 0): Json {
-  if (depth > 64) fail('providers.json: nesting is too deep');
+/** A JS value as the same tree `parseJson` builds. Only plain data is accepted, and (a JS value can contain itself) only to the depth a declaration can be read at. */
+function fromObject(x: unknown, depth = 1): Json {
   if (x === null || typeof x === 'boolean' || typeof x === 'number' || typeof x === 'string') return x;
+  if (depth > MAX_READ_NESTING) fail('providers.json: recursion limit exceeded');
   if (Array.isArray(x)) return x.map((y) => fromObject(y, depth + 1));
   if (typeof x === 'object') {
     const proto: unknown = Object.getPrototypeOf(x);
@@ -130,9 +183,34 @@ function unexpected(x: Json | undefined): string {
   return Array.isArray(x) ? 'sequence' : 'map';
 }
 const shape = (m: string): never => fail(`providers.json: ${m}`);
-const asMap = (x: Json | undefined, what = 'a map'): Map<string, Json> => (x instanceof Map ? x : shape(`invalid type: ${unexpected(x)}, expected ${what}`));
-const asList = (x: Json | undefined): Json[] => (Array.isArray(x) ? x : shape(`invalid type: ${unexpected(x)}, expected a sequence`));
-const asString = (x: Json | undefined): string => (typeof x === 'string' ? x : shape(`invalid type: ${unexpected(x)}, expected a string`));
+/**
+ * What serde_json checks of a value only when something reads it: a string
+ * (or a key of the object) has no half of a surrogate pair, and an array or
+ * object is not nested deeper than its recursion limit.
+ */
+function read(x: Json | undefined): Exclude<Json, LoneSurrogate> | undefined {
+  if (x instanceof LoneSurrogate) return shape(`lone surrogate in hex escape at offset ${x.offset}`);
+  if (typeof x === 'object' && x !== null) {
+    if ((nesting.get(x) ?? 0) > MAX_READ_NESTING) shape('recursion limit exceeded');
+    const at = loneSurrogateKey.get(x);
+    if (at !== undefined) shape(`lone surrogate in hex escape at offset ${at}`);
+  }
+  return x;
+}
+/** Read a value and everything in it, as serde does for a value it has to buffer (an internally tagged enum). */
+function readAll(x: Json | undefined): void {
+  const todo = [x];
+  while (todo.length) {
+    const y = read(todo.pop());
+    // serde_json reads a number as a double where nothing says otherwise, and refuses one too large for it.
+    if (typeof y === 'number' && !Number.isFinite(y)) shape('number out of range');
+    if (Array.isArray(y)) for (const z of y) todo.push(z);
+    else if (y instanceof Map) for (const z of y.values()) todo.push(z);
+  }
+}
+const asMap = (x: Json | undefined, what = 'a map'): Map<string, Json> => { const y = read(x); return y instanceof Map ? y : shape(`invalid type: ${unexpected(y)}, expected ${what}`); };
+const asList = (x: Json | undefined): Json[] => { const y = read(x); return Array.isArray(y) ? y : shape(`invalid type: ${unexpected(y)}, expected a sequence`); };
+const asString = (x: Json | undefined): string => { const y = read(x); return typeof y === 'string' ? y : shape(`invalid type: ${unexpected(y)}, expected a string`); };
 const required = (m: Map<string, Json>, key: string): Json => (m.has(key) ? m.get(key)! : shape(`missing field \`${key}\``));
 
 function paramType(x: Json | undefined): ParamType {
@@ -161,11 +239,16 @@ export function parseDeclarations(input: string | object): Declarations {
       shape(path.length === 1 && path[0] === 'entityTypes' ? `entity type \`${key}\` is declared more than once` : `key \`${key}\` is written more than once`))
     : fromObject(input);
   const top = asMap(json, 'struct ProviderDeclarations');
-  const decls: Declarations = { providers: new Map(), enums: new Map() };
+  const annotations = new Map<string, string[]>();
+  const decls: Declarations = { providers: new Map(), enums: new Map(), enumAnnotations: annotations };
   for (const [name, x] of top.has('entityTypes') ? asMap(top.get('entityTypes'), 'a map of entity type declarations') : []) {
     const m = asMap(x, 'struct EntityTypeDecl');
     for (const k of m.keys()) if (k !== 'enum' && k !== 'annotations') shape(`unknown field \`${k}\`, expected \`enum\` or \`annotations\``);
-    if (m.has('annotations')) for (const v of asMap(m.get('annotations')).values()) asString(v);
+    if (m.has('annotations')) {
+      const a = asMap(m.get('annotations'));
+      for (const v of a.values()) asString(v);
+      annotations.set(name, [...a.keys()]);
+    }
     decls.enums.set(name, asList(required(m, 'enum')).map(asString));
   }
   for (const [name, x] of top.has('availableProviders') ? asMap(top.get('availableProviders')) : []) {
@@ -183,6 +266,7 @@ export function parseDeclarations(input: string | object): Declarations {
     // The reference's Rhai implementation is described here; it is read for shape only and never run.
     const impl = m.get('implementation');
     if (impl !== undefined && impl !== null) {
+      readAll(impl);
       const d = asMap(impl, 'internally tagged enum Implementation');
       const kind = asString(required(d, 'kind'));
       if (kind !== 'rhai') shape(`unknown variant \`${kind}\`, expected \`rhai\``);
@@ -384,8 +468,9 @@ function toArg(e: Expr): ProviderArgExpr {
       const path: string[] = [];
       let cur: Expr = e;
       while (cur.t === 'attr') { path.unshift(cur.name); cur = cur.e; }
+      // `action` alone is no path at all; an attribute of it, or of anything else, is a path with the wrong root.
       if (cur.t !== 'var' || cur.name === 'action') {
-        return fail('a provider argument that is an attribute access must be an attribute path rooted at `context`, `principal`, or `resource` (e.g. `context.input.x`, `principal.id`)');
+        return fail(e.t === 'var' ? ARG_FORM : 'a provider argument that is an attribute access must be an attribute path rooted at `context`, `principal`, or `resource` (e.g. `context.input.x`, `principal.id`)');
       }
       return { a: 'path', root: cur.name, path };
     }
@@ -481,11 +566,18 @@ export const actionNamespace = (actionUid: string): string => {
   return type === 'Action' ? '' : type.slice(0, -'::Action'.length);
 };
 
+/** The annotation the reference puts on a provider enum it adds to a schema: the enum's declared name. */
+const PROVIDER_ENUM_ANNOTATION = 'dogwood_provider_enum';
+/** Whether Cedar takes `key` as the name of an annotation: an identifier (a reserved word is one), and nothing around it. */
+const isAnnotationName = (key: string): boolean => /^[_a-zA-Z][_a-zA-Z0-9]*$/.test(key);
+
 /**
  * Put the provider enums the calls use into the schema, each under its
  * exported name in the home namespace (the first namespace, in sorted order,
  * that declares actions), as the reference does. Returns declared name ->
- * exported name. A name that clashes with the policy schema is an error.
+ * exported name. A name that clashes with the policy schema is an error,
+ * unless the schema's declaration is this enum, written by an earlier
+ * lowering (it says so in an annotation): that one is replaced.
  */
 export function exportEnums(schema: Schema, decls: Declarations, sites: CallSite[]): Map<string, string> {
   const referenced = new Set<string>();
@@ -499,6 +591,8 @@ export function exportEnums(schema: Schema, decls: Declarations, sites: CallSite
   if (!homes.length) fail('provider entity types: no namespace in the policy schema declares actions, so provider entity types have nowhere to go');
   const home = homes[0]!;
   const declares = (ns: string, base: string) => { const q = ns ? `${ns}::${base}` : base; return schema.types.has(q) || schema.entities.has(q); };
+  const reused = (declared: string, base: string): boolean =>
+    schema.cedar.written?.entityTypes.find((e) => e.ns === home && e.name === base)?.annotations.get(PROVIDER_ENUM_ANNOTATION) === declared;
   const errors: string[] = [];
   for (const declared of [...referenced].sort()) {
     const base = exportedEnumBasename(declared);
@@ -506,16 +600,24 @@ export function exportEnums(schema: Schema, decls: Declarations, sites: CallSite
     const cut = declared.lastIndexOf('::');
     if (declares(declared.slice(0, cut), declared.slice(cut + 2))) {
       errors.push(`entity type \`${declared}\` is also declared by the policy schema, so \`${declared}::"…"\` would be ambiguous; rename one of them`);
-    } else if (declares(home, base)) {
+    } else if (!reused(declared, base) && declares(home, base)) {
       errors.push(`entity type \`${declared}\` is exported as \`${exported}\`, which the policy schema already declares; rename the policy schema's type`);
     } else if (home && declares('', base)) {
       errors.push(`entity type \`${declared}\` is exported as \`${exported}\`, which would shadow \`${base}\` declared in the policy schema's root namespace`);
     } else names.set(declared, exported);
   }
   if (errors.length) fail(`provider entity types: ${errors.join('\n')}`);
+  // The reference hands the declarations to Cedar as a schema, and Cedar wants an annotation's name to be an identifier.
+  for (const declared of [...names.keys()].sort((a, b) => { const [x, y] = [exportedEnumBasename(a), exportedEnumBasename(b)]; return x < y ? -1 : x > y ? 1 : 0; })) {
+    for (const key of [...(decls.enumAnnotations?.get(declared) ?? [])].sort()) {
+      if (!isAnnotationName(key)) fail(`provider entity types: provider entity types: invalid id \`${key}\`: the name of an annotation must be an identifier`);
+    }
+  }
   for (const [declared, exported] of names) {
     schema.entities.add(exported);
     schema.enums.set(exported, decls.enums.get(declared)!);
+    // A reused declaration is replaced whole.
+    schema.shapes.delete(exported);
   }
   return names;
 }

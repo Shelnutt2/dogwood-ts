@@ -1,7 +1,8 @@
 /**
  * Validity rules for temporal conditions that need the request environments a
- * rule decides: the reference's `extension/temporal/validity.rs` and the path
- * checks of its `validate.rs` (the formal specification's `Formula.WellTyped`).
+ * rule decides: the reference's `extension/temporal/validity.rs` and the type
+ * and path checks of its `validate.rs` (the formal specification's
+ * `Formula.WellTyped`).
  *
  * A rule is checked in every request environment its scope admits, as Cedar
  * validates a policy: every action the scope resolves to, and every principal
@@ -15,22 +16,29 @@
  *   position, as in `context.input has amount && temporal { … }`. Unguarded,
  *   the read makes a comparison false when the attribute is absent, and true
  *   under `!`.
+ * - Unsupported types. No such term is, or holds in a set or record, a
+ *   `datetime`, `duration` or `ipaddr`; nor does the request side of a pin.
  * - Pins. Every pin of an event a predicate names correlates its field with a
  *   request-side path that is declared and required in every request the rule
  *   decides, of a type the field can hold.
- * - Binders. The `for` variables of one aggregation have distinct names.
  * - Binding fields. A variable bound by a field the event schema names has a
  *   type every value of the field has.
- * - Arguments. A `principal.<path>` or `resource.<path>` argument has, in
- *   every environment, a type the field can hold.
+ * - Arguments. An argument has, in every environment, the type of its field:
+ *   exactly the declared type for a field spliced from the action's
+ *   `context.input` / `context.output`, a type the field can hold for a field
+ *   the event schema names.
+ * - Comparisons. An ordering compares two `Long`s or two `decimal`s; an
+ *   equality two values of one type, or two entities of any types unless it
+ *   has the shape that binds a variable.
  *
- * Findings are worded as the reference words them.
+ * Findings are worded as the reference words them. `validate` (validate.ts)
+ * runs first: the binder lists this file sees are well formed.
  */
 import type { Binder, Cond, EntityScope, Expr, Policy, Term } from './ast.ts';
 import type { ActionInfo, Attr, CedarSchema, Ty } from './cedar-schema.ts';
 import { DogwoodError } from './lexer.ts';
 import { joinPath } from './providers.ts';
-import { attrType, eventType, resolve, type EventSchema, type Schema, type Type } from './schema.ts';
+import { namedFieldType, type EventSchema, type FieldSpec, type Schema, type Type } from './schema.ts';
 import { uid } from './values.ts';
 
 const fail = (m: string): never => { throw new DogwoodError(m); };
@@ -118,37 +126,29 @@ function targetActions(s: CedarSchema, p: Policy): ActionInfo[] {
 
 // ---------------------------------------------------------------- types, as far as these rules compare them
 
-type C =
+/**
+ * A type as these rules compare them: the reference's `RichType` (the type of
+ * a term) and `CType` (the type of an event field) in one.
+ */
+export type C =
+  /** `Long`, `String`, `Bool`, `decimal`, `Timepoint`, or one of the extension types the temporal engine does not carry. */
   | { k: 'prim'; name: string }
   | { k: 'entity'; names: string[] }
   | { k: 'set'; of: C }
   | { k: 'record'; attrs: Map<string, { t: C; required: boolean }> }
+  /** A type nothing is known of: what an event-schema type that names nothing declared is. */
   | { k: 'any' };
+const prim = (name: string): C => ({ k: 'prim', name });
 function fromTy(t: Ty): C {
   switch (t.k) {
-    case 'long': return { k: 'prim', name: 'Long' };
-    case 'string': return { k: 'prim', name: 'String' };
-    case 'bool': return { k: 'prim', name: 'Bool' };
-    case 'ext': return { k: 'prim', name: t.name };
+    case 'long': return prim('Long');
+    case 'string': return prim('String');
+    case 'bool': return prim('Bool');
+    case 'ext': return prim(t.name);
     case 'entity': return { k: 'entity', names: [t.name] };
     case 'set': return t.of ? { k: 'set', of: fromTy(t.of) } : { k: 'any' };
     case 'record': return { k: 'record', attrs: new Map([...t.attrs].map(([n, a]) => [n, { t: fromTy(a.ty), required: a.required }])) };
     default: return { k: 'any' };
-  }
-}
-/** The type of an event field of `action`'s events. */
-function fromField(schema: Schema, action: ActionInfo, t: Type): C {
-  const r = resolve(schema, t);
-  switch (r.k) {
-    case 'prim': return { k: 'prim', name: r.name };
-    case 'set': return { k: 'set', of: fromField(schema, action, r.of) };
-    case 'record': return { k: 'record', attrs: new Map([...r.attrs].map(([n, a]) => [n, { t: fromField(schema, action, a.type), required: !a.optional }])) };
-    case 'ref': {
-      if (r.name === '*principal') return { k: 'entity', names: action.principals };
-      if (r.name === '*resource') return { k: 'entity', names: action.resources };
-      const qualified = r.ns && schema.entities.has(`${r.ns}::${r.name}`) ? `${r.ns}::${r.name}` : r.name;
-      return schema.entities.has(qualified) ? { k: 'entity', names: [qualified] } : { k: 'any' };
-    }
   }
 }
 function same(a: C, b: C): boolean {
@@ -166,14 +166,119 @@ function accepts(field: C, value: C): boolean {
   if (field.k === 'entity' && value.k === 'entity') return value.names.length === 1 && field.names.includes(value.names[0]!);
   return same(field, value);
 }
+/** Whether every value of a field of type `field` is of the type `variable` (the reference's `within`). */
+function within(field: C, variable: C): boolean {
+  if (field.k === 'any' || variable.k === 'any') return false;
+  if (field.k === 'entity' && variable.k === 'entity') return field.names.length > 0 && variable.names.length === 1 && field.names.every((n) => n === variable.names[0]);
+  return same(field, variable);
+}
+const UNSUPPORTED = "temporal conditions do not support Cedar's `datetime`, `duration`, and `ipaddr` types";
+/** Whether a type is, or holds in a set or a record, an extension type the temporal engine does not carry (every one but `decimal`). */
+function holdsUnsupported(t: C): boolean {
+  const todo = [t];
+  while (todo.length) {
+    const x = todo.pop()!;
+    if (x.k === 'prim' && (x.name === 'datetime' || x.name === 'duration' || x.name === 'ipaddr')) return true;
+    if (x.k === 'set') todo.push(x.of);
+    if (x.k === 'record') for (const a of x.attrs.values()) todo.push(a.t);
+  }
+  return false;
+}
+const sorted = (attrs: Map<string, { t: C; required: boolean }>) => [...attrs].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+/** A field's type, as the reference names the types of the event schema. */
 function render(t: C): string {
   switch (t.k) {
     case 'prim': return t.name;
     case 'entity': return t.names.join(' | ');
     case 'set': return `Set<${render(t.of)}>`;
-    case 'record': return `{ ${[...t.attrs].map(([n, a]) => `${n}${a.required ? '' : '?'}: ${render(a.t)}`).join(', ')} }`;
+    case 'record': return `{ ${sorted(t.attrs).map(([n, a]) => `${n}${a.required ? '' : '?'}: ${render(a.t)}`).join(', ')} }`;
     case 'any': return 'an undeclared type';
   }
+}
+const TERM_NAMES: Record<string, string> = { Long: 'int', String: 'string', Bool: 'boolean', Timepoint: 'timepoint' };
+/** A term's type, as the reference names the types of a condition's terms. */
+function display(t: C): string {
+  switch (t.k) {
+    case 'prim': return TERM_NAMES[t.name] ?? t.name;
+    case 'entity': return t.names.join(' | ');
+    case 'set': return `array<${display(t.of)}>`;
+    case 'record': return `{ ${sorted(t.attrs).map(([n, a]) => `${n}${a.required ? '' : '?'}: ${display(a.t)}`).join(', ')} }`;
+    case 'any': return 'any value';
+  }
+}
+
+/**
+ * How a binder's declared type is read (the reference's
+ * `binder_type_declared`): `Timepoint` as written; a primitive by the last
+ * segment of its name, so `Boolean`, `Decimal` and `Foo::Long` are primitives;
+ * otherwise an entity type the schema declares, by its full name. Null when it
+ * is none of these.
+ */
+export function binderType(s: CedarSchema, type: string): C | null {
+  if (type === 'Timepoint') return prim('Timepoint');
+  switch (type.split('::').at(-1)) {
+    case 'Long': return prim('Long');
+    case 'String': return prim('String');
+    case 'Bool': case 'Boolean': return prim('Bool');
+    case 'decimal': case 'Decimal': return prim('decimal');
+    default: return s.entityTypes.has(type) ? { k: 'entity', names: [type] } : null;
+  }
+}
+
+// ---------------------------------------------------------------- event fields
+
+/**
+ * The fields of one event kind of one action, as the reference derives them
+ * (`event_schema/derive.rs`) and types them (`conformance.rs`, `event_fields`):
+ * a tree whose leaves are the fields a predicate can name and whose inner
+ * nodes are field groups.
+ *
+ * - A spread makes the group `input` (`output`) out of the action's
+ *   `context.input`: a record attribute is a group, anything else a field of
+ *   its Cedar type. The group is there, empty, even when the context has no
+ *   such record.
+ * - A `{ … }` the event schema declares is a group.
+ * - A field the event schema names has the type its text reads as: a
+ *   primitive, else an entity type looked up in the action's namespace and
+ *   then as written, else a type nothing is known of. Common types are not
+ *   followed.
+ *
+ * This is the validator's view. The run-time check (`leaves` in engine.ts)
+ * reads the type of a named field with the same function, `namedFieldType`.
+ */
+export type FieldNode = { group: Map<string, FieldNode> } | { leaf: C };
+export function eventFields(s: CedarSchema, action: ActionInfo, specs: FieldSpec[]): Map<string, FieldNode> {
+  // One reading of a named field's type, shared with the run-time check (engine.ts).
+  const named = (f: { type: Type; written?: string }): C => {
+    const t = namedFieldType(s, action.type, f);
+    return t.k === 'prim' ? prim(t.name) : t.k === 'entity' ? { k: 'entity', names: [t.name] } : { k: 'any' };
+  };
+  const spliced = (t: Ty): FieldNode => (t.k === 'record' ? { group: new Map([...t.attrs].map(([n, a]) => [n, spliced(a.ty)])) } : { leaf: fromTy(t) });
+  const group = (fields: FieldSpec[]): Map<string, FieldNode> => {
+    const out = new Map<string, FieldNode>();
+    for (const f of fields) {
+      if (f.f === 'spread') {
+        const name = f.of === 'inputs' ? 'input' : 'output';
+        const record = recordAttrs(action.context)?.get(name)?.ty;
+        const node = record ? spliced(record) : undefined;
+        out.set(name, node && 'group' in node ? node : { group: new Map() });
+      } else if (f.type === 'principal' || f.type === 'resource') {
+        out.set(f.name, { leaf: { k: 'entity', names: f.type === 'principal' ? action.principals : action.resources } });
+      } else if ('fields' in f.type) out.set(f.name, { group: group(f.type.fields) });
+      else out.set(f.name, { leaf: named(f as { type: Type; written?: string }) });
+    }
+    return out;
+  };
+  return group(specs);
+}
+/** The node at `path`: a field, a field group, or nothing. */
+export function fieldAt(fields: Map<string, FieldNode>, path: readonly string[]): FieldNode | undefined {
+  let at: FieldNode | undefined = { group: fields };
+  for (const segment of path) {
+    if (!at || !('group' in at)) return undefined;
+    at = at.group.get(segment);
+  }
+  return path.length ? at : undefined;
 }
 
 const recordAttrs = (t: Ty | undefined): Map<string, Attr> | undefined => (t?.k === 'record' ? t.attrs : undefined);
@@ -275,13 +380,59 @@ export function checkTemporalValidity(policies: Policy[], schema: Schema, events
         if (t.t === 'array') t.items.forEach(checkTerm);
       };
 
+      /** One request environment the rule decides. */
+      interface Env { action: ActionInfo; principal: string; resource: string }
+      /**
+       * Call `check` in every environment that gives `terms` other types: each
+       * action when a term reads the request, each admitted principal
+       * (resource) type when one reads `principal` (`resource`). A rule that
+       * decides no request has no environment, and nothing is typed.
+       */
+      const inEachEnv = (terms: Term[], check: (env: Env) => void): void => {
+        const reads = (root: string) => terms.some((t) => (root === 'context' ? t.t === 'context' : t.t === 'scope' && t.root === root));
+        const some = reads('context') || reads('principal') || reads('resource');
+        for (const action of some ? actions : actions.slice(0, 1)) {
+          const principals = admitted(action, 'principal'), resources = admitted(action, 'resource');
+          for (const principal of reads('principal') ? principals : principals.slice(0, 1)) {
+            for (const resource of reads('resource') ? resources : resources.slice(0, 1)) check({ action, principal, resource });
+          }
+        }
+      };
+      /** The type of a term in an environment (the reference's `term_type`); null when it has none to check. */
+      const typeOf = (t: Term, binders: Binder[], env: Env): C | null => {
+        switch (t.t) {
+          case 'lit': {
+            const v = t.v;
+            return typeof v === 'string' ? prim('String') : typeof v === 'boolean' ? prim('Bool')
+              : v.k === 'long' ? prim('Long') : v.k === 'decimal' ? prim('decimal') : v.k === 'entity' ? { k: 'entity', names: [v.type] } : null;
+          }
+          case 'var': {
+            const b = binders.findLast((x) => x.name === t.name);
+            return b ? binderType(s, b.type) : null;
+          }
+          case 'context': { const r = resolvePath(recordAttrs(env.action.context) ?? new Map(), t.path); return 'ty' in r ? fromTy(r.ty) : null; }
+          case 'scope': {
+            const type = t.root === 'principal' ? env.principal : env.resource;
+            if (!t.path.length) return { k: 'entity', names: [type] };
+            const r = resolvePath(s.entityTypes.get(type)?.attrs ?? new Map(), t.path);
+            return 'ty' in r ? fromTy(r.ty) : null;
+          }
+          case 'count': case 'sum': case 'arith': return prim('Long');
+          default: return null;
+        }
+      };
+      /** A request path that is, or holds, a value of a type the temporal engine does not carry. */
+      const supported = (t: Term, type: C | null): void => {
+        if (!type || (t.t !== 'context' && t.t !== 'scope') || !holdsUnsupported(type)) return;
+        fail(`\`${joinPath(t.t === 'context' ? ['context', ...t.path] : [t.root, ...t.path])}\` has the type \`${display(type)}\`; ${UNSUPPORTED}`);
+      };
+
       const checkPredicate = (c: Extract<Cond, { c: 'pred' }>, binders: Binder[]): void => {
         const of = s.actions.get(uid({ type: c.ns, id: c.action }));
         const decl = events.kinds.get(c.kind);
-        const runtime = schema.actions.get(uid({ type: c.ns, id: c.action }));
-        if (!of || !decl || !runtime) return;
-        const fields = eventType(schema, runtime, decl.fields);
-        const fieldType = (path: string[]): C | null => { const t = attrType(schema, fields, path); return t ? fromField(schema, of, t) : null; };
+        if (!of || !decl) return;
+        const fields = eventFields(s, of, decl.fields);
+        const fieldType = (path: string[]): C | null => { const node = fieldAt(fields, path); return node && 'leaf' in node ? node.leaf : null; };
         const head = `${of.uid}::${c.kind}`;
 
         for (const pin of decl.pins) {
@@ -306,6 +457,8 @@ export function checkTemporalValidity(policies: Policy[], schema: Schema, events
               fail(`pin \`${joinPath(pin.path)}\` of \`${head}\` correlates the field with \`${reference}\`, which is not a declared, required attribute in the requests of \`${action.uid}\` the rule decides; a pin's request-side path must be, so that every conforming request has its value`);
               return;
             }
+            const carried = types.find(holdsUnsupported);
+            if (carried) fail(`pin \`${joinPath(pin.path)}\` of \`${head}\` correlates the field with \`${reference}\`, of type \`${render(carried)}\`; ${UNSUPPORTED}`);
             const bad = types.find((t) => !accepts(field, t));
             if (bad) {
               fail(`pin \`${joinPath(pin.path)}\` of \`${head}\` correlates the field, of type \`${render(field)}\`, with \`${reference}\`, which is a \`${render(bad)}\` in the requests of \`${action.uid}\` the rule decides; the field cannot hold it`);
@@ -313,92 +466,67 @@ export function checkTemporalValidity(policies: Policy[], schema: Schema, events
           }
         }
 
+        // A field spliced from the predicate's action is typed by that action's context, whether or not the event schema spreads it.
+        const splicedType = (path: string[]): C | null => {
+          if (path[0] !== 'input' && path[0] !== 'output') return null;
+          const r = resolvePath(recordAttrs(of.context) ?? new Map(), path);
+          return 'ty' in r ? fromTy(r.ty) : null;
+        };
+        const mismatch = (a: { path: string[] }, expected: string, got: C): never =>
+          fail(`argument \`${joinPath(a.path)}\` of \`${c.action}\` expects \`${expected}\` but got \`${display(got)}\``);
+        inEachEnv(c.args.map((a) => a.value), (env) => {
+          for (const a of c.args) {
+            const got = typeOf(a.value, binders, env);
+            supported(a.value, got);
+            const expected = splicedType(a.path);
+            if (expected) {
+              if (got && !same(expected, got)) mismatch(a, display(expected), got);
+              continue;
+            }
+            // A variable takes the field's value: the binding-field rule below types it.
+            if (a.value.t === 'var' || a.value.t === 'wild' || a.value.t === 'param' || a.value.t === 'binderref') continue;
+            const field = fieldType(a.path);
+            if (field && got && !accepts(field, got)) mismatch(a, render(field), got);
+          }
+        });
+
         for (const a of c.args) {
+          if (a.value.t !== 'var' || a.path[0] === 'input' || a.path[0] === 'output') continue;
           const field = fieldType(a.path);
-          if (!field) continue;
-          if (a.value.t === 'var' && a.path[0] !== 'input' && a.path[0] !== 'output') {
-            // Spliced `input` / `output` fields are typed by the argument checks; this covers the fields the event schema names.
-            const name = a.value.name;
-            const binder = binders.findLast((b) => b.name === name);
-            if (binder && field.k === 'entity' && s.entityTypes.has(binder.type) && !(field.names.length > 0 && field.names.every((n) => n === binder.type))) {
-              fail(`argument \`${joinPath(a.path)}\` of \`${c.action}\` expects \`${render(field)}\`, but binds the variable \`${name}\`, declared \`${binder.type}\`: a variable bound by a field must have a type every value of the field has`);
-            }
-          }
-          if (a.value.t === 'scope' && field.k !== 'any') {
-            const term = a.value;
-            for (const action of actions) {
-              for (const type of admitted(action, term.root)) {
-                let got: C;
-                if (!term.path.length) got = { k: 'entity', names: [type] };
-                else {
-                  const r = resolvePath(s.entityTypes.get(type)?.attrs ?? new Map(), term.path);
-                  if (!('ty' in r)) continue;
-                  got = fromTy(r.ty);
-                }
-                if (got.k !== 'any' && !accepts(field, got)) fail(`argument \`${joinPath(a.path)}\` of \`${c.action}\` expects \`${render(field)}\` but got \`${render(got)}\``);
-              }
-            }
+          const name = a.value.name;
+          const binder = binders.findLast((b) => b.name === name);
+          if (!field || !binder) continue;
+          // A `Timepoint` variable holds no value of a field.
+          const declared = binder.type === 'Timepoint' ? null : binderType(s, binder.type) ?? { k: 'any' };
+          if (!declared || !within(field, declared)) {
+            fail(`argument \`${joinPath(a.path)}\` of \`${c.action}\` expects \`${render(field)}\`, but binds the variable \`${name}\`, declared \`${binder.type}\`: a variable bound by a field must have a type every value of the field has`);
           }
         }
       };
 
-      /**
-       * A comparison that reads `principal` or `resource` is typed in each
-       * environment: the types a scope path has differ by entity type.
-       */
       const checkComparison = (c: Extract<Cond, { c: 'cmp' }>, binders: Binder[]): void => {
-        const roots = [c.l, c.r].flatMap((t) => (t.t === 'scope' ? [t.root] : []));
-        if (!roots.length) return;
-        const literal = (v: Extract<Term, { t: 'lit' }>['v']): C | null =>
-          typeof v === 'string' ? { k: 'prim', name: 'String' } : typeof v === 'boolean' ? { k: 'prim', name: 'Bool' }
-            : v.k === 'long' ? { k: 'prim', name: 'Long' } : v.k === 'decimal' ? { k: 'prim', name: 'decimal' } : v.k === 'entity' ? { k: 'entity', names: [v.type] } : null;
-        for (const action of actions) {
-          const seen = { principal: admitted(action, 'principal'), resource: admitted(action, 'resource') };
-          for (const principal of roots.includes('principal') ? seen.principal : ['']) {
-            for (const resource of roots.includes('resource') ? seen.resource : ['']) {
-              const typeOf = (t: Term): C | null => {
-                switch (t.t) {
-                  case 'lit': return literal(t.v);
-                  case 'count': case 'sum': case 'arith': return { k: 'prim', name: 'Long' };
-                  case 'var': {
-                    const b = binders.findLast((x) => x.name === t.name);
-                    return !b || b.type === 'Timepoint' ? null : s.entityTypes.has(b.type) ? { k: 'entity', names: [b.type] } : { k: 'prim', name: b.type };
-                  }
-                  case 'context': { const r = resolvePath(recordAttrs(action.context) ?? new Map(), t.path); return 'ty' in r ? fromTy(r.ty) : null; }
-                  case 'scope': {
-                    const type = t.root === 'principal' ? principal : resource;
-                    if (!t.path.length) return { k: 'entity', names: [type] };
-                    const r = resolvePath(s.entityTypes.get(type)?.attrs ?? new Map(), t.path);
-                    return 'ty' in r ? fromTy(r.ty) : null;
-                  }
-                  default: return null;
-                }
-              };
-              const l = typeOf(c.l), r = typeOf(c.r);
-              if (!l || !r || l.k === 'any' || r.k === 'any') continue;
-              if (c.op === '==' || c.op === '!=') {
-                // Two entities are comparable whatever their types, as in Cedar.
-                if (!(l.k === 'entity' && r.k === 'entity') && !same(l, r)) fail(`equality requires both sides to have the same type, got \`${render(l)}\` and \`${render(r)}\``);
-              } else if (!(l.k === 'prim' && r.k === 'prim' && l.name === r.name && (l.name === 'Long' || l.name === 'decimal'))) {
-                fail(`comparison requires numeric operands on both sides, got \`${render(l)}\` and \`${render(r)}\``);
-              }
-            }
-          }
-        }
-      };
-
-      const distinct = (binders: Binder[]): void => {
-        const names = new Set<string>();
-        for (const b of binders) {
-          if (names.has(b.name)) fail(`the \`for\` list of this aggregation binds \`${b.name}\` more than once; give each \`for\` variable a name of its own, since the rows are projected onto one column per name`);
-          names.add(b.name);
-        }
+        const ordering = c.op !== '==' && c.op !== '!=';
+        // The shape of an equality that can bind a variable: a bare variable against a value (the reference's `eq_restricted_var`).
+        const wild = (t: Term): boolean => t.t === 'wild' || (t.t === 'arith' && (wild(t.l) || wild(t.r))) || (t.t === 'array' && t.items.some(wild));
+        const value = (t: Term): boolean => t.t !== 'var' && !wild(t);
+        const binding = (c.l.t === 'var' && value(c.r)) || (c.r.t === 'var' && value(c.l));
+        const numeric = (t: C): boolean => t.k === 'prim' && (t.name === 'Long' || t.name === 'decimal');
+        inEachEnv([c.l, c.r], (env) => {
+          const l = typeOf(c.l, binders, env), r = typeOf(c.r, binders, env);
+          supported(c.l, l);
+          supported(c.r, r);
+          if (!l || !r) return;
+          const got = `got \`${display(l)}\` and \`${display(r)}\``;
+          if (ordering && numeric(l) && numeric(r) && !same(l, r)) fail(`comparison requires operands of the same numeric type, ${got}`);
+          else if (ordering && !(numeric(l) && numeric(r))) fail(`comparison requires numeric operands on both sides, ${got}`);
+          else if (!ordering && !same(l, r) && (binding || l.k !== 'entity' || r.k !== 'entity')) fail(`equality requires both sides to have the same type, ${got}`);
+        });
       };
 
       // An explicit stack: a condition may nest as deep as the parser allows.
       const todo: [Cond, Binder[]][] = [[leaf.cond, []]];
       const visitTerm = (t: Term, binders: Binder[]): void => {
-        if (t.t === 'count' || t.t === 'sum') { distinct(t.for); todo.push([t.body, [...binders, ...t.for]]); }
+        if (t.t === 'count' || t.t === 'sum') todo.push([t.body, [...binders, ...t.for]]);
         if (t.t === 'arith') { visitTerm(t.l, binders); visitTerm(t.r, binders); }
         if (t.t === 'array') for (const item of t.items) visitTerm(item, binders);
       };

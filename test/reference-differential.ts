@@ -443,7 +443,127 @@ const UNREADABLE: Case[] = [
   }),
 ];
 
-export const CASES: Case[] = [...FAIL_CLOSED, ...NAMES, ...TIME, ...SPELLED, ...UNREADABLE];
+// ---------------------------------------------------------------- spellings the validator audit made loadable
+
+/**
+ * Ways of writing a policy that the reference reads and this package used to
+ * refuse or read differently (docs/validator-audit.md). Each now loads; these
+ * cases check that it also decides as the reference does.
+ */
+const policySpelled = (name: string, policies: string, trace: string[], more: Partial<Case> = {}): Case => ({ name: `spelling: ${name}`, schema: APP, policies, trace, ...more });
+const bob = 'App::User::"bob"';
+const POLICY_SPELLINGS: Case[] = [
+  policySpelled('a forbid after a comment that a carriage return ends', 'permit (principal, action, resource); // the rest of this line is a comment\rforbid (principal, action == App::Action::"Write", resource);',
+    [request(), write()]),
+  policySpelled('a temporal condition after a comment that a carriage return ends', `permit (principal, action, resource);
+forbid (principal, action == App::Action::"Write", resource) when temporal { // c\r formerly within 1h App::Action::"Read"::request{} };`, [request(), write()]),
+  policySpelled('a scope that names no variable', 'permit ();', [request(), write()]),
+  policySpelled('a scope that is one comma', 'permit (,);', [request()]),
+  policySpelled('a scope in another order, one variable left out', 'permit (resource == App::Doc::"d1", principal is App::User);',
+    [request(), request({ ts: 1, resource: 'App::Doc::"d2"' })]),
+  policySpelled('a scope with only the action', 'permit (action == App::Action::"Read");', [request(), write()]),
+  policySpelled('parenthesized scope operands', 'permit (principal == (App::User::"alice"), action in ([(App::Action::"Read")]), resource in ((App::Doc::"d1")));',
+    [request(), request({ ts: 1, principal: bob }), write()]),
+  policySpelled('a string continued over a line', 'permit (principal, action == App::Action::"Read", resource) when { context.input.document == "d\\\n       oc" };',
+    [request({ context: 'input: { document: "doc" }', input: '{ document: "doc" }' }), request({ ts: 1 })]),
+  policySpelled('an annotation with space after the @', '@ id("one")\n@// c\nreason("x")\npermit (principal, action, resource);', [request()]),
+  policySpelled('a lone comma for no arguments, and a parenthesized index', `def cedar yes() { true };
+permit (principal, action == App::Action::"Read", resource) when { yes(,) && context[("input")].document == "d" };`, [request(), request({ ts: 1, context: 'input: { document: "e" }', input: '{ document: "e" }' })]),
+  policySpelled('a macro named after a request variable', `def cedar principal(?x) { ?x == App::User::"alice" };
+permit (principal, action, resource) when { principal(principal) };`, [request(), request({ ts: 1, principal: bob })]),
+];
+
+// ---------------------------------------------------------------- the types an event schema names
+
+/**
+ * A field the event schema declares by name has the type the reference reads
+ * its text as (`namedFieldType`, src/schema.ts): a built-in name, else an
+ * entity type of the action's namespace or as written, else a type nothing is
+ * known of, which every value is an instance of. The validator and the check
+ * an event passes before it is recorded must read it alike, or a policy set
+ * loads and then every event of it is refused.
+ */
+const TYPED = (more = '') => `${more}
+namespace App {
+  type Email = String;
+  entity User;
+  entity Doc = { owner: User };
+  entity Color enum ["red", "green"];
+  action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { document: String } } };
+  action "Write" appliesTo { principal: [User], resource: [Doc], context: { input: { document: String } } };
+}`;
+const typedSchema = (field: string): string => `decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), requestId: String, ${field} }`;
+const typedEvent = (ts: number, action: string, extra: string, input = '{ document: "d" }'): string =>
+  `@${ts} scope(principal: App::User::"alice", resource: App::Doc::"d1") entities(App::Doc::"d1": { owner: App::User::"alice" }) request_context(input: { document: "d" }) ` +
+  `App::Action::"${action}"::request(input: ${input}, callerPrincipal: App::User::"alice", requestId: "r${ts}"${extra ? `, ${extra}` : ''})`;
+const after = (predicate: string): string => `permit (principal, action, resource);
+forbid (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request${predicate} };`;
+/** A Read that logs `first`, then a Write that logs `second` (a conforming value) and is denied only if the Read was recorded and matched. */
+const typed = (name: string, field: string, first: string, second: string, predicate = '{}', schema = TYPED()): Case =>
+  ({ name: `event types: ${name}`, schema, eventSchema: typedSchema(field), policies: after(predicate), trace: [typedEvent(0, 'Read', first), typedEvent(10, 'Write', second)] });
+const EVENT_TYPES: Case[] = [
+  typed('`Boolean`, a true the rule asks for', 'flag: Boolean', 'flag: true', 'flag: false', '{ flag: true }'),
+  typed('`Boolean`, a false the rule does not ask for', 'flag: Boolean', 'flag: false', 'flag: false', '{ flag: true }'),
+  typed('`Boolean` holding a Long', 'flag: Boolean', 'flag: 1', 'flag: false'),
+  typed('`Boolean` holding a String', 'flag: Boolean', 'flag: "true"', 'flag: false'),
+  typed('`Bool` holding a Long', 'flag: Bool', 'flag: 1', 'flag: false'),
+  typed('`Boolean` not logged', 'flag: Boolean', '', 'flag: false'),
+  typed('an entity type named without its namespace', 'who: User', 'who: App::User::"bob"', 'who: App::User::"bob"', '{ who: App::User::"bob" }'),
+  typed('an entity type named without its namespace, another entity', 'who: User', 'who: App::User::"carol"', 'who: App::User::"bob"', '{ who: App::User::"bob" }'),
+  typed('an entity type named without its namespace holding an entity of another type', 'who: User', 'who: App::Doc::"d1"', 'who: App::User::"bob"'),
+  typed('an entity type named without its namespace holding a String', 'who: User', 'who: "bob"', 'who: App::User::"bob"'),
+  typed('an entity type named without its namespace holding an entity of an undeclared type', 'who: User', 'who: User::"bob"', 'who: App::User::"bob"'),
+  typed('an entity type named in full', 'who: App::User', 'who: App::User::"bob"', 'who: App::User::"bob"', '{ who: App::User::"bob" }'),
+  typed('an entity type named in full holding an entity of another type', 'who: App::User', 'who: App::Doc::"d1"', 'who: App::User::"bob"'),
+  typed('an entity type pinned to an attribute of the resource', 'pin who: User = resource.owner', 'who: App::User::"alice"', 'who: App::User::"alice"'),
+  typed('a pinned entity type holding an entity of another type', 'pin who: User = resource.owner', 'who: App::Doc::"d1"', 'who: App::User::"alice"'),
+  typed('a pinned entity type holding another entity of its type', 'pin who: User = resource.owner', 'who: App::User::"bob"', 'who: App::User::"alice"'),
+  typed('an enumerated type named without its namespace, one of its ids', 'c: Color', 'c: App::Color::"red"', 'c: App::Color::"red"', '{ c: App::Color::"red" }'),
+  typed('an enumerated type named without its namespace, not one of its ids', 'c: Color', 'c: App::Color::"blue"', 'c: App::Color::"red"'),
+  typed('a name only the empty namespace declares', 'g: Group', 'g: Group::"g"', 'g: Group::"g"', '{ g: Group::"g" }', TYPED('entity Group;')),
+  typed('a name only the empty namespace declares holding an entity of another type', 'g: Group', 'g: App::User::"bob"', 'g: Group::"g"', '{}', TYPED('entity Group;')),
+  typed('a common type is not followed: a String', 'e: Email', 'e: "a@b"', 'e: "a@b"'),
+  typed('a common type is not followed: a Long', 'e: Email', 'e: 5', 'e: "a@b"'),
+  typed('a type nothing declares holds any value', 'g: Ghost', 'g: 5', 'g: "x"'),
+  typed('`__cedar::String` holding a String', 'x: __cedar::String', 'x: "a"', 'x: "a"'),
+  typed('`__cedar::String` holding a Long', 'x: __cedar::String', 'x: 5', 'x: "a"'),
+  typed('`String` holding a Long', 'x: String', 'x: 5', 'x: "a"'),
+  typed('`Long` holding a String', 'n: Long', 'n: "5"', 'n: 5'),
+  typed('`decimal` holding a Long', 'd: decimal', 'd: 5', 'd: 1.5'),
+  typed('`Decimal` is not a built-in name', 'd: Decimal', 'd: "x"', 'd: 1.5'),
+  typed('`datetime` holding a String', 't: datetime', 't: "2024-01-01"', 't: datetime("2024-01-01")'),
+  typed('`datetime` holding a datetime', 't: datetime', 't: datetime("2024-01-01")', 't: datetime("2024-01-01")'),
+  { name: 'event types: a group named `input` the schema writes out is typed by the context', schema: TYPED(), policies: after('{}'),
+    eventSchema: 'decision event <A>::request { input: { document: Long }, callerPrincipal: principalType(A), requestId: String }',
+    trace: [typedEvent(0, 'Read', ''), typedEvent(10, 'Write', '')] },
+  { name: 'event types: a group named `input` the schema writes out, holding what it wrote', schema: TYPED(), policies: after('{}'),
+    eventSchema: 'decision event <A>::request { input: { document: Long }, callerPrincipal: principalType(A), requestId: String }',
+    trace: [typedEvent(0, 'Read', '', '{ document: 5 }'), typedEvent(10, 'Write', '')] },
+  { name: 'event types: a written-out `input` group without a field the context requires', schema: TYPED(), policies: after('{}'),
+    eventSchema: 'decision event <A>::request { input: { other: Long }, callerPrincipal: principalType(A), requestId: String }',
+    trace: [typedEvent(0, 'Read', '', '{ other: 5 }'), typedEvent(10, 'Write', '', '{ other: 5 }')] },
+  { name: 'event types: a written-out `input` field the context requires, not logged', schema: TYPED(), policies: after('{}'),
+    eventSchema: 'decision event <A>::request { input: { document: Long }, callerPrincipal: principalType(A), requestId: String }',
+    trace: [typedEvent(0, 'Read', '', '{ }'), typedEvent(10, 'Write', '')] },
+  ...([
+    ['a nested written-out field is typed by the context', '{ meta: { region: Long } }', '{ meta: { region: "eu" } }'],
+    ['a nested written-out field holding what the event schema wrote', '{ meta: { region: Long } }', '{ meta: { region: 5 } }'],
+    ['a nested written-out field the context makes optional, not logged', '{ meta: { zip: String } }', '{ meta: { } }'],
+    ['a nested written-out field the context makes optional, of the context\'s type', '{ meta: { zip: String } }', '{ meta: { zip: 5 } }'],
+    ['a nested written-out field the context makes optional, of the written type', '{ meta: { zip: String } }', '{ meta: { zip: "x" } }'],
+    ['a written-out field where the context has a record, holding the record', '{ meta: String }', '{ meta: { region: "eu" } }'],
+    ['a written-out field where the context has a record, holding a String', '{ meta: String }', '{ meta: "eu" }'],
+    ['a written-out field where the context has a record, holding a record with an attribute too many', '{ meta: String }', '{ meta: { region: "eu", more: 1 } }'],
+    ['a written-out `output` group is typed as written when the context has no output', '{ document: Long }', '{ document: 5 }'],
+  ] as const).map(([name, group, logged], i): Case => ({
+    name: `event types: ${name}`, schema: TYPED().replaceAll('input: { document: String }', 'input: { document: String, meta: { region: String, zip?: Long } }'), policies: after('{}'),
+    eventSchema: `decision event <A>::request { ${i === 8 ? 'output' : 'input'}: ${group}, callerPrincipal: principalType(A), requestId: String }`,
+    trace: [`@0 scope(principal: App::User::"alice", resource: App::Doc::"d1") request_context(input: { document: "d", meta: { region: "eu" } }) App::Action::"Read"::request(${i === 8 ? 'output' : 'input'}: ${logged}, callerPrincipal: App::User::"alice", requestId: "r0")`,
+      `@10 scope(principal: App::User::"alice", resource: App::Doc::"d1") request_context(input: { document: "d", meta: { region: "eu" } }) App::Action::"Write"::request(callerPrincipal: App::User::"alice", requestId: "r10")`],
+  })),
+];
+
+export const CASES: Case[] = [...FAIL_CLOSED, ...NAMES, ...TIME, ...SPELLED, ...UNREADABLE, ...POLICY_SPELLINGS, ...EVENT_TYPES];
 
 // ---------------------------------------------------------------- running and comparing
 

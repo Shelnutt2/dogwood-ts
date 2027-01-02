@@ -251,7 +251,7 @@ function eachConforms(schema: Schema, entities: ReadonlyMap<string, EntityData>)
     while (todo.length) {
       const t = todo.pop()!;
       if (t === parent) return true;
-      if (!seen.has(t)) { seen.add(t); todo.push(...(schema.cedar.entityTypes.get(t)?.parents ?? [])); }
+      if (!seen.has(t)) { seen.add(t); for (const p of schema.cedar.entityTypes.get(t)?.parents ?? []) todo.push(p); }
     }
     return false;
   };

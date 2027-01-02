@@ -17,6 +17,7 @@ Then read README.md for current status and limits.
     git clone https://github.com/dogwood-policy/dogwood ../dogwood   # pinned at 51a1647 when measured
     DOGWOOD_REPO=../dogwood npm run conformance
     DOGWOOD_REPO=../dogwood DOGWOOD_BIN=../dogwood/target/release/dogwood node test/validator-parity.ts
+    DOGWOOD_BIN=../dogwood/target/release/dogwood node test/validator-gen/run.ts --seed 1 --cases 3000
 
 Conformance must stay at zero wrong verdicts. `SHOW=100` prints every case.
 
@@ -31,7 +32,8 @@ binaries installed; no Docker):
 ## Layout
 
 - src/lexer.ts, parser.ts, ast.ts: policy, Cedar expression and temporal syntax
-- src/macros.ts: `def cedar` / `def temporal` expansion
+- src/macros.ts: `def cedar` / `def temporal` checks and expansion, with the reference's node budget
+- src/node-size.ts: node counts of expressions and conditions as the reference counts them for its budgets
 - src/validate.ts: static checks on temporal conditions (binding, range restriction, types, windows)
 - src/temporal-validity.ts: the temporal checks that need request environments (optional reads and `has` guards, scope paths, pins, binders)
 - src/cedar-schema.ts: the Cedar schema as Cedar resolves it (types, hierarchy, actions)
@@ -50,6 +52,8 @@ binaries installed; no Docker):
 - src/cedar.ts: Cedar expression evaluator
 - src/temporal.ts: past-time evaluation over one partition key's history array (naive rescans)
 - src/schema.ts: the run-time view of the Cedar schema (derived from cedar-schema.ts) and Dogwood event schemas
+- src/event-schema.ts: the event-schema rules checked against the Cedar schema's actions (the reference's derivation errors)
+- src/relativize-budget.ts: the node budget of temporal leaves after pins, counted as the reference spends it
 - src/engine.ts: `Engine.process(event)`, `processAsync`; event conformance, pins, decision rule,
   history gaps (`onHistoryGap`, `onRefused`, `gaps`, `acknowledgeGap`);
   `engineCore` (internal) is what the Postgres engine is built from
@@ -67,6 +71,11 @@ binaries installed; no Docker):
 - test/rhai.ts, test/rhai-providers.ts: test-only interpreter for the corpus's Rhai provider scripts
 - test/validator-parity.ts: accept/reject differential against the reference `dogwood validate`
 - test/typecheck-cases.ts: hand-written type-check cases; the unit tests and the differential both run them
+- docs/validator-audit.md: every load-time diagnostic of the reference, one row each, with the case that raises it and ours; generated, never edited
+- test/validator-cases/*.ts: the audit's rows and hand-written cases by stage (`DIAGNOSTICS`, `CASES`); index.ts gathers them, known.ts lists the cases that knowingly differ, audit.ts renders the document, check.ts checks one stage against the reference binary
+- test/validator-recorded.ts, test/fixtures/validator-reference.json: the reference's verdict on every hand-written case, recorded; `--record` re-records and rewrites the audit
+- test/reference-validator.ts: runs one policy set through the reference CLI and through this package (used by the scripts above and below)
+- test/validator-gen/: seeded generator of valid and near-valid policy sets (gen.ts) and its accept/reject differential against the reference (run.ts); test/fixtures/validator-gen-reference.json is one recorded run
 - test/reference-differential.ts, test/fixtures/replay-reference.json: fail-closed and name-resolution cases against recorded reference `replay` output
 - test/reference-validator-rejections.json: what the reference validator rejects in the passing corpora
   (regenerate with `UPDATE=1` on the differential; conformance reads it)
@@ -99,7 +108,9 @@ binaries installed; no Docker):
 - Do not weaken validation to make a corpus case pass.
 - The validator accepts what the reference validator accepts, on every case compared. A change to
   typecheck.ts, cedar-schema.ts, validate.ts or temporal-validity.ts is checked with
-  test/validator-parity.ts; a new rule gets cases in test/typecheck-cases.ts.
+  test/validator-parity.ts; a new rule gets a row and cases (one the reference refuses, its nearest
+  neighbour the reference accepts) in test/validator-cases/, then
+  `DOGWOOD_BIN=... node test/validator-recorded.ts --record`.
 - A decision fails closed where the reference's does. A change to request-conformance.ts or to
   what engine.ts records gets a case in test/reference-differential.ts, recorded from the reference.
   test/postgres/reference.pgtest.ts runs the same cases through the Postgres store: every store

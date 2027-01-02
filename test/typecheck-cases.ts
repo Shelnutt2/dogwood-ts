@@ -1,16 +1,19 @@
 /**
  * Hand-written policy sets for the Cedar type checker and the temporal
  * validity rules, grouped by rule family. Each case is
- * `[name, Cedar schema, policies, expected, event schema?]`: `expected` is
- * `null` when the set must load, otherwise a fragment of the diagnostic it
- * must be refused with. Without an event schema the built-in one applies.
+ * `[name, Cedar schema, policies, expected, event schema?, more?]`: `expected`
+ * is `null` when the set must load, otherwise a fragment of the diagnostic it
+ * must be refused with. Without an event schema the built-in one applies
+ * (write `undefined` in that position when only `more` is given).
  *
  * `test/typecheck.test.ts` checks this package against the expectations.
  * `test/validator-parity.ts` runs the same cases through the reference
  * validator, so an expectation here cannot drift from what the reference does:
  * every accept and reject below was confirmed that way.
  */
-export type Case = [name: string, schema: string, policies: string, expected: string | null, eventSchema?: string];
+export type Case = [name: string, schema: string, policies: string, expected: string | null, eventSchema?: string, more?: CaseInputs];
+/** What else a case is loaded with: a macro library in place of the built-in one, and provider declarations (the text of a `providers.json`). */
+export interface CaseInputs { macros?: string; providers?: string }
 
 const MINIMAL = 'entity U; action a appliesTo { principal: [U], resource: [U] };';
 
@@ -74,7 +77,7 @@ export const FAMILIES: Record<string, Case[]> = {
     ['schema appliesTo empty', 'entity U; action a appliesTo { };', 'permit (principal, action, resource);', `expected 'principal', 'resource' or 'context'`],
     ['schema context not record', 'entity U; action a appliesTo { principal: [U], resource: [U], context: Long };', 'permit (principal, action, resource);', 'the context of action "a" is declared with a type other than a record'],
     ['schema context common type', 'type C = { n: Long }; entity U; action a appliesTo { principal: [U], resource: [U], context: C };', 'permit (principal, action, resource) when { context.n == 1 };', null],
-    ['schema context entity type', 'entity U; action a appliesTo { principal: [U], resource: [U], context: U };', 'permit (principal, action, resource);', 'the context of action "a" is declared with a type other than a record'],
+    ['schema context entity type', 'entity U; action a appliesTo { principal: [U], resource: [U], context: U };', 'permit (principal, action, resource);', 'failed to resolve type: U'],
     ['schema duplicate namespace', 'namespace A { entity U; action a appliesTo { principal: [U], resource: [U] }; } namespace A { entity V; }', 'permit (principal, action, resource);', 'duplicate namespace `A`'],
     ['schema nested namespace', 'namespace A { namespace B { entity U; } }', 'permit (principal, action, resource);', 'expected a schema declaration'],
     ['schema entity named Action', 'entity Action; entity U; action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource);', 'entity type `Action` may not be named `Action`'],
@@ -85,7 +88,7 @@ export const FAMILIES: Record<string, Case[]> = {
     ['schema type named ipaddr', 'type ipaddr = String; entity U = { x: ipaddr }; action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource) when { principal.x == "s" };', null],
     ['schema __cedar type', 'entity U = { x: __cedar::Long }; action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource) when { principal.x == 1 };', null],
     ['schema __cedar unknown', 'entity U = { x: __cedar::Nope }; action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource);', 'failed to resolve type: __cedar::Nope'],
-    ['schema __cedar namespace', 'namespace __cedar { entity U; }', 'permit (principal, action, resource);', `'__cedar' is a reserved identifier`],
+    ['schema __cedar namespace', 'namespace __cedar { entity U; }', 'permit (principal, action, resource);', 'use of the reserved `__cedar` namespace'],
     ['schema entity vs common same name', 'type U = Long; entity U; action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource);', null],
     ['schema attr refers entity/common clash', 'type T = Long; entity T; entity U = { x: T }; action a appliesTo { principal: [U], resource: [U] };', 'permit (principal, action, resource) when { principal.x == 1 };', null],
     ['schema ns resolution prefers local', 'entity U; namespace N { entity U = { a: Long }; entity V = { u: U }; action a appliesTo { principal: [V], resource: [V] }; }', 'permit (principal, action, resource) when { principal.u.a == 1 };', 'definition of `N::U` illegally shadows the existing definition of `U`'],
@@ -165,7 +168,7 @@ action a appliesTo { principal: [U], resource: [U] };`, 'permit (principal, acti
     ['context hoisted name', APP, 'permit (principal, action == App::Action::"view", resource) when { context has a__temporal_0 };', 'the rule reads the request context attribute `a__temporal_0`, a name reserved for the value of a temporal or provider leaf'],
     ['context hoisted-like name', APP, 'permit (principal, action == App::Action::"view", resource) when { context.__temporal_x == 1 };', null],
     ['temporal only', HISTORY, 'permit (principal, action == App::Action::"view", resource) when temporal { formerly within 1h App::Action::"view"::request{ input.document: "a" } };', null],
-    ['context whole no temporal', HISTORY, 'permit (principal, action == App::Action::"view", resource) when { context == context };', null],
+    ['context whole no temporal, history schema', HISTORY, 'permit (principal, action == App::Action::"view", resource) when { context == context };', null],
     ['context whole with temporal', HISTORY, 'permit (principal, action == App::Action::"view", resource) when { context == context } when temporal { formerly within 1h App::Action::"view"::request{ input.document: "a" } };', 'the rule reads the request context whole, not through one of its attributes, in a policy set with temporal or provider leaves'],
     ['context whole in other policy with temporal', HISTORY, `permit (principal, action == App::Action::"view", resource) when { context == context };
 permit (principal, action == App::Action::"view", resource) when temporal { formerly within 1h App::Action::"view"::request{ input.document: "a" } };`, 'the rule reads the request context whole, not through one of its attributes, in a policy set with temporal or provider leaves'],

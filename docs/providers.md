@@ -366,6 +366,19 @@ providers: the declarations, and each call's arguments against them.
     the reference's are Rhai's (bytes, and elements per array or map), and
     apply inside the script to its arguments too. Here arguments are not
     bounded: they are the request's own values, passed as they are.
+11. **Objects are written as objects.** The reference reads each structure of
+    `providers.json` (the document, a provider, a method, a type, an entity
+    type, an `implementation`) with serde's derived reader, which also takes
+    the structure written as an array of its members in the order the Rust
+    source declares them (`[{…providers…}]` for the document). That form is an
+    accident of the derive and depends on field order in the reference's
+    source; the guide and the corpora only write objects. Here an array in
+    place of an object is rejected (`invalid type: sequence`).
+12. **Nesting.** Values of `providers.json` that are read may nest 127 deep,
+    as in the reference (serde_json's limit), and a member nothing reads may
+    nest to any depth. Declarations passed as a JavaScript object instead of
+    text are limited to 127 levels whether read or not, since an object can
+    contain itself.
 
 ## How the provider corpora are checked
 

@@ -5,19 +5,23 @@
  *
  *   DOGWOOD_REPO=<dogwood checkout> DOGWOOD_BIN=<dogwood binary> node test/validator-parity.ts
  *
+ * Besides the corpora it runs every hand-written case of
+ * `test/typecheck-cases.ts` and `test/validator-cases/`, and checks that
+ * `test/fixtures/validator-reference.json` (the recording the test suite
+ * compares those cases with) is what the binary answers today.
+ *
  * The reference binary only reads the corpus files (as data); nothing from a
  * corpus is executed. `SHOW=all` lists every case, `UPDATE=1` rewrites
  * `test/reference-validator-rejections.json`, the record `test/conformance.ts`
  * uses to tell "rejected by both validators" from "we are stricter".
  */
-import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { availableParallelism, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { Engine, DogwoodError, type Options } from '../src/index.ts';
-import { TypecheckError, describeFinding } from '../src/typecheck.ts';
-import { corpusProviders } from './rhai-providers.ts';
-import { FAMILIES } from './typecheck-cases.ts';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
+import { join } from 'node:path';
+import { ours, referenceRunner, sameClass, type Case, type Verdict } from './reference-validator.ts';
+import { DIAGNOSTICS, HAND_WRITTEN } from './validator-cases/index.ts';
+import { KNOWN } from './validator-cases/known.ts';
+import { RECORDING as HAND_WRITTEN_RECORDING, readRecording, stable } from './validator-recorded.ts';
 
 const repo = process.env['DOGWOOD_REPO'] ?? process.argv[2];
 if (!repo) throw new Error('set DOGWOOD_REPO to a dogwood checkout');
@@ -29,22 +33,7 @@ const opt = (p: string) => (existsSync(p) ? read(p) : undefined);
 const dirs = (p: string) => readdirSync(p, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort();
 const RECORD = join(import.meta.dirname, 'reference-validator-rejections.json');
 
-/** One policy set as both validators are given it. The inputs mirror the reference's own corpus harnesses. */
-interface Case {
-  corpus: string;
-  name: string;
-  policies: string;
-  schema: string;
-  /** Absent: each side uses its built-in event schema. */
-  eventSchema?: string;
-  /** A macro library passed beside the policies (the macros corpus). */
-  macros?: string;
-  /** Path of a `providers.json`, when the case has one. */
-  providers?: string;
-  /** For this repository's own cases: whether the reference is expected to accept. */
-  expectAccept?: boolean;
-}
-
+// The inputs of a corpus case mirror the reference's own corpus harnesses.
 const fixture = read(join(tests, 'fixtures/request_response.dwschema'));
 const temporalShared = read(join(tests, 'passing/temporal_only/shared_schema.cedarschema'));
 const policyFiles = (dir: string) => readdirSync(dir).filter((f) => /^policy_.*\.dw$/.test(f)).sort().map((f) => read(join(dir, f))).join('\n');
@@ -93,120 +82,14 @@ function corpusCases(): Case[] {
     const stem = f.slice(0, -'.cedar'.length);
     out.push({ corpus: 'cedar_fuzz', name: stem, policies: read(join(fuzz, f)), schema: read(join(fuzz, stem + '.cedarschema')) });
   }
-  // This repository's hand-written type-check cases: the unit tests' expectations are checked against the reference here.
-  for (const [family, cases] of Object.entries(FAMILIES)) {
-    for (const [name, schema, policies, expected, eventSchema] of cases) {
-      out.push({ corpus: 'typecheck_cases', name: `${family}: ${name}`, policies, schema, expectAccept: expected === null, ...(eventSchema === undefined ? {} : { eventSchema }) });
-    }
-  }
+  // This repository's hand-written cases (test/typecheck-cases.ts, test/validator-cases/): their expectations are checked against the reference here.
+  for (const h of HAND_WRITTEN) out.push(h.run);
   return out;
-}
-
-// ---------------------------------------------------------------- the reference
-
-/**
- * A verdict and where the validator stopped. For the reference: `parse`
- * (syntax or macro error, from `check-parse`), `lower` (a fatal error after
- * parsing), or the codes of its validation findings (`extension` for temporal
- * and provider findings, `cedar`, `context`, `schema`).
- */
-interface Verdict { accepted: boolean; classes: string[]; messages: string[] }
-
-const scratch = mkdtempSync(join(tmpdir(), 'dogwood-parity-'));
-let scratchDirs = 0;
-async function reference(c: Case): Promise<Verdict> {
-  const dir = join(scratch, String(scratchDirs++));
-  mkdirSync(dir);
-  const file = (name: string, text: string) => { const p = join(dir, name); writeFileSync(p, text); return p; };
-  const common = ['--format', 'json', ...(c.eventSchema === undefined ? [] : ['--event-schema', file('event.dwschema', c.eventSchema)]),
-    ...(c.macros === undefined ? [] : ['--macros', file('macros.dw', c.macros)]),
-    ...(c.providers ? ['--providers', c.providers] : [])];
-  const policies = file('policies.dw', c.policies);
-  type Report = { passed?: boolean; message?: string; errors?: { code: string; message: string }[] };
-  const run = (args: string[]) => new Promise<{ status: number | null; json?: Report; raw: string }>((resolve, reject) => {
-    execFile(bin, args, { encoding: 'utf8', maxBuffer: 1 << 26 }, (error, stdout, stderr) => {
-      if (error && typeof error.code !== 'number') { reject(error); return; }
-      let json: Report | undefined;
-      try { json = JSON.parse(stdout) as Report; } catch { json = undefined; }
-      resolve({ status: error ? (error.code as number) : 0, json, raw: (stdout + stderr).trim() });
-    });
-  });
-  try {
-    const v = await run(['validate', '--policy-schema', file('schema.cedarschema', c.schema), ...common, policies]);
-    if (v.status === 0 && v.json?.passed === true) return { accepted: true, classes: [], messages: [] };
-    if (v.status === 0) throw new Error(`${c.corpus}/${c.name}: the reference exited 0 without accepting: ${v.raw.slice(0, 300)}`);
-    if (v.json?.errors?.length) {
-      return { accepted: false, classes: [...new Set(v.json.errors.map((e) => e.code))].sort(), messages: v.json.errors.map((e) => `${e.code}: ${e.message}`) };
-    }
-    if (v.json?.message === undefined) throw new Error(`${c.corpus}/${c.name}: the reference exited ${v.status} without a diagnostic: ${v.raw.slice(0, 300)}`);
-    const parsed = await run(['check-parse', ...common, policies]);
-    return { accepted: false, classes: [parsed.status === 0 ? 'lower' : 'parse'], messages: [v.json.message] };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-// ---------------------------------------------------------------- this package
-
-/**
- * Where this package stopped: `lexer`, `parser`, `macro`, `schema`,
- * `temporal` (validate.ts), `provider` (providers.ts, provider-validate.ts),
- * or for the type checker the kinds of its findings (`cedar-syntax`,
- * `cedar-type`, `cedar-promoted`, `cedar-context`, `cedar-schema`).
- */
-function ours(c: Case): Verdict {
-  const options: Options = { policies: c.policies, schema: c.schema, ...(c.eventSchema === undefined ? {} : { eventSchema: c.eventSchema }), ...(c.macros === undefined ? {} : { macros: c.macros }) };
-  if (c.providers) {
-    // Stub implementations: nothing of a corpus's scripts is read or run, and a case is not rejected for having nothing to run.
-    const declarations = read(c.providers);
-    options.providers = { declarations, implementations: corpusProviders(dirname(c.providers), declarations, true).implementations };
-  }
-  try {
-    new Engine(options);
-    return { accepted: true, classes: [], messages: [] };
-  } catch (e) {
-    if (!(e instanceof DogwoodError)) throw new Error(`${c.corpus}/${c.name}: crashed instead of rejecting: ${(e as Error).stack}`);
-    if (e instanceof TypecheckError) return { accepted: false, classes: [...new Set(e.findings.map((f) => `cedar-${f.kind}`))].sort(), messages: e.findings.map(describeFinding) };
-    return { accepted: false, classes: [stage(e)], messages: [e.message] };
-  }
-}
-/** The module that raised the error names the stage; tokens are read lazily, so a lexer frame wins. */
-function stage(e: DogwoodError): string {
-  const frames = (e.stack ?? '').split('\n').filter((l) => /^\s+at /.test(l));
-  if (frames.some((l) => /\bat lex \(/.test(l))) return 'lexer';
-  for (const l of frames) {
-    const file = /\/src\/([a-z-]+)\.ts/.exec(l)?.[1];
-    if (file === 'parser') return 'parser';
-    if (file === 'providers' || file === 'provider-validate') return 'provider';
-    if (file === 'macros' || file === 'engine') return 'macro';
-    if (file === 'validate') return 'temporal';
-    if (file === 'schema' || file === 'cedar-schema') return 'schema';
-  }
-  return 'unknown';
 }
 
 // ---------------------------------------------------------------- comparison
 
-/** The reference classes each of our classes may correspond to. */
-const SAME_CLASS: Record<string, string[]> = {
-  lexer: ['parse'],
-  parser: ['parse'],
-  // The reference expands macros while parsing; a use it cannot type is found when lowering.
-  macro: ['parse', 'lower'],
-  // validate.ts covers what the reference splits between its temporal well-formedness
-  // check (fatal, before lowering) and its temporal type checker (`extension` findings).
-  temporal: ['parse', 'lower', 'extension'],
-  'cedar-syntax': ['parse', 'lower'],
-  'cedar-type': ['cedar'],
-  'cedar-promoted': ['cedar'],
-  // The reference reports its context-read and enumerated-type findings under the code `extension`.
-  'cedar-context': ['extension'],
-  'cedar-schema': ['extension', 'lower'],
-  schema: ['lower', 'schema'],
-  // Provider declarations and argument forms are refused before validation (fatal); the rest are validation findings.
-  provider: ['parse', 'lower', 'extension'],
-};
-const sameClass = (ref: Verdict, us: Verdict) => us.classes.some((k) => (SAME_CLASS[k] ?? []).some((x) => ref.classes.includes(x)));
+const { reference, close } = referenceRunner(bin);
 
 /**
  * Differences that are understood, by case: each needs a reason here or the
@@ -237,7 +120,7 @@ try {
     if (c && e.schema !== undefined) recheck.set(key, { c, ref: await reference({ ...c, schema: e.schema }), us: ours({ ...c, schema: e.schema }) });
   }
 } finally {
-  rmSync(scratch, { recursive: true, force: true });
+  close();
 }
 
 const id = (r: Row) => `${r.c.corpus}/${r.c.name}`;
@@ -255,7 +138,17 @@ for (const corpus of [...new Set(rows.map((r) => r.c.corpus))]) {
 const withProviders = rows.filter((r) => r.c.providers);
 console.log(`\ncases with provider declarations (each given to the reference with --providers): ${withProviders.length}, of which the reference accepts ${withProviders.filter((r) => r.ref.accepted).length} and rejects ${withProviders.filter((r) => !r.ref.accepted).length}`);
 
-const disagreements = rows.filter((r) => r.ref.accepted !== r.us.accepted);
+// A hand-written case under an audit row marked `by design` or `open` (docs/validator-audit.md) differs knowingly.
+const knownRow = (r: Row) => (r.c.corpus === 'hand_written' ? KNOWN[r.c.name] : undefined);
+const differing = rows.filter((r) => r.ref.accepted !== r.us.accepted);
+const known = differing.filter((r) => knownRow(r) !== undefined);
+const byRow = new Map<string, number>();
+for (const r of known) byRow.set(knownRow(r)!, (byRow.get(knownRow(r)!) ?? 0) + 1);
+console.log(`\nknown differences on hand-written cases, by the audit row that explains each: ${known.length}`);
+for (const [row, n] of [...byRow].sort()) console.log(`  ${row} (${DIAGNOSTICS.find((d) => d.id === row)?.status ?? 'NO SUCH ROW'}): ${n}`);
+for (const r of rows) if (knownRow(r) !== undefined && r.ref.accepted === r.us.accepted) { unexplained++; console.log(`  stale: ${r.c.name} is listed under ${knownRow(r)} and no longer differs`); }
+
+const disagreements = differing.filter((r) => knownRow(r) === undefined);
 console.log(`\naccept/reject disagreements: ${disagreements.length}`);
 for (const r of disagreements) {
   const why = EXPLAINED[id(r)]?.verdict;
@@ -264,7 +157,7 @@ for (const r of disagreements) {
 }
 
 const drifted = rows.filter((r) => r.c.expectAccept !== undefined && r.c.expectAccept !== r.ref.accepted);
-console.log(`\nexpectations in test/typecheck-cases.ts the reference does not bear out: ${drifted.length}`);
+console.log(`\nexpectations of the hand-written cases the reference does not bear out: ${drifted.length}`);
 for (const r of drifted) { unexplained++; console.log(`  ${id(r)}: expected to ${r.c.expectAccept ? 'load' : 'be refused'}\n${detail(r)}`); }
 
 // Where both reject with Cedar findings alone, do they report the same ones? Informational: the wording is not pinned.
@@ -312,6 +205,20 @@ for (const [name, messages] of Object.entries(rejections)) {
 if (process.env['UPDATE']) writeFileSync(RECORD, record);
 else if (opt(RECORD) !== record) { unexplained++; console.log(`${RECORD} does not match the reference binary; rerun with UPDATE=1 and review the change`); }
 
-if (process.env['SHOW'] === 'all') for (const r of rows) if (r.c.corpus !== 'cedar_fuzz' && r.c.corpus !== 'typecheck_cases') console.log(`${id(r)}\n${detail(r)}`);
+// The recording the test suite compares the hand-written cases with: it must be what the binary answers today.
+const handWritten: Record<string, Verdict> = {};
+for (const r of rows) if (r.c.corpus === 'hand_written') handWritten[r.c.name] = r.ref;
+const recordedCases = readRecording().cases;
+// Compared without the names the reference quotes and the order of its messages, which it does not repeat from run to run.
+const staleCases = [...new Set([...Object.keys(handWritten), ...Object.keys(recordedCases)])].filter((k) => stable(handWritten[k]) !== stable(recordedCases[k]));
+const stale = staleCases.length > 0;
+console.log(`\nrecorded reference verdicts for the ${Object.keys(handWritten).length} hand-written cases (${HAND_WRITTEN_RECORDING}): ${stale ? 'STALE' : 'current'}`);
+if (stale) {
+  unexplained++;
+  for (const k of staleCases.slice(0, 20)) console.log(`  ${k}\n      recorded: ${JSON.stringify(recordedCases[k])?.slice(0, 400)}\n      today:    ${JSON.stringify(handWritten[k])?.slice(0, 400)}`);
+  console.log(`  ${staleCases.length} cases differ; rerun \`node test/validator-recorded.ts --record\` with DOGWOOD_BIN set and review the change`);
+}
+
+if (process.env['SHOW'] === 'all') for (const r of rows) if (r.c.corpus !== 'cedar_fuzz' && r.c.corpus !== 'hand_written') console.log(`${id(r)}\n${detail(r)}`);
 console.log(`\nvalidator parity: ${rows.length} cases, ${disagreements.length} accept/reject disagreements, ${classDiffs.length} class differences, ${unexplained} unexplained`);
 if (unexplained) process.exitCode = 1;

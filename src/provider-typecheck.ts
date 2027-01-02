@@ -66,8 +66,28 @@ export function declaredEnumNames(text: string, names: Map<string, string>): str
 /** Throws a `TypecheckError` unless the policy set, provider calls included, type checks against the schema. */
 export function assertWellTypedWithProviders(policies: Policy[], base: CedarSchema, set: ProviderSet): void {
   const schema: CedarSchema = { ...base, entityTypes: new Map(base.entityTypes) };
+  let replaced = false;
   for (const [declared, exported] of set.names) {
-    schema.entityTypes.set(exported, { name: exported, attrs: new Map(), descendants: new Set(), enum: set.decls.enums.get(declared) ?? [] });
+    replaced ||= schema.entityTypes.has(exported);
+    schema.entityTypes.set(exported, { name: exported, attrs: new Map(), parents: [], descendants: new Set(), enum: set.decls.enums.get(declared) ?? [] });
+  }
+  // A declaration an earlier lowering wrote (see `exportEnums`) is replaced whole: it is a member of
+  // nothing now, so which type can be in which is worked out again.
+  if (replaced) {
+    for (const [q, info] of schema.entityTypes) schema.entityTypes.set(q, { ...info, descendants: new Set() });
+    for (const child of schema.entityTypes.keys()) {
+      const seen = new Set<string>();
+      const todo = [...(schema.entityTypes.get(child)!.parents ?? [])];
+      while (todo.length) {
+        const x = todo.pop()!;
+        if (seen.has(x)) continue;
+        seen.add(x);
+        const info = schema.entityTypes.get(x);
+        if (!info) continue;
+        if (x !== child) info.descendants.add(child);
+        for (const parent of info.parents ?? []) todo.push(parent);
+      }
+    }
   }
   const found = typecheckPolicies(policies, schema, { leafType: (e) => (e.t === 'provider' ? toTy(providerOutputType(e.call, set)) : undefined) });
   if (found.length) throw new TypecheckError(found.map((f) => ({ ...f, message: declaredEnumNames(f.message, set.names) })));

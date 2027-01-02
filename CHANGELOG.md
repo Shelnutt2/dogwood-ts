@@ -94,6 +94,15 @@ Nothing has been published to npm yet.
   `node test/security/replay-findings.ts`: a regression test and a replayed
   reproducer for each engine, store and package finding of the security
   review.
+- A validator audit, `docs/validator-audit.md`: every diagnostic the
+  reference can raise while loading a policy set (688 rows), each with a
+  case the reference refuses and its nearest neighbour the reference accepts
+  (3,952 cases, `test/validator-cases/`). The reference's verdict on each is
+  recorded (`test/fixtures/validator-reference.json`) and compared on every
+  `npm test`.
+- `test/validator-gen/`: a seeded generator of valid and near-valid policy
+  sets and its accept/reject differential against the reference validator;
+  one run of 3,000 cases is recorded and compared on every `npm test`.
 
 ### Security
 
@@ -166,9 +175,36 @@ own behaviour (`onHistoryGap: 'report'`).
   event, and `PostgresEngine.process` no longer rejects when a failure throws
   a value that cannot be converted to text (G-24). A confirmed COMMIT stays
   confirmed if the pool throws when the connection is given back (G-25).
+- **A `//` comment ends at a carriage return, as in the reference.** It
+  ended only at a line feed, so a policy written after a comment on a line
+  ended by a bare carriage return was not read: a `forbid` there was dropped
+  and the request it forbids was allowed. Found by the validator audit.
 
 ### Changed
 
+- **A policy set loads exactly when the reference loads it**, on every case
+  of the validator audit but the 64 it lists (`by design`, or the nesting
+  limits still open). 157 of its rows changed. Sets that loaded and are now
+  refused: macro definitions with a fault, called or not (reserved names,
+  one name in both dialects, macro-in-macro, undeclared parameters); event
+  schemas the reference's derivation refuses; trailing commas, unparenthesized
+  nested operators and arrays in temporal conditions; arguments and binders
+  of a type the event schema's field does not hold; declared `providers`
+  attributes; sets over the reference's node budgets. Sets that were refused
+  and now load: scopes in any order or with variables left out, parenthesized
+  scope operands, strings continued over a line, macros named `principal` or
+  `context`, `Boolean` and unqualified entity types in an event schema, sets
+  of more than 100,000 nodes within the reference's budget of 1,000,000.
+- **An event is checked against the types the validator reads.** A field the
+  event schema names has the type the reference reads its text as: `Boolean`
+  is `Bool`; an entity type is looked up in the action's namespace, then as
+  written; a name that is neither (a common type, `__cedar::String`) admits
+  every value; a field written out under `input` or `output` that the
+  action's context declares has the context's type and requiredness. Before,
+  an event with a `Boolean` field or an unqualified entity type was refused
+  as nonconforming, so its request was denied where the reference allows it;
+  a field typed by a common type was refused, or checked against the common
+  type, where the reference checks nothing.
 - **The trace reader reads what the reference reads** (G-09). `parseTrace`
   and `parseTraceLine` are a port of the reference's trace reader: of the 59
   spellings the review's probe holds, 29 were read differently before and 2 are now (timestamps

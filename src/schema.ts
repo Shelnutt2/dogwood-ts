@@ -142,8 +142,17 @@ export function attrType(s: Schema, t: Type | undefined, p: string[]): Type | un
 export interface Pin { path: string[]; ref: { root: 'principal' | 'resource' | 'context'; path: string[] } }
 export type FieldSpec =
   | { f: 'spread'; of: 'inputs' | 'outputs' }
-  | { f: 'field'; name: string; type: 'principal' | 'resource' | { fields: FieldSpec[] } | Type };
-export interface EventDecl { decision: boolean; fields: FieldSpec[]; pins: Pin[] }
+  /** `written` is the type's name as the declaration spells it: `type` reads `__cedar::String` as `String`, and a validator rule may need to tell them apart. */
+  | { f: 'field'; name: string; type: 'principal' | 'resource' | { fields: FieldSpec[] } | Type; written?: string };
+export type Selector = 'inputs' | 'outputs' | 'principalType' | 'resourceType';
+/**
+ * A field as the declaration wrote it, for the rules the reference checks against each action
+ * (`checkDerivation` in event-schema.ts): a spread of any selector, and a named field with
+ * what its type was when `fields` cannot say it (`inputs(A)` / `outputs(A)`).
+ */
+export type WrittenField = { spread: Selector } | { name: string; selector?: 'inputs' | 'outputs'; fields?: WrittenField[] };
+/** `fields` is what an event of the kind holds; `written` is the declaration as written. */
+export interface EventDecl { decision: boolean; fields: FieldSpec[]; pins: Pin[]; written: WrittenField[] }
 export interface EventSchema { kinds: Map<string, EventDecl>; maxWindow: number; maxHorizon?: number }
 
 export const DEFAULT_EVENT_SCHEMA = `
@@ -163,80 +172,172 @@ event <A>::error {
     callerResource: resourceType(A), requestId: String, sessionId: String,
 }`;
 
+const I64_MAX = 2n ** 63n - 1n;
+const UNIT_SECONDS: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 };
+const SELECTORS: ReadonlySet<string> = new Set<Selector>(['inputs', 'outputs', 'principalType', 'resourceType']);
+/** Only white space as Rust's `str::trim` knows it (the Unicode `White_Space` property, which a byte-order mark is not in). */
+const BLANK = /^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/;
+const refuse = (m: string): never => { throw new DogwoodError(`event schema error: ${m}`); };
+
+/**
+ * An event schema, by the reference's grammar (`event_schema/grammar.pest`) and the checks of its
+ * parser (`event_schema/parse.rs`). The rules that need an action of the Cedar schema
+ * (`event_schema/derive.rs`) are in `checkDerivation` (event-schema.ts).
+ */
 export function parseEventSchema(src: string): EventSchema {
+  if (BLANK.test(src)) {
+    refuse('`eventSchema` was given an empty event schema, which declares no events (so authorization could never run); omit `eventSchema` to use the default request/response schema, or pass a schema that declares a `decision` event');
+  }
   const c = new Cursor(lex(src));
   const kinds = new Map<string, EventDecl>();
-  const caps: Record<string, number> = {};
+  const caps: { max_window?: number; max_horizon?: number } = {};
+  const written: { max_window?: string; max_horizon?: string } = {};
   while (c.is('max_window') || c.is('max_horizon')) {
-    const name = c.next().v;
+    const name = c.next().v as 'max_window' | 'max_horizon';
     c.expect('=');
-    const n = Number(c.next().v);
-    const mult = ({ s: 1, m: 60, h: 3600, d: 86400 } as Record<string, number>)[c.ident()];
-    if (!mult || !(n > 0) || name in caps) c.fail(`bad ${name}`);
-    caps[name] = n * mult!;
+    if (c.peek().k !== 'int') c.fail('expected an integer');
+    const digits = c.next().v;
+    // The unit is one letter, and the grammar wants no word boundary after it: `1hevent <A>::…` is a directive and then a declaration.
+    const word = c.peek();
+    const unit = word.k === 'ident' ? word.v[0]! : '';
+    const mult = Object.hasOwn(UNIT_SECONDS, unit) ? UNIT_SECONDS[unit]! : c.fail('expected a time unit (s, m, h or d)');
+    if (word.v.length > 1) c.toks[c.i] = { k: 'ident', v: word.v.slice(1), pos: word.pos + 1 };
+    else c.next();
+    // Nineteen digits hold 2^63 - 1; a longer run of digits is not read as a number at all.
+    const significant = digits.replace(/^0+/, '');
+    const amount = significant.length > 19 ? I64_MAX + 1n : BigInt(significant || '0');
+    if (amount > I64_MAX) refuse(`${name} amount \`${digits}\` is out of range`);
+    if (amount === 0n) {
+      refuse(name === 'max_window'
+        ? 'max_window must be greater than zero; a zero window would forbid every temporal `within` clause. Omit `max_window` to use the default cap, or set a positive interval like `max_window = 24h`'
+        : 'max_horizon must be greater than zero; a zero horizon would forbid every temporal `formerly`, `previous` and `since`. Omit `max_horizon` to leave the horizon uncapped, or set a positive interval like `max_horizon = 24h`');
+    }
+    const seconds = amount * BigInt(mult);
+    /** The interval as the reference prints it: the amount as a number, so without leading zeros. */
+    const interval = `${amount}${unit}`;
+    if (seconds > I64_MAX) refuse(`${name} \`${interval}\` is too large; its length in seconds overflows a 64-bit integer`);
+    // Time is a JavaScript number here, so a longer interval is refused where the reference still takes it.
+    if (seconds > BigInt(Number.MAX_SAFE_INTEGER)) refuse(`${name} \`${interval}\` is longer than 9007199254740991 seconds (2^53 - 1), the longest interval this implementation represents exactly`);
+    if (name in caps) refuse(`\`${name}\` is declared more than once; declare it at most once, at the top of the event schema`);
+    caps[name] = Number(seconds);
+    written[name] = interval;
   }
-  const fields = (prefix: string[], pins: Pin[]): FieldSpec[] => {
+  /** `(A)` after a selector: the argument is the binder of the declaration. */
+  const selectorArgument = (binder: string, where: 'spread' | 'field type'): void => {
+    c.expect('(');
+    const r = c.ident();
+    c.expect(')');
+    if (r !== binder) refuse(`in ${where}: selector argument \`${r}\` does not name the declared action binder \`${binder}\` (write \`${binder}\`)`);
+  };
+  const fields = (prefix: string[], pins: Pin[], binder: string, wrote: WrittenField[]): FieldSpec[] => {
     const out: FieldSpec[] = [];
     c.expect('{');
     while (!c.eat('}')) {
-      if (c.eat('.')) {
-        c.expect('.'); c.expect('.');
-        const of = c.ident();
-        if (of !== 'inputs' && of !== 'outputs') c.fail('expected inputs or outputs');
-        c.expect('('); c.ident(); c.expect(')');
-        out.push({ f: 'spread', of: of as 'inputs' | 'outputs' });
+      if (c.is('.')) {
+        // `...` is one token of the grammar.
+        const dot = c.next();
+        if (!c.is('.') || c.peek().pos !== dot.pos + 1 || !c.is('.', 1) || c.peek(1).pos !== dot.pos + 2) c.fail(`expected '...'`);
+        c.next(); c.next();
+        const of = c.peek().k === 'ident' && SELECTORS.has(c.peek().v) ? (c.next().v as Selector) : c.fail('expected a selector (inputs, outputs, principalType or resourceType)');
+        selectorArgument(binder, 'spread');
+        wrote.push({ spread: of });
+        if (of === 'inputs' || of === 'outputs') out.push({ f: 'spread', of });
       } else {
-        const pinned = c.is('pin') && !c.is(':', 1) && c.eat('pin');
+        // `pin` is the marker only before `name :`; otherwise it is a field's name.
+        const pinned = c.is('pin') && c.peek(1).k === 'ident' && c.is(':', 2);
+        if (pinned) c.next();
         const name = c.ident();
         c.expect(':');
-        let t: Extract<FieldSpec, { f: 'field' }>['type'];
-        if (c.is('{')) t = { fields: fields([...prefix, name], pins) };
-        else if (c.is('principalType') || c.is('resourceType')) {
-          t = c.next().v === 'principalType' ? 'principal' : 'resource';
-          c.expect('('); c.ident(); c.expect(')');
-        } else t = type(c, '');
-        if (c.eat('=') !== Boolean(pinned)) c.fail(`'pin' and '= <reference>' go together`);
-        if (pinned) {
+        const w: WrittenField = { name };
+        let t: Extract<FieldSpec, { f: 'field' }>['type'] | undefined;
+        let spelled: string | undefined;
+        if (c.is('{')) {
+          w.fields = [];
+          t = { fields: fields([...prefix, name], pins, binder, w.fields) };
+        } else if (c.peek().k === 'ident' && SELECTORS.has(c.peek().v) && c.is('(', 1)) {
+          const selector = c.next().v as Selector;
+          selectorArgument(binder, 'field type');
+          if (selector === 'principalType') t = 'principal';
+          else if (selector === 'resourceType') t = 'resource';
+          else w.selector = selector;
+        } else {
+          // A concrete type is a path of names and nothing else: no `Set<…>`, and a selector name with no `(` is a name.
+          const parts = [c.ident()];
+          while (c.eat('::')) parts.push(c.ident());
+          const full = parts.join('::');
+          spelled = full;
+          const bare = full.replace(/^__cedar::/, '');
+          t = Object.hasOwn(PRIMS, bare) ? PRIMS[bare]! : { k: 'ref', name: full, ns: '' };
+        }
+        const valued = c.eat('=');
+        if (pinned && !valued) refuse(`pinned field \`${name}\` is missing its pin value; write \`pin ${name}: <type> = context.<...>\``);
+        if (valued) {
           const root = c.ident();
           if (root !== 'principal' && root !== 'resource' && root !== 'context') c.fail('bad pin reference');
           const p: string[] = [];
           while (c.eat('.')) p.push(c.ident());
+          // `principal` and `resource` may stand alone; a context pin names an attribute.
+          if (root === 'context' && !p.length) c.fail(`expected '.'`);
+          if (!pinned) refuse(`field \`${name}\` has a \`= context.<...>\` value but is not marked \`pin\`; write \`pin ${name}: <type> = …\``);
+          if (w.fields) refuse(`field \`${name}\` is a record group and cannot be pinned; pin a leaf field inside it instead`);
           pins.push({ path: [...prefix, name], ref: { root: root as Pin['ref']['root'], path: p } });
         }
-        out.push({ f: 'field', name, type: t });
+        wrote.push(w);
+        if (t !== undefined) out.push(spelled === undefined ? { f: 'field', name, type: t } : { f: 'field', name, type: t, written: spelled });
       }
       if (!c.is('}')) c.expect(',');
     }
     return out;
   };
+  let repeated: string | undefined;
   while (c.peek().k !== 'eof') {
     const decision = c.eat('decision');
-    c.expect('event'); c.expect('<'); c.ident(); c.expect('>'); c.expect('::');
+    c.expect('event'); c.expect('<');
+    const binder = c.ident();
+    c.expect('>'); c.expect('::');
     const kind = c.ident();
-    if (kinds.has(kind)) c.fail(`duplicate event kind ${kind}`);
     const pins: Pin[] = [];
-    kinds.set(kind, { decision, fields: fields([], pins), pins });
+    const wrote: WrittenField[] = [];
+    const body = fields([], pins, binder, wrote);
+    if (kinds.has(kind)) repeated ??= kind;
+    else kinds.set(kind, { decision, fields: body, pins, written: wrote });
   }
-  const maxHorizon = caps['max_horizon'];
-  const maxWindow = caps['max_window'] ?? maxHorizon ?? 86400;
-  if (maxHorizon && maxWindow > maxHorizon) throw new DogwoodError('max_window exceeds max_horizon');
+  // As in the reference, after every declaration has been read and checked for what is wrong inside it.
+  if (repeated !== undefined) refuse(`event kind \`${repeated}\` is declared more than once; declare each kind once, with all of its fields`);
+  const maxHorizon = caps.max_horizon;
+  const maxWindow = caps.max_window ?? maxHorizon ?? 86400;
+  if (maxHorizon !== undefined && maxWindow > maxHorizon) {
+    refuse(`\`max_window = ${written.max_window}\` is longer than \`max_horizon = ${written.max_horizon}\`; a temporal condition can never look back further than \`max_horizon\`, so no window could use its full cap. Set \`max_horizon\` to at least \`${written.max_window}\`, or lower \`max_window\``);
+  }
   return { kinds, maxWindow, maxHorizon };
 }
 
-/** The record type of one event kind for one action. */
-export function eventType(s: Schema, action: ActionDecl, specs: FieldSpec[]): Type {
-  const attrs = new Map<string, { type: Type; optional: boolean }>();
-  const context = action.context && resolve(s, action.context);
-  for (const f of specs) {
-    if (f.f === 'spread') {
-      const name = f.of === 'inputs' ? 'input' : 'output';
-      const a = context?.k === 'record' ? context.attrs.get(name) : undefined;
-      if (a) attrs.set(name, { type: a.type, optional: false });
-    } else if (f.type === 'principal' || f.type === 'resource') {
-      attrs.set(f.name, { type: { k: 'ref', name: '*' + f.type, ns: '' }, optional: false });
-    } else if ('fields' in f.type) {
-      attrs.set(f.name, { type: eventType(s, action, f.type.fields), optional: false });
-    } else attrs.set(f.name, { type: f.type, optional: false });
-  }
-  return { k: 'record', attrs };
+/**
+ * The type of a field an event schema declares by name (`flag: Boolean`,
+ * `who: User`), for an event of an action of the type `actionType`
+ * (`App::Action`). This is the reference's `CType::from_text`
+ * (conformance.rs), which its validator and its run-time conformance check
+ * share, so both read it here:
+ *
+ * - `String`, `Long`, `Bool` or `Boolean`, `decimal`, `ipaddr`, `datetime`
+ *   and `duration`, spelled exactly so, are those types;
+ * - any other name is an entity type, looked up in the action's namespace
+ *   first and then as written;
+ * - a name that is neither (a common type, `__cedar::String`, a type nothing
+ *   declares) is a type nothing is known of. At run time every value is an
+ *   instance of it; the validator lets no argument but a wildcard stand there.
+ *
+ * Common types are not followed: the reference reads the text, not the schema.
+ */
+export type NamedFieldType = Extract<Type, { k: 'prim' }> | { k: 'entity'; name: string } | { k: 'any' };
+export function namedFieldType(cedar: CedarSchema, actionType: string, f: { type: Type; written?: string }): NamedFieldType {
+  // `parseEventSchema` reads `__cedar::String` as the primitive; the reference's table has only the bare names.
+  if (f.written?.startsWith('__cedar::')) return { k: 'any' };
+  const t = f.type;
+  if (t.k === 'prim') return t;
+  if (t.k !== 'ref') return { k: 'any' };
+  if (t.name === 'Boolean') return PRIMS['Bool'] as Extract<Type, { k: 'prim' }>;
+  const home = actionType.split('::').slice(0, -1).join('::');
+  const found = [home ? `${home}::${t.name}` : t.name, t.name].find((n) => cedar.entityTypes.has(n));
+  return found === undefined ? { k: 'any' } : { k: 'entity', name: found };
 }
