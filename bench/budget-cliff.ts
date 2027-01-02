@@ -1,6 +1,7 @@
 /**
- * Reproducer: the step budget turns an allow into a deny on a long open
- * session, where the reference allows.
+ * A long open session, where the reference allows. Before incremental
+ * evaluation the step budget turned this allow into a deny from 2,236 logins;
+ * the default evaluator now decides it, and this prints what each says.
  *
  *   node bench/budget-cliff.ts [logins]          default 4000
  *
