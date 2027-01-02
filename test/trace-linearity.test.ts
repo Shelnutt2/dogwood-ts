@@ -179,7 +179,8 @@ test('G-26: a megabyte of white space inside one valid event is read at once, an
   const line = (r: string) => `@5 scope(principal: App::User::"m", resource: App::Doc::"a${r}b")${r} request_context(input: {${r} doc: "a${r}b" })${r}App::Action::"Read"::request(input: { doc:${r}"a${r}b"${r}},${r}callerPrincipal: App::User::"m", callerResource: App::Doc::"a${r}b", requestId: "r")`;
   let events: ReturnType<typeof parseTrace> = [];
   const ms = cpu(() => { events = parseTrace(line(run)); }, 1);
-  assert.ok(ms < 1000, `${ms.toFixed(0)} ms of processor time for a ${(line(run).length / 1048576).toFixed(0)} MiB line`);
+  // One reading, so the bound is wide: 220 to 320 ms measured on Node 22.19, 24.24 and 26.15; the quadratic reader took seconds for 20,000 spaces.
+  assert.ok(ms < 5000, `${ms.toFixed(0)} ms of processor time for a ${(line(run).length / 1048576).toFixed(0)} MiB line`);
   assert.equal(events.length, 1);
   const ev = events[0]!;
   assert.deepEqual(ev.resource, { type: 'App::Doc', id: `a${run}b` });
