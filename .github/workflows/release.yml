@@ -6,7 +6,7 @@
 # npmjs.com with two-factor authentication. The npm trusted publisher for this
 # workflow is allowed to stage and nothing else.
 #
-# How a release is protected (BRIEF.md "CI security"):
+# How a release is protected (CONTRIBUTING.md "CI security"):
 #
 # - It starts only from a pushed tag `v*`. Tag rulesets let only a repository
 #   admin create such a tag and let nobody move or delete one.
