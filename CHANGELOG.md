@@ -113,6 +113,17 @@ Nothing has been published to npm yet.
   that `dogwood-ts/postgres` loads and works without `pg` installed, that
   nothing but the two entry points can be imported, and that validation cannot
   be skipped through the Postgres entry point either.
+- A benchmark suite under `bench/` (not part of the package): deterministic
+  workloads, decision latency and throughput against history size, rule count,
+  key count and worker threads, live streams under `max_horizon`, the Postgres
+  store under concurrent writers, worst-case probes, and a comparison with the
+  reference CLI and wasm build. `npm run bench`, `npm run bench:quick`, and
+  `node bench/compare.ts` for a before/after table. The measured baseline
+  before incremental evaluation, the worst cases found and the proposed
+  latency targets are in `docs/performance.md`.
+- `npm run bench:ci` and a `bench` CI job: a regression tripwire built on step
+  counts, a scaling ratio measured within the run and time in units of a
+  calibration loop, with no absolute-time thresholds.
 
 - History gaps. `Options.onHistoryGap: 'deny' | 'report'` (default `'deny'`),
   `Outcome.gap` and `Outcome.gapError`, `engine.gaps()`, `engine.gap(key)`,

@@ -52,7 +52,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.postgres.json && tsc -p tsconfig.test.json && tsc -p tsconfig.scripts.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.postgres.json && tsc -p tsconfig.test.json && tsc -p tsconfig.scripts.json && tsc -p tsconfig.bench.json",
     "build": "node scripts/build.mjs",
     "test": "node --test \"test/**/*.test.ts\"",
     "test:postgres": "node --test --test-concurrency=1 \"test/postgres/*.pgtest.ts\"",
@@ -66,7 +66,10 @@
     "check:release-path": "node scripts/check-release-path.mjs",
     "repro:check": "node scripts/repro-check.mjs",
     "release:preflight": "node scripts/release-verify.mjs preflight",
-    "verify:published": "node scripts/verify-published.mjs"
+    "verify:published": "node scripts/verify-published.mjs",
+    "bench": "node --expose-gc bench/run.ts",
+    "bench:quick": "node --expose-gc bench/run.ts --quick",
+    "bench:ci": "node bench/ci-check.ts"
   },
   "peerDependencies": {
     "pg": "^8.11.0"

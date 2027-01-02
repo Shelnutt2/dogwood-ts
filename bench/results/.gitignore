@@ -1,0 +1,5 @@
+# Quick and partial runs are for local use; only full-matrix baselines are committed.
+*-quick.json
+*-quick.md
+*-subset.json
+*-subset.md
