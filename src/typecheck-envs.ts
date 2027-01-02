@@ -255,10 +255,11 @@ export class EnvSet {
       }
       for (const [answer, part] of base.split(key, answerOf, true)) {
         const less = gone.get(answer);
-        // A part of the base that loses nothing is a part of this set as it is; one that is the whole base is this set.
+        // A part of the base that loses nothing is a part of this set as it is.
         if (!less) parts.set(answer, part);
-        else if (less.length < part.size) parts.set(answer, part === base ? this : EnvSet.except(part, less));
+        else if (less.length < part.size) parts.set(answer, EnvSet.except(part, less));
       }
+      if (parts.size === 1) for (const answer of parts.keys()) parts.set(answer, this);
     } else {
       const lists = new Map<Answer, number[]>();
       for (const env of this.members()) {

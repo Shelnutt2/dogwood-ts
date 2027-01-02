@@ -1019,11 +1019,12 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
     const declared = declaredLeafName(schema, lowered.flatMap((l) => l.lower.temporal));
     if (declared !== undefined) return [{ policy: -1, kind: 'schema', message: declared }];
   }
+  const every = checksEveryEnvironment();
   // One set for each scope as written: a thousand rules on every action share the one set of every action.
   const targetsOf = new Map<string, ReadonlySet<string>>();
   const targets = (c: ActionScope): ReadonlySet<string> => {
     const key = c.op === 'any' ? '' : c.op + JSON.stringify(c.targets.map((t) => [t.type, t.id]));
-    let found = targetsOf.get(key);
+    let found = every ? undefined : targetsOf.get(key);
     if (!found) targetsOf.set(key, (found = graftTargets(schema, c)));
     return found;
   };
@@ -1039,7 +1040,6 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
   });
 
   const space = new EnvSpace(schema, provider);
-  const every = checksEveryEnvironment();
   const count = { policies: 0, environments: space.size, classChecks: 0, everyEnvironment: 0, diverged: 0 };
   const NO_TARGETS: ReadonlySet<string> = new Set<string>();
   /** Does a scope with these three parts have an action it applies to? One answer for each scope as written. */
@@ -1069,7 +1069,7 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
 
       // What the answer depends on: the types each entity scope admits (not the entity it names) and the actions the action scope names.
       const scope = JSON.stringify([scopeKey(p.principal), scopeKey(p.resource), p.action.op === 'any' ? 0 : [p.action.op, p.action.targets.map((t) => [t.type, t.id])]]);
-      let applies = applicable.get(scope);
+      let applies = every ? undefined : applicable.get(scope);
       if (applies === undefined) {
         const principals = scopeTypes(schema, p.principal), resources = scopeTypes(schema, p.resource);
         applies = scopeActions(schema, p.action).some((a) => a.principals.some((t) => principals.has(t)) && a.resources.some((t) => resources.has(t)));

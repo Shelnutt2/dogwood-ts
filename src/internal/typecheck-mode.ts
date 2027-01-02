@@ -1,8 +1,10 @@
 /**
  * Test-only switch: type check every policy in every request environment,
  * one at a time, as Cedar defines it, with no check standing for a class of
- * environments (`src/typecheck-envs.ts`). The tests use it to compare the two
- * ways of checking, finding for finding (`test/typecheck-classes.test.ts`),
+ * environments (`src/typecheck-envs.ts`), no action standing for those like it
+ * in the rules on temporal conditions (`src/temporal-validity.ts`), and no
+ * answer about a scope kept for the next policy. The tests use it to compare
+ * the two ways of checking, finding for finding (`test/typecheck-classes.test.ts`),
  * and to count what was shared. Nothing in the engine reads the environment
  * variables of the process.
  *

@@ -264,6 +264,96 @@ test('a provider leaf: actions are told apart by the `providers` their contexts 
   assert.equal(same.accepted, true, same.messages.join(' | '));
   assert.equal(other.accepted, false);
   assert.match(other.messages.join(' | '), /attribute `providers\.policy_0_p_0` in context for M::Action::"b" not found/);
+  // The same within one namespace, where nothing but the type of `providers` tells the two actions apart.
+  const within = provider(
+    `action g;
+     namespace N { @dogwood_provider_context("1.1") type DP = { policy_0_p_0: { ok: Bool } }; type Other = { }; entity U;
+       action a in [Action::"g"] appliesTo { principal: [U], resource: [U], context: { ${IN}, providers: DP } };
+       action b in [Action::"g"] appliesTo { principal: [U], resource: [U], context: { ${IN}, providers: Other } }; }`,
+    CALL('action in Action::"g"'), 'two types of `providers` in one namespace');
+  assert.match(within.messages.join(' | '), /attribute `providers\.policy_0_p_0` in context for N::Action::"b" not found/);
+});
+
+test('two actions whose contexts differ in one thing are told apart when a policy reads it', () => {
+  const schema = (one: string, other: string): string => `entity U = { l: Long }; entity V; action a, a2 appliesTo { principal: [U], resource: [U], context: ${one} }; action b appliesTo { principal: [U], resource: [U], context: ${other} };`;
+  // The policy is right about `a` and wrong about `b`, which is checked second: a class that held both would accept it.
+  const cases: [string, string, string, string][] = [
+    ['the name of an attribute', '{ n: Long }', '{ m: Long }', 'context.n > 1'],
+    ['whether it is required', '{ n: Long }', '{ n?: Long }', 'context.n > 1'],
+    ['a scalar type', '{ n: Long }', '{ n: String }', 'context.n > 1'],
+    ['an extension type', '{ n: __cedar::ipaddr }', '{ n: __cedar::decimal }', 'context.n.isIpv4()'],
+    ['an entity type', '{ n: U }', '{ n: V }', 'context.n.l > 1'],
+    ['the type of the elements of a set', '{ n: Set<Long> }', '{ n: Set<String> }', 'context.n.contains(1)'],
+    ['the name of an attribute one level down', '{ r: { n: Long } }', '{ r: { m: Long } }', 'context.r.n > 1'],
+    ['whether it is required, one level down', '{ r: { n: Long } }', '{ r: { n?: Long } }', 'context.r.n > 1'],
+    ['a type inside a set of records', '{ n: Set<{ x: Long }> }', '{ n: Set<{ x: String }> }', 'context.n.contains({ x: 1 })'],
+  ];
+  for (const [what, one, other, condition] of cases) {
+    const policies = `permit (principal, action, resource) when { ${condition} };`;
+    const apart = bothWays({ policies, schema: schema(one, other) }, what);
+    assert.equal(apart.result.accepted, false, what);
+    const alike = bothWays({ policies, schema: schema(one, one) }, `${what}, alike`);
+    assert.equal(alike.result.accepted, true, `${what}: ${alike.result.messages.join(' | ')}`);
+    assert.equal(alike.count.classChecks, 1, what);
+  }
+});
+
+test('policies that ask nearly the same question of the same environments do not take each other\'s answer', () => {
+  // `b` has no `n`. What is asked differs only in the operand on the left.
+  const schema = 'entity U; action a, c appliesTo { principal: [U], resource: [U], context: { n: Long } }; action b appliesTo { principal: [U], resource: [U], context: {} };';
+  const of = (test: string): string => `permit (principal, action, resource) when { ${test} };`;
+  const a = 'Action::"a"', b = 'Action::"b"';
+  for (const [first, second, accepted] of [
+    [`${a} in action || true`, `!(${b} in action) && context.n > 1`, true],
+    [`${b} in action || true`, `!(${a} in action) && context.n > 1`, false],
+    [`action in action`, `!(${b} in action) && context.n > 1`, true],
+    [`${b} in [action, ${a}] || true`, `!(action in [action, ${a}]) || context.n > 1`, false],
+  ] as const) {
+    const { result } = bothWays({ policies: `${of(first)}\n${of(second)}`, schema }, `${first}, then ${second}`);
+    assert.equal(result.accepted, accepted, `${first}, then ${second}: ${result.messages.join(' | ')}`);
+  }
+});
+
+test('policies that differ in one part of the scope only do not take each other\'s answer', () => {
+  const schema = `entity Team; entity U in [Team] = { level: Long }; entity V = { level: String }; entity D = { size: Long }; entity E = { size: String };
+  type In = { n: Long };
+  action g appliesTo { principal: [U], resource: [D], context: { input: In } };
+  action a in [g] appliesTo { principal: [U, V], resource: [D, E], context: { input: In } };
+  action b appliesTo { principal: [V], resource: [D], context: { input: { n: String } } };
+  action z appliesTo { principal: [U, V], resource: [D, E], context: { input: In } };
+`;
+  const parts = [
+    ['principal', 'principal is U', 'principal is V', 'principal == U::"x"', 'principal == V::"x"', 'principal in Team::"t"', 'principal is U in Team::"t"', 'principal is V in Team::"t"'],
+    ['action', 'action == Action::"g"', 'action in Action::"g"', 'action in [Action::"g"]', 'action == Action::"b"', 'action in [Action::"a", Action::"b"]'],
+    ['resource', 'resource is D', 'resource is E', 'resource == D::"x"'],
+  ];
+  const leaf = (arg: string): string => `when temporal { formerly within 1h Action::"z"::request{ ${arg} } }`;
+  const bodies = ['', leaf('input.n: context.input.n'), leaf('input.n: principal.level'), leaf('input.n: resource.size')];
+  let pairs = 0, refused = 0;
+  const load = (policies: string): Verdict => { pairs++; return bothWays({ policies, schema }, policies).result; };
+  for (const body of bodies) {
+    for (const p of parts[0]!) for (const a of parts[1]!) for (const r of parts[2]!) {
+      const at = [p, a, r];
+      const policy = (scope: string[]): string => `permit (${scope.join(', ')}) ${body};`;
+      // The second policy is where an answer kept for the first would do harm, so the first is one that is accepted.
+      if (!ours(asCase({ policies: policy(at), schema })).accepted) continue;
+      for (let k = 0; k < 3; k++) for (const other of parts[k]!) {
+        if (other === at[k]) continue;
+        if (!load(`${policy(at)}\n${policy(at.map((x, i) => (i === k ? other : x)))}`).accepted) refused++;
+      }
+    }
+  }
+  assert.ok(refused > 300 && pairs - refused > 300, `${refused} of ${pairs} pairs refused`);
+});
+
+test('the two passes that add leaves to contexts are two questions', () => {
+  // The first rule has the provider values added to every action. The second reads one, which both `a` and `m` have, and then
+  // a temporal leaf, which only `a` does: `m` is in a group of the empty namespace, where the reference's walk does not find it.
+  const schema = `action g; namespace N { entity U; action a appliesTo { principal: [U], resource: [U], context: { ${IN} } }; action m in [Action::"g"] appliesTo { principal: [U], resource: [U], context: { ${IN} } }; }`;
+  const both = `permit (principal, action in [Action::"g", N::Action::"a"], resource) when { P::Plain(context.input.document).ok } when temporal { formerly within 1h N::Action::"a"::request{ input.document: "x" } };`;
+  const { result } = bothWaysCase({ corpus: 'classes', name: 'passes', schema, policies: `${CALL('action')}\n${both}`, providersJson: PROVIDERS }, 'both passes');
+  assert.equal(result.accepted, false);
+  assert.match(result.messages.join(' | '), /attribute `policy_1__temporal_1` in context for N::Action::"m" not found/);
 });
 
 // ---------------------------------------------------------------- the divisions themselves
@@ -309,8 +399,8 @@ test('a set of environments is divided as asking each member one by one divides 
           want = divided(members, (x) => tables[t]![x]!);
         }
         const label = `seed ${seed}, walk ${walk}, step ${step}`;
-        for (const part of parts.values()) assert.equal(part.first, [...part.members()][0], label);
-        // Counting the members out changes how a set is held, so only half of the walks do it before going on.
+        for (const [k, part] of parts) assert.equal(part.first, want.find(([x]) => x === k)![1][0], label);
+        // Counting the members out changes how a set is held, so half of the walks leave it to the end.
         if (walk % 2) assert.deepEqual(asLists(parts), want, label);
         else assert.deepEqual([...parts].map(([k, s]) => [k, s.size]).sort(), want.map(([k, l]) => [k, l.length]).sort(), label);
         divisions++;
