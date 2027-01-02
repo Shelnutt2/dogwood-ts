@@ -434,6 +434,27 @@ the second security pass an `in` against 15,000 parents cost a step for
 rows were charged, a `count_within` over a day took a step for 1.1
 microseconds of rescanning).
 
+**Long values.** The same probe decides requests that carry a value of
+300,000 characters, or up to a hundred of 16,384, against policies that read
+it, a thousand of them in most cases. Medians of 15 decisions in the quietest
+of five runs (load average 13 to 16; in the others, at up to 25, the slowest
+case took 162 to 310 ms). "Before" is processor time on the tree before G-41
+was fixed, with 400 policies where this has 1,000:
+
+| What reads the long value | Time | Per step | Before |
+|---|---:|---:|---:|
+| An entity with a long id: an attribute, `has`, `hasTag`, `in`, `is ... in` | 4 to 6 ms, decided | | 515 to 1,086 ms, decided |
+| `==` of two long strings or ids, `contains`, the two ends of a `like` | 1 to 5 ms, denied for budget | 1 to 10 ns | 2 to 10 ms |
+| Keys of long strings: `==` of nine records that hold one, `containsAll` of nine, sets of 50 to 60 | 46 to 85 ms, denied for budget | 92 to 170 ns | 117 to 655 ms |
+| The same where JSON would escape every character | 100 ms, denied for budget | 201 ns | 12.0 s |
+| 1,000 long values in history, counted apart, from the index and rescanning | 49 and 87 ms, denied for budget | 97 and 174 ns | 4.8 and 4.6 s, allowed |
+| A provider's argument: one call, or a call a policy | 2 to 5 ms, decided | | 0.55 to 23.6 s |
+
+None of them is slower than the worst decisions of the table above. What an
+entity's row takes is mostly what is done once: copying and checking an event
+with such an id, 3 to 4 ms whatever the policies do. The most such work measured
+is 22 ms, for an id of 150,000 characters each of which JSON has to escape.
+
 These figures are lower than the ones this section had before (0.12 to 0.29
 seconds at the median, 0.42 for the slowest), for three reasons that were
 not separated: the machine was quieter (a load average of 2 to 4 against 6
