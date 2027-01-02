@@ -16,7 +16,7 @@
 //
 // No dependencies beyond the pinned `typescript` dev dependency.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, ftruncateSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REPOSITORY_ONLY, STUBS, STUB_EXPORTS } from './dist-stubs.mjs';
@@ -51,9 +51,21 @@ const problems = [];
 
 // The test-only modules do not ship: what tsc emitted for them is replaced.
 for (const [path, text] of Object.entries(STUBS)) {
-  const file = join(dist, path);
-  if (!existsSync(file)) problems.push(`dist/${path}: tsc emitted no such file to replace with its stub (was src/${path.replace(/\.d\.ts$|\.js$/, '.ts')} moved?)`);
-  writeFileSync(file, text);
+  // Opened for update, so a file tsc did not emit is an error, never created,
+  // and there is no check-then-write gap.
+  let fd;
+  try {
+    fd = openSync(join(dist, path), 'r+');
+  } catch {
+    problems.push(`dist/${path}: tsc emitted no such file to replace with its stub (was src/${path.replace(/\.d\.ts$|\.js$/, '.ts')} moved?)`);
+    continue;
+  }
+  try {
+    ftruncateSync(fd, 0);
+    writeSync(fd, text, 0, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
 }
 /** `import { a, b as c } from "<specifier>"`, as tsc prints it. */
 const NAMED_IMPORT = /\bimport\s*(?:type\s*)?\{([^}]*)\}\s*from\s*(['"])([^'"\n]+)\2/g;
