@@ -1145,7 +1145,7 @@ test('G-42: acknowledgeGaps takes a cause, refuses a filter that names nothing, 
     e.process(approved(5, 'late'));
     for (const who of ['a', 'b']) e.process(malformed(10, who));
     // A mistake in the filter must not read as "every gap".
-    for (const bad of [{}, { cause: undefined }, { casue: 'x' }, null, 'field', Object.create({ cause: '' })]) {
+    for (const bad of [{}, { cause: undefined }, { casue: 'x' }, { cause: '' }, null, 'field', Object.create({ cause: 'field' })]) {
       assert.throws(() => e.acknowledgeGaps(bad as never), /a filter is an object with a string `cause`/);
     }
     assert.equal(e.gaps().length, 3);
@@ -1321,7 +1321,7 @@ test('G-47: a gap holds its cut reason and nothing of the text it was cut from; 
       for (let i = 0; i < 40; i++) {
         const why = 'because of ' + String.fromCharCode(97 + i % 26).repeat(1_000_000) + i;
         if (${JSON.stringify(where)} === 'store') store.openGap('["k' + i + '"]', why, 1, { historyLimit: 10, monotonicTime: true });
-        else held.open('["k' + i + '"]', why);
+        else held.open('["k' + i + '"]', why, 1);
       }
       console.log(heap() - before, store.byteSize);`;
     const { stdout } = await promisify(execFile)(process.execPath, ['--expose-gc', '--input-type=module', '-e', script]);
@@ -1330,6 +1330,59 @@ test('G-47: a gap holds its cut reason and nothing of the text it was cut from; 
     assert.ok(grown < 3_000_000, `${where}: 40 gaps hold ${grown} bytes of heap (the reasons were 40 million characters)`);
     if (where === 'store') assert.ok(counted >= 40 * 2 * 200, `${counted}`);
   }
+});
+
+// ---------------------------------------------------------------- G-48: the date of a gap the engine holds itself
+
+/** A store that tracks no gaps, so that the engine holds them. */
+const untracked = (): HistoryStore => { const inner = new MemoryStore(); return { record: (r) => inner.record(r), prune: (now, retention) => inner.prune(now, retention) }; };
+
+test('G-48: a gap the engine holds itself is dated no earlier than the lost event says it was', () => {
+  const lose = (ts: number): Event => { const ev = approved(ts, 'a'); ev.logged.set('requestId', long(7n)); return ev; };
+  for (const store of [untracked(), new MemoryStore()]) {
+    const e = new Engine({ ...guarded, store });
+    e.process(pay(10, 'a', 1));
+    assert.equal(e.process(lose(6000)).recorded, false);
+    // The next event on the key is stamped before the lost one. Dated by it, the gap was over at 7,212, with the lost approval 1,212 seconds old.
+    assert.equal(e.process(pay(11, 'a', 1)).decision!.code, 'history-gap');
+    assert.deepEqual([e.gap(keyOf('a'))!.at, e.gap(keyOf('a'))!.clearsAt], [6000, 13_201]);
+    assert.equal(e.process(pay(7212, 'a', 1)).decision!.code, 'history-gap');
+    assert.equal(e.process(pay(13_200, 'a', 1)).decision!.code, 'history-gap');
+    assert.equal(e.process(pay(13_201, 'a', 1)).decision!.allowed, true);
+  }
+  // A claim is believed up to one horizon past the clock that dates the gap, so nobody locks a key for good; `prune` dates it the same way.
+  for (const date of [(e: Engine) => void e.process(pay(100, 'a', 1)), (e: Engine) => void e.prune(100)]) {
+    const e = new Engine({ ...guarded, store: untracked() });
+    e.process(pay(10, 'a', 1));
+    e.process(lose(2 ** 52));
+    assert.equal(e.gap(keyOf('a'))!.at, undefined);
+    date(e);
+    assert.deepEqual([e.gap(keyOf('a'))!.at, e.gap(keyOf('a'))!.clearsAt], [7300, 14_501]);
+    // Another loss takes the date away, and the next one is no earlier.
+    e.process(lose(50));
+    assert.equal(e.gap(keyOf('a'))!.at, undefined);
+    e.process(pay(200, 'a', 1));
+    assert.equal(e.gap(keyOf('a'))!.at, 7300);
+  }
+});
+
+test('G-48: where the in-memory store denies for a gap, an engine holding its own gaps denies too', () => {
+  let gaps = 0, clears = 0;
+  for (let seed = 1; seed <= 300; seed++) {
+    const { next } = rng(seed), holding = new Engine({ ...guarded, store: untracked() }), stored = new Engine({ ...guarded, store: new MemoryStore() });
+    let clock = 10;
+    for (let i = 0; i < 40; i++) {
+      // Mostly forward, sometimes back, sometimes far ahead: losses are stamped anywhere.
+      const ts = Math.max(0, Math.floor(clock + (next() - 0.3) * 9000)), lost = next() < 0.3;
+      const make = (): Event => (lost ? malformed(ts, 'a') : pay(Math.max(clock, ts), 'a', 1));
+      const a = holding.process(make()), b = stored.process(make());
+      assert.equal(a.recorded, b.recorded);
+      if (lost) continue;
+      clock = Math.max(clock, ts);
+      if (b.decision!.code === 'history-gap') { gaps++; assert.equal(a.decision!.code, 'history-gap', `seed ${seed}, event ${i}, at ${clock}`); } else if (a.decision!.allowed) clears++;
+    }
+  }
+  assert.ok(gaps > 1000 && clears > 1000, `${gaps} decisions under a gap, ${clears} allowed`);
 });
 
 // ---------------------------------------------------------------- G-39: acknowledging what was seen

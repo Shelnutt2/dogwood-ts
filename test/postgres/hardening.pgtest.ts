@@ -732,7 +732,7 @@ test('G-42: acknowledgeGaps clears every gap in the store in one call, the store
   assert.deepEqual(await other.prune(), { events: 0, keys: 0, gaps: 6, gapOnlyKeys: 4 });
 
   // A filter: by what the cause begins with, as text and not as a pattern. One that names nothing is refused.
-  for (const bad of [{}, { cause: undefined }, null, 'field']) await assert.rejects(engine.acknowledgeGaps(bad as never), /a filter is an object with a string `cause`/);
+  for (const bad of [{}, { cause: undefined }, { cause: '' }, null, 'field']) await assert.rejects(engine.acknowledgeGaps(bad as never), /a filter is an object with a string `cause`/);
   assert.equal(await other.acknowledgeGaps({ cause: '%' }), 0);
   assert.equal(await other.acknowledgeGaps({ cause: 'field requestId' }), 3);
   assert.deepEqual((await other.gaps()).map((g) => g.key).sort(), ['*', keyOf('d'), keyOf('e')].sort());

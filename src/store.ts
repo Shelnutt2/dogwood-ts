@@ -133,14 +133,14 @@ export interface GapQuery {
 }
 /**
  * Read a filter. One that names nothing (a misspelt field, a `cause` that
- * turned out undefined) is an error: it must not clear every gap.
+ * turned out undefined or empty) is an error: it must not clear every gap.
  */
 export function gapQuery(filter: GapFilter | undefined): GapQuery {
   if (filter === undefined) return { cause: undefined, seen: undefined, names: () => true };
   const given: { cause?: unknown; seen?: unknown } = typeof filter === 'object' && filter !== null ? filter : {};
   const cause = own(given, 'cause'), listed = own(given, 'seen');
-  if ((cause === undefined && listed === undefined) || (cause !== undefined && typeof cause !== 'string') || (listed !== undefined && !Array.isArray(listed))) {
-    throw new DogwoodError('acknowledgeGaps: a filter is an object with a string `cause`, a list `seen` of gaps, or both; pass no filter to clear every gap');
+  if ((cause === undefined && listed === undefined) || (cause !== undefined && (typeof cause !== 'string' || cause === '')) || (listed !== undefined && !Array.isArray(listed))) {
+    throw new DogwoodError('acknowledgeGaps: a filter is an object with a string `cause` that is not empty, a list `seen` of gaps, or both; pass no filter to clear every gap');
   }
   const seen = listed?.map((gap: unknown) => seenGap(gap));
   // A key can be listed twice: a gap in the store, and one the engine holds or has pending.
@@ -854,9 +854,7 @@ export class MemoryStore implements HistoryStore {
     const gap = log.gap;
     if (!gap) return;
     if (gap.at === undefined) {
-      // No earlier than now, and no earlier than a lost event claimed to be, as far as a claim is believed.
-      const horizon = horizonOf(retention);
-      gap.at = gap.claim === undefined ? ts : Math.max(ts, horizon === undefined ? gap.claim : Math.min(gap.claim, ts + horizon));
+      gap.at = gapDate(ts, gap.claim, retention);
       gap.clearsAt = clearsAt(gap.at, retention);
       gap.claim = undefined;
     }
@@ -1063,6 +1061,16 @@ function indexBytes(index: HistoryIndex): number {
 function horizonOf(retention: Retention): number | undefined {
   const maxHorizon = own(retention, 'maxHorizon');
   return maxHorizon && retention.monotonicTime ? maxHorizon : undefined;
+}
+/**
+ * The date of a gap that had none, given by the clock `ts`: no earlier than
+ * that, and no earlier than its lost events claimed to be (`claim`, the
+ * latest), which is believed up to one `max_horizon` past the clock.
+ */
+export function gapDate(ts: number, claim: number | undefined, retention: Retention): number {
+  if (claim === undefined) return ts;
+  const horizon = horizonOf(retention);
+  return Math.max(ts, horizon === undefined ? claim : Math.min(claim, ts + horizon));
 }
 /** When a gap at `at` stops mattering, under `retention`. */
 export function clearsAt(at: number, retention: Retention): number | undefined {

@@ -3,7 +3,7 @@
 Maintained by the orchestrator. Every number here was produced by running the
 command next to it; anything not run is listed under "Untested".
 
-Last updated: 2027-01-02, after pull request #31: the third security pass's findings are fixed on `main`, except one informational, and the reviewer is re-testing them.
+Last updated: 2027-01-02: the reviewer has re-tested the third security pass's fixes, and its document is in the repository (`docs/security-review.md`).
 
 ## Conformance
 
@@ -196,7 +196,7 @@ the author's.
 | D | History store interface, in-memory store, Postgres store | merged (#7) |
 | E | Benchmark suite; incremental evaluation | merged (#14, #22, #25, #30) |
 | F | Differential, property and fuzz testing; depth limits | merged (#20) |
-| G | Independent security review of CI and engine | three passes done; the re-test of the third pass's fixes is in progress |
+| G | Independent security review of CI and engine | three passes done and the third's fixes re-tested; `docs/security-review.md` |
 | H | Audit of every load-time diagnostic of the reference | merged (#13) |
 | I | Fixes for the review's engine, store and package findings | merged (#11, #24, #28) |
 | K | Policy load time with many actions | merged (#29) |
@@ -326,7 +326,7 @@ and ran the replay of every fixed one after them
 |---|---|---|---|
 | G-40 | medium | Postgres: one refused event with a very long principal id denied every key. | fixed (#28) |
 | G-41 | medium | Reading an entity with a very long id was slow and barely charged: 20,000 rules took 23 s (reviewer); now 35 ms (orchestrator). | fixed (#30) |
-| G-42 | medium | Gaps on many keys denied everyone, and clearing them took a call a key. | fixed (#28) |
+| G-42 | medium | Gaps on many keys denied everyone, and clearing them took a call a key. | partly fixed (#28): one call clears them. Enough refused events from enough principals (61,455 or more with default limits, reviewer) still deny every new principal until somebody acknowledges; documented |
 | G-43 | low | An array with a lying length, from code inside the process, put a live object into history. | fixed (#28) |
 | G-44 | low | Events held by waiting decisions were outside every byte limit. | fixed (#28) |
 | G-45 | informational | One trace line at the maximum length takes about ten seconds to read (reviewer). Reading is linear. | open, no fix assigned |
@@ -337,8 +337,15 @@ Left open by #28: when `logged` itself cannot be read, the pinned field is
 unreadable and the event leaves no gap, as for any event that cannot be
 attributed to a key. See "Decisions for Seth".
 
-The review document is not in the repository yet: it contains working
-reproducers, and lands when the re-test confirms the fixes.
+**Re-test at `6e59729`:** G-39, G-40, G-41, G-43, G-44, G-46 and G-47 fixed;
+G-42 partly fixed; G-45 not fixed. It found one new defect, G-48 (low, a wrong
+allow): a gap the engine keeps for a caller's own store without `openGap` could
+clear too early when events arrive out of order. The orchestrator reproduced
+it with the reviewer's script and fixed it in the pull request that carries
+this update; the reviewer has not re-tested that fix. `MemoryStore` and the
+Postgres store were not affected.
+
+`docs/security-review.md` leaves out the detail of G-36 until #27 merges.
 
 ## Repository settings applied
 
@@ -583,7 +590,7 @@ ordered checklist (steps A1 to A4, then one section per release).
 - The benchmark suite's full matrix has not been rerun by the orchestrator,
   and no figure was taken on an idle machine, on a durable or remote
   Postgres, or at an offered load below saturation.
-- The third-pass fixes (#28, #30) have not been re-tested by the reviewer yet.
+- The fix for G-48 has not been re-tested by the reviewer.
 - Figures marked as the author's in #24 and #25 (heap peaks on three Node
   versions, budget-deny times, the worst decision under defaults) were not
   rerun by the orchestrator.
