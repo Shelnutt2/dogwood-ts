@@ -3,13 +3,14 @@
 Maintained by the orchestrator. Every number here was produced by running the
 command next to it; anything not run is listed under "Untested".
 
-Last updated: 2027-01-01, after pull request #9 (build-out in progress).
+Last updated: 2027-01-01, after pull request #11 (build-out in progress).
 
 ## Conformance
 
 Reference pin: `dogwood-policy/dogwood` at `51a1647ba86f7d6235d7ec6a8dc417de015abbb6`
 (the pin has not moved). Every row below was rerun by the orchestrator from a
-clean clone of the branch that is now `main` at `6af55e9`.
+clean clone, most recently of `5d05168`, the branch merged as #11, with
+`onHistoryGap: 'report'` (see the next section).
 
 `DOGWOOD_REPO=/path/to/dogwood npm run conformance`:
 
@@ -38,7 +39,7 @@ Checks that need the reference CLI built from source at the pin
 | Check | Command | Result |
 |---|---|---|
 | Validator accept or reject, ours against the reference | `node test/validator-parity.ts` | 9,095 policy sets, 0 disagreements; 1 difference in which finding is reported first (`must-reject/1135_array_predicate_arg`) |
-| Fail-closed behaviour on each decision | `node test/reference-differential.ts` | 99 of 100 cases match, 1 differs by design (wording), 0 unexpected |
+| Fail-closed behaviour on each decision | `node test/reference-differential.ts` | 189 of 194 cases match, 5 differ by design (one wording; two history-gap cases; two timestamps at or beyond 2^53, refused here), 0 unexpected |
 | Provider behaviour beyond the corpus | `node test/provider-differential.ts` | 9 of 10 match, 1 differs by design (see "Decisions for Seth") |
 
 Provider cases run the corpus's Rhai scripts through a test-only interpreter
@@ -60,6 +61,31 @@ reference CLI and are fixed on `main` (#5), each with a recorded case:
 - The temporal validator lacked rules the reference applies. The rules found
   by probing are ported; workstream H is auditing every load-time diagnostic
   of the reference so that nothing rests on probing.
+
+## Behaviour that differs from the reference by default
+
+Since #11 (Seth's decision of 2027-01-01), a partition key with a known gap in
+its history denies every decision until the gap is older than `max_horizon` or
+is acknowledged. A gap opens when a history-only event that can be attributed
+to the key is refused. The reference reports the refusal and carries on.
+
+- The conformance figures above are measured with `onHistoryGap: 'report'`,
+  the reference's behaviour. Run by the orchestrator on `5d05168`: every
+  corpus total unchanged, 0 wrong verdicts.
+- Under the default, three corpus cases deny a request the reference allows:
+  `temporal_only/0236_null_required_field_temporal_join`,
+  `0237_null_field_one_permit_errors` and
+  `0238_null_field_forbid_errors_permit_fires`. They are pinned in
+  `test/fixtures/history-gap-differences.json`; conformance fails if the list
+  grows or shrinks.
+- With no pins in the event schema, all history is one key, so one refused
+  history event denies everything until it is cleared.
+- The recorded reference differential: 189 of 194 cases match, 5 differ by
+  design, 0 differ unexpectedly.
+- A refused request is denied but is not in history, so a policy that counts
+  past attempts does not see it. This is not new in #11 for late requests and
+  a full key; #11 adds the size bounds and the queue limit as causes. Whether
+  a refused request should also open a gap is a decision for Seth (below).
 
 ## Performance
 
@@ -87,11 +113,11 @@ to confirm or change (proposals, not measurements):
 | B | Information providers and provider corpora | merged (#3) |
 | C | Cedar type checking, validator parity, fail-closed checks | merged (#5) |
 | D | History store interface, in-memory store, Postgres store | merged (#7) |
-| E | Benchmark suite; incremental evaluation | suite: rebasing and re-measuring; incremental evaluation: in progress |
+| E | Benchmark suite; incremental evaluation | suite: rebasing and re-measuring; incremental evaluation and the G-01 fix: written, being rebased onto #11, then verified by the orchestrator |
 | F | Differential, property and fuzz testing; depth limits | in progress |
-| G | Independent security review of CI and engine | review done; CI fixes merged (#9); engine fixes in progress (I, E); re-test by the reviewer to follow |
+| G | Independent security review of CI and engine | review done; fixes merged (#9, #11) except G-01; re-test by the reviewer to follow |
 | H | Audit of every load-time diagnostic of the reference | in progress |
-| I | Fixes for the review's engine, store and package findings | written; being rebased onto #9, then verified by the orchestrator |
+| I | Fixes for the review's engine, store and package findings | merged (#11) |
 | J | Fixes for the review's CI and release findings | merged (#9) |
 
 ## Independent security review (workstream G)
@@ -100,15 +126,24 @@ Reviewed `main` at `75e8ec8` on 2027-01-01, by an agent that wrote none of
 the code. Result: 0 critical, 1 high, 7 medium, 14 low, 3 informational. The
 full findings, with reproducers, land as `docs/security-review.md` together
 with the fixes, after the reviewer has re-tested each one. On `main` today:
-G-18 to G-22 and the CI parts of G-05, G-24 and G-25 are fixed by #9 (the
-orchestrator reran its acceptance test: all nineteen of the reviewer's
-workflow-checker bypass fixtures now fail the checker, and two clean builds
-give one SHA-256); the reviewer has not re-tested them yet. G-01 to G-04 and
-G-06 to G-17 are still open. The name on npm (G-18) stays unreserved until
-Seth reserves it, and the agent-session credential (G-05) is unchanged.
 
-The orchestrator reran four reproducers: G-03, G-04 and G-07 reproduce as
-described; G-01 was run only at a small size, where the decision finished in
+- Fixed by #9: G-18 to G-22 and the CI parts of G-05, G-24 and G-25. The
+  orchestrator reran its acceptance test: all nineteen of the reviewer's
+  workflow-checker bypass fixtures now fail the checker, and two clean builds
+  give one SHA-256.
+- Fixed by #11: G-02 to G-04, G-06 to G-17 and the engine parts of G-24 and
+  G-25. The orchestrator reran its acceptance test (below) and pointed three
+  of the reviewer's original reproducers at it: G-03, G-04 and G-07 show the
+  fixed behaviour. `node test/security/replay-findings.ts` replays eighteen
+  reproducers; all eighteen show the fixed behaviour.
+- Open: G-01 (the step budget). Its fix is written with the incremental
+  evaluator and has not merged.
+- Not re-tested by the reviewer yet: everything above.
+- Unchanged: the name on npm (G-18) is unreserved until Seth reserves it, and
+  the agent-session credential (G-05) is the same.
+
+Before the fixes, the orchestrator reran four reproducers: G-03, G-04 and
+G-07 reproduced as described; G-01 was run only at a small size, where the decision finished in
 0.1 s with no budget error, so the long run times are the reviewer's numbers.
 
 | | Severity | Finding | Fix owner |
@@ -202,7 +237,12 @@ required.
    `src/providers.ts` switches it.
 3. The package name on npm. `dogwood-ts` is free and is the orchestrator's
    recommendation; `@shelnutt2/dogwood-ts` is the scoped alternative.
-4. A narrower GitHub credential for agent sessions, so the token that opens
+4. Should a refused request (too large, behind its key's clock, key full,
+   queue full) also open a history gap on its key? Today it is denied and not
+   recorded. Opening a gap is stricter but turns a burst of refused requests
+   into a lockout of that key. The orchestrator recommends leaving it as it
+   is: the refused request was itself denied.
+5. A narrower GitHub credential for agent sessions, so the token that opens
    pull requests cannot also push release tags or approve the release
    environment (G-05). The orchestrator has not and will not do either.
 
