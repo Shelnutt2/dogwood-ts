@@ -11,8 +11,9 @@ import type { Expr, Policy, ProviderArgExpr, ProviderCall } from './ast.ts';
 import { DogwoodError } from './lexer.ts';
 import { hasOwn, own } from './own.ts';
 import type { Schema } from './schema.ts';
+import { TextMap } from './text-map.ts';
 import type { Event } from './trace.ts';
-import { uid, type Value } from './values.ts';
+import { uid, valueKey, type Value } from './values.ts';
 
 const fail = (m: string): never => { throw new DogwoodError(m); };
 
@@ -779,20 +780,78 @@ function toData(key: string, v: Resolved, declared: ParamType | undefined): Prov
   }
 }
 
-/** An injective text for a resolved argument list: two calls share a result only if these are equal. */
-function encode(v: Resolved): string {
-  if (v === null) return 'n';
-  if (typeof v === 'boolean') return v ? 't' : 'f';
-  if (typeof v === 'string') return JSON.stringify(v);
-  if (Array.isArray(v)) return `[${v.map(encode).join(',')}]`;
-  switch (v.k) {
-    case 'entity': return `e${JSON.stringify([v.type, v.id])}`;
-    case 'set': return `[${v.items.map(encode).join(',')}]`;
-    case 'record': return `{${[...v.fields].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, x]) => `${JSON.stringify(k)}:${encode(x)}`).join(',')}}`;
-    case 'ip': return `i${v.bits}:${v.v}/${v.prefix}`;
-    default: return `${v.k[0] === 'd' ? v.k.slice(0, 2) : v.k[0]}${v.v}`;
+/**
+ * The distinct argument values of one decision, numbered: two values have one
+ * number exactly when a provider is given the same data for them (a set as
+ * the list it is, a record whatever the order of its fields). A value is made
+ * of numbered parts, and its key names them by number, so each string is read
+ * once however many arguments hold it, and a key is short however long they are.
+ */
+class Numbers {
+  private strings = new TextMap<number>();
+  private keys = new TextMap<number>();
+  /** By the value itself: one that several arguments reach is numbered once. */
+  private known = new Map<object, number>();
+  private next = 0;
+
+  private numbered(table: TextMap<number>, key: string): number {
+    let n = table.get(key);
+    if (n === undefined) table.set(key, n = this.next++);
+    return n;
+  }
+  /** The number of a list whose members have these numbers: a set, or a set written in the policy. */
+  list(members: readonly number[]): number { return this.numbered(this.keys, `[${members.join(',')}]`); }
+  of(v: Value | null): number {
+    if (typeof v === 'string') return this.numbered(this.strings, v);
+    if (v === null || typeof v === 'boolean') return this.numbered(this.keys, String(v));
+    let n = this.known.get(v);
+    if (n === undefined) this.known.set(v, n = v.k === 'set' ? this.list(v.items.map((x) => this.of(x))) : this.numbered(this.keys, this.keyOf(v)));
+    return n;
+  }
+  private keyOf(v: Exclude<Extract<Value, object>, { k: 'set' }>): string {
+    switch (v.k) {
+      case 'entity': return `e${this.of(v.type)},${this.of(v.id)}`;
+      case 'record': return `{${[...v.fields].map(([k, x]) => `${this.of(k)}:${this.of(x)}`).sort().join(',')}}`;
+      case 'ip': return `i${v.bits}:${v.v}/${v.prefix}`;
+      default: return `${v.k}${v.v}`;
+    }
   }
 }
+
+/**
+ * The calls and arguments of a policy set as they are written, numbered: two
+ * that are written alike have one number, and one value in any decision.
+ * Worked out the first time a decision reaches them and kept with the set.
+ */
+class Written {
+  private args = new Map<string, number>();
+  private calls = new Map<string, number>();
+  private arg(a: ProviderArgExpr): WrittenArg {
+    const items = a.a === 'set' ? a.items.map((x) => this.arg(x)) : undefined;
+    const text = items ? `[${items.map((x) => x.id).join(',')}]` : a.a === 'lit' ? `l${valueKey(a.v)}` : `p${JSON.stringify(a)}`;
+    let id = this.args.get(text);
+    if (id === undefined) this.args.set(text, id = this.args.size);
+    return { id, expr: a, items };
+  }
+  private made = new WeakMap<ProviderCall, WrittenCall>();
+  call(c: ProviderCall): WrittenCall {
+    let w = this.made.get(c);
+    if (w === undefined) {
+      const args = c.args.map((a) => this.arg(a)), methods = c.methods.map((m) => m.args.map((a) => this.arg(a)));
+      const text = JSON.stringify([c.name, args.map((a) => a.id), c.methods.map((m, i) => [m.name, methods[i]!.map((a) => a.id)])]);
+      let id = this.calls.get(text);
+      if (id === undefined) this.calls.set(text, id = this.calls.size);
+      this.made.set(c, w = { id, args, methods });
+    }
+    return w;
+  }
+}
+interface WrittenArg { id: number; expr: ProviderArgExpr; items: WrittenArg[] | undefined }
+interface WrittenCall { id: number; args: WrittenArg[]; methods: WrittenArg[][] }
+const WRITTEN = new WeakMap<ProviderSet, Written>();
+
+/** An argument on one request: its value (of a set written in the policy, only its items have one), its number among the values (`Numbers`), and the data made of it for each declared type it is passed as. */
+interface Argument { value: Value | null; n: number; data: Map<ParamType | undefined, ProviderData> }
 
 const isDecimal = (x: object): x is ProviderDecimal => {
   const keys = Object.keys(x);
@@ -932,6 +991,8 @@ function toValue(set: ProviderSet, x: ProviderData, t: ParamType, path: string[]
   }
 }
 
+/** Characters of a provider's failure that are reported. */
+const MAX_REASON = 2000;
 type Stage = { ok: true; data: ProviderData } | { ok: false; error: string };
 type Result = { ok: true; value: Value } | { ok: false; error: string; conformance: boolean };
 
@@ -944,6 +1005,11 @@ const isThenable = (x: unknown): x is PromiseLike<unknown> => (typeof x === 'obj
  * (provider, arguments, method chain prefix); results and failures are both
  * kept, so re-running the decision after a pending call settles asks nothing
  * twice. Nothing is kept across decisions.
+ *
+ * An argument is resolved, and read through, once a decision however many
+ * calls are written with it, and a call evaluation reaches again is found by
+ * its number: asking costs the same whatever the length of the arguments
+ * (the lead beside security review G-41).
  */
 export class ProviderRun {
   private set: ProviderSet;
@@ -952,11 +1018,49 @@ export class ProviderRun {
   private mayWait: boolean;
   private stages = new Map<string, Stage>();
   private pending = new Map<string, Promise<void>>();
-  private results = new Map<string, Result>();
+  /** By the number of the call as written. */
+  private results = new Map<number, Result>();
+  private written: Written;
+  /** By the number of the argument as written. */
+  private args = new Map<number, Argument>();
+  private numbers = new Numbers();
   /** Failures of calls that evaluation reached, in the order reached. */
-  failures: string[] = [];
+  failures = new Set<string>();
 
-  constructor(set: ProviderSet, ev: Event, mayWait: boolean) { this.set = set; this.ev = ev; this.mayWait = mayWait; }
+  constructor(set: ProviderSet, ev: Event, mayWait: boolean) {
+    this.set = set;
+    this.ev = ev;
+    this.mayWait = mayWait;
+    let written = WRITTEN.get(set);
+    if (written === undefined) WRITTEN.set(set, written = new Written());
+    this.written = written;
+  }
+
+  private argument(w: WrittenArg): Argument {
+    let a = this.args.get(w.id);
+    if (a === undefined) {
+      if (w.items) {
+        const items = w.items.map((x) => this.argument(x));
+        a = { value: null, n: this.numbers.list(items.map((x) => x.n)), data: new Map() };
+      } else {
+        const value = resolveArg(w.expr, this.ev) as Value | null;
+        a = { value, n: this.numbers.of(value), data: new Map() };
+      }
+      this.args.set(w.id, a);
+    }
+    return a;
+  }
+
+  /** `w` as the implementation receives it where the declaration says `declared`. Frozen, so calls may share it. */
+  private data(provider: string, w: WrittenArg, declared: ParamType | undefined): ProviderData {
+    const a = this.argument(w);
+    let d = a.data.get(declared);
+    if (d === undefined) {
+      d = w.items ? Object.freeze(w.items.map((x) => this.data(provider, x, declared?.paramType === 'set' ? declared.items : undefined))) : toData(provider, a.value, declared);
+      a.data.set(declared, d);
+    }
+    return d;
+  }
 
   /** Run one stage (the provider, or one output method), or return what it already gave. */
   private stage(key: string, at: string, timeoutMs: number, info: { provider: string; method?: string }, invoke: (info: ProviderCallInfo) => unknown): Stage {
@@ -1000,15 +1104,15 @@ export class ProviderRun {
 
   /** The outcome of a call: its value, or why it has none. Throws `ProviderSuspend` while a stage is pending. */
   outcome(call: ProviderCall): Result {
-    const { set, ev } = this;
-    const name = call.name;
-    const args = call.args.map((a) => resolveArg(a, ev));
-    let key = `${name}(${args.map(encode).join(',')})`;
-    const full = `${key}${call.methods.map((m) => `.${m.name}(${m.args.map((a) => encode(resolveArg(a, ev))).join(',')})`).join('')}`;
-    const cached = this.results.get(full);
+    const { set } = this;
+    const name = call.name, written = this.written.call(call);
+    const cached = this.results.get(written.id);
     if (cached) return cached;
-    const finish = (r: Result): Result => { this.results.set(full, r); return r; };
-    const failed = (error: string, conformance = false): Result => finish({ ok: false, error, conformance });
+    const keyOf = (args: readonly WrittenArg[]): string => `(${args.map((a) => this.argument(a).n).join(',')})`;
+    const finish = (r: Result): Result => { this.results.set(written.id, r); return r; };
+    // The reason is an implementation's own text, which may quote an argument as long as an event can hold.
+    const failed = (error: string, conformance = false): Result =>
+      finish({ ok: false, error: error.length > MAX_REASON ? `${error.slice(0, MAX_REASON)}... (${error.length} characters)` : error, conformance });
 
     const decl = set.decls.providers.get(name);
     const impl = set.implementations.get(name);
@@ -1016,20 +1120,21 @@ export class ProviderRun {
     if (!impl) return failed(`provider \`${name}\` has no implementation; cannot evaluate it`);
     const timeoutMs = own(impl, 'timeoutMs') ?? set.timeoutMs;
     try {
-      const data = args.map((a, i) => toData(name, a, decl.argumentTypes[i]));
+      const data = written.args.map((a, i) => this.data(name, a, decl.argumentTypes[i]));
+      let key = `${name}${keyOf(written.args)}`;
       let current = this.stage(key, `provider \`${name}\``, timeoutMs, { provider: name }, (info) => impl.evaluate(Object.freeze(data), info));
       let type: ParamType | undefined = decl.outputType;
       let at = '';
-      for (const m of call.methods) {
+      for (const [n, m] of call.methods.entries()) {
         if (!current.ok) break;
-        const margs = m.args.map((a) => resolveArg(a, ev));
+        const margs = written.methods[n]!;
         const mdecl = decl.methods.get(m.name);
         const f = own(own(impl, 'methods'), m.name);
         if (!f) return failed(`provider \`${name}\`: method \`${m.name}\` has no implementation; cannot evaluate it`);
         if (type) checkEnums(set, name, current.data, type, at);
         const input = current.data;
-        const mdata = margs.map((a, i) => toData(name, a, mdecl?.argumentTypes[i]));
-        key += `.${m.name}(${margs.map(encode).join(',')})`;
+        const mdata = margs.map((a, i) => this.data(name, a, mdecl?.argumentTypes[i]));
+        key += `.${m.name}${keyOf(margs)}`;
         current = this.stage(key, `provider \`${name}\`: method \`${m.name}\``, timeoutMs, { provider: name, method: m.name }, (info) => f(input, Object.freeze(mdata), info));
         type = mdecl?.outputType;
         at = `.${m.name}()`;
@@ -1051,7 +1156,7 @@ export class ProviderRun {
   value(call: ProviderCall): Value {
     const r = this.outcome(call);
     if (r.ok) return r.value;
-    if (!this.failures.includes(r.error)) this.failures.push(r.error);
+    this.failures.add(r.error);
     throw new ProviderFailure(r.error);
   }
 

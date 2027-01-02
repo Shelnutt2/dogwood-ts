@@ -289,7 +289,7 @@ test('G-29: `in` through the remembered hierarchy is `in` by a walk, for every p
       return false;
     };
     const budget = new Budget(1e9);
-    const hierarchy = new Hierarchy(up, budget);
+    const hierarchy = new Hierarchy(up, budget, undefined);
     const all = [...ids, 'ghost0', 'ghost1', 'ghost2', 'nobody'];
     for (const a of all) for (const b of all) assert.equal(hierarchy.isIn(a, b), walk(a, b), `${a} in ${b}, round ${round}`);
     // Asked again, every answer is a lookup: one step each (none when the two are the same entity), and no edge is followed twice.

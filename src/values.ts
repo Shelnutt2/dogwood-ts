@@ -1,6 +1,6 @@
-import { QUOTE_PER_STEP, TEXT_PER_STEP, type Budget } from './budget.ts';
-import { TextSet } from './text-map.ts';
+import { TEXT_PER_STEP, keySteps, textSteps, type Budget } from './budget.ts';
 import { DogwoodError } from './lexer.ts';
+import { TextSet } from './text-map.ts';
 
 export type Value =
   | boolean
@@ -23,7 +23,9 @@ export const decimal = (text: string): { k: 'decimal'; v: bigint } => extension(
 export const uid = (e: { type: string; id: string }): string => `${e.type}::${JSON.stringify(e.id)}`;
 export const kindOf = (v: Value): string => (typeof v === 'object' ? v.k : typeof v);
 
-const bad = (what: string, s: string): never => { throw new DogwoodError(`invalid ${what}: ${JSON.stringify(s)}`); };
+/** Characters of a text that is not what it should be that the error quotes: quoting all of a long one costs more than refusing it. */
+const SHOWN = 200;
+const bad = (what: string, s: string): never => { throw new DogwoodError(`invalid ${what}: ${s.length > SHOWN ? `${JSON.stringify(s.slice(0, SHOWN))}... (${s.length} characters)` : JSON.stringify(s)}`); };
 const inRange = (v: bigint) => v >= -(2n ** 63n) && v < 2n ** 63n;
 const DAY = 86_400_000n;
 
@@ -120,7 +122,7 @@ export function ipInRange(a: Value, b: Value): boolean {
 /** Comparing two strings of the same length reads them; short ones are part of the step that compares them. */
 export function sameText(a: string, b: string, budget: Budget | undefined): boolean {
   if (a.length !== b.length) return false;
-  if (budget && a.length > TEXT_PER_STEP) budget.charge(Math.floor(a.length / TEXT_PER_STEP));
+  if (budget && a.length > TEXT_PER_STEP) budget.charge(textSteps(a.length));
   return a === b;
 }
 
@@ -139,7 +141,7 @@ export function equals(a: Value, b: Value, budget?: Budget): boolean {
       budget?.charge(a.fields.size);
       for (const [k, v] of a.fields) {
         // Finding a field by its name reads the name.
-        if (budget && k.length > TEXT_PER_STEP) budget.charge(Math.floor(k.length / TEXT_PER_STEP));
+        if (budget && k.length > TEXT_PER_STEP) budget.charge(textSteps(k.length));
         const w = b.fields.get(k);
         if (w === undefined || !equals(v, w, budget)) return false;
       }
@@ -184,22 +186,18 @@ function sorted(keys: string[], budget: Budget | undefined): string[] {
 }
 
 /**
- * A text that two values share exactly when `equals` holds for them. Charges
- * one step per set member and record field, for long strings, and for the
- * sort that puts members and fields in one order. A long string is charged
- * as quoting it costs (`QUOTE_PER_STEP`): the key of a string is the string
- * as JSON, which looks at every character, and whoever keeps the key in a
- * table reads it once more to find it there.
+ * A text that two values share exactly when `equals` holds for them. Texts
+ * inside it are written after their length, not quoted: quoting looks at
+ * every character, and takes up to 60 ns for one it has to escape. Charges
+ * one step per set member and record field, for long texts (`KEY_PER_STEP`:
+ * whoever asked for the key looks it up, which hashes it), and for the sort
+ * that puts members and fields in one order.
  */
 export function valueKey(v: Value, budget?: Budget): string {
-  if (typeof v !== 'object') {
-    if (budget && typeof v === 'string' && v.length > TEXT_PER_STEP) budget.charge(Math.floor(v.length / QUOTE_PER_STEP));
-    return JSON.stringify(v);
-  }
+  if (typeof v === 'string') return keyText(v, budget);
+  if (typeof v !== 'object') return v ? 'true' : 'false';
   switch (v.k) {
-    case 'entity':
-      if (budget && v.type.length + v.id.length > TEXT_PER_STEP) budget.charge(Math.floor((v.type.length + v.id.length) / QUOTE_PER_STEP));
-      return `e${v.type}::${JSON.stringify(v.id)}`;
+    case 'entity': return `e${keyText(v.type, budget)}${keyText(v.id, budget)}`;
     case 'set': {
       budget?.charge(v.items.length);
       // Members that repeat are dropped once they are in order, where equal keys are neighbours.
@@ -211,20 +209,22 @@ export function valueKey(v: Value, budget?: Budget): string {
     }
     case 'record': {
       budget?.charge(v.fields.size);
-      return `{${sorted([...v.fields].map(([k, x]) => {
-        if (budget && k.length > TEXT_PER_STEP) budget.charge(Math.floor(k.length / QUOTE_PER_STEP));
-        return `${JSON.stringify(k)}:${valueKey(x, budget)}`;
-      }), budget).join(',')}}`;
+      return `{${sorted([...v.fields].map(([k, x]) => keyText(k, budget) + valueKey(x, budget)), budget).join(',')}}`;
     }
     case 'ip': return `i${v.bits}:${v.v}/${v.prefix}`;
     default: return `${v.k}${v.v}`;
   }
 }
+/** A text in a key: where it ends is known from its length. */
+function keyText(s: string, budget: Budget | undefined): string {
+  if (budget && s.length > TEXT_PER_STEP) budget.charge(keySteps(s.length));
+  return `s${s.length}:${s}`;
+}
 
-/** The key of one member in `memberKeys`: as `valueKey`, without quoting the commonest member, a string. */
+/** The key of one member in `memberKeys`: as `valueKey`, without a length before the commonest member, a string. */
 export function memberKey(v: Value, budget?: Budget): string {
   if (typeof v !== 'string') return `v${valueKey(v, budget)}`;
-  if (budget && v.length > TEXT_PER_STEP) budget.charge(Math.floor(v.length / TEXT_PER_STEP));
+  if (budget && v.length > TEXT_PER_STEP) budget.charge(keySteps(v.length));
   return `s${v}`;
 }
 /** The keys of a list's members. The caller charges for the members themselves. */
@@ -235,9 +235,10 @@ export function memberKeys(items: readonly Value[], budget?: Budget): TextSet {
 }
 
 /**
- * Characters a `like` search reads for one step. A power of two. A search
- * reads a character in 5 to 15 ns (measured; it follows the pattern's failure
- * table as it goes), where comparing two strings outright (`TEXT_PER_STEP`)
+ * Characters a `like` search reads for one step, and an extension
+ * constructor of its argument. A power of two. Both read a character in 5 to
+ * 15 ns (measured; a search follows the pattern's failure table as it goes, a
+ * constructor tries the parts of its syntax in turn), where comparing two strings outright (`TEXT_PER_STEP`)
  * takes a small fraction of one: a step is about the same time either way
  * (test/incremental/measure.ts, `--only worst`).
  */

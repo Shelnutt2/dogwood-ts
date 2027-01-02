@@ -9,6 +9,7 @@ import { DogwoodError } from './lexer.ts';
 import type { Event } from './trace.ts';
 import { equals, long, uid, valueKey, type Value } from './values.ts';
 import { hasOwn, own } from './own.ts';
+import { TextMap } from './text-map.ts';
 
 export { valueKey };
 
@@ -297,7 +298,12 @@ function seconds(w: { seconds: number } | { param: string }): number {
 }
 
 function dedup(rows: Row[], budget: Budget): Row[] {
-  const seen = new Map<string, Row>();
-  for (const r of rows) seen.set(r.size === 0 ? '' : [...r].map(([k, v]) => `${k}=${valueKey(v, budget)}`).sort().join(';'), r);
-  return [...seen.values()];
+  const seen = new TextMap<number>(), out: Row[] = [];
+  for (const r of rows) {
+    const key = r.size === 0 ? '' : [...r].map(([k, v]) => `${k}=${valueKey(v, budget)}`).sort().join(';');
+    let at = seen.get(key);
+    if (at === undefined) seen.set(key, at = out.length);
+    out[at] = r;
+  }
+  return out;
 }

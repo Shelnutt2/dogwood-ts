@@ -1,11 +1,12 @@
 /** Evaluator for the Cedar expression language. Type errors throw. */
 import type { Expr, ProviderCall } from './ast.ts';
 import { CedarEvaluationError, EngineLimitError, MAX_HIERARCHY_STEPS } from './errors.ts';
-import { QUOTE_PER_STEP, TEXT_PER_STEP, type Budget } from './budget.ts';
+import { TEXT_PER_STEP, keySteps, textSteps, type Budget } from './budget.ts';
 import { own } from './own.ts';
 import { DogwoodError } from './lexer.ts';
+import { HASHED_CHARS, TextMap } from './text-map.ts';
 import type { EntityData, Event } from './trace.ts';
-import { entity, equals, extension, ipInRange, kindOf, long, memberKey, memberKeys, uid, type Value } from './values.ts';
+import { LIKE_CHARS_PER_STEP, entity, equals, extension, ipInRange, kindOf, long, memberKey, memberKeys, uid, type Value } from './values.ts';
 
 export interface Ctx {
   event: Event;
@@ -54,16 +55,17 @@ const checked = (n: bigint): Value => (n >= -(2n ** 63n) && n < 2n ** 63n ? long
 
 export { MAX_HIERARCHY_STEPS };
 
-/**
- * What one decision knows of one entity. Made the first time anything asks
- * about the entity, and found again by the object that names it (`of`), so
- * its uid text is built once a decision however often it is read.
- */
-export class Known {
+/** What names an entity: an entity value, or the `principal` or `resource` of an event. */
+type Ref = { readonly type: string; readonly id: string };
+
+/** What one decision knows of one entity. */
+class Known {
   /** Its uid text, as a key of the request's entities writes it. */
   readonly uid: string;
   /** Its entry among the request's entities; `null` until it is looked up. */
   data: EntityData | undefined | null = null;
+  /** Its tags with long keys, once one is asked for. */
+  longTags: TextMap<Value> | undefined = undefined;
   /** Its parents, once a walk has passed through it. */
   ups: readonly Known[] | undefined = undefined;
   /** Itself and everything it is a descendant of, once worked out. */
@@ -71,21 +73,19 @@ export class Known {
   constructor(uid: string) { this.uid = uid; }
 }
 
-/** The steps of reading a text once at the speed of a comparison: none unless it is long. */
-const textSteps = (chars: number): number => (chars > TEXT_PER_STEP ? Math.floor(chars / TEXT_PER_STEP) : 0);
-/** The steps of quoting a text (building a uid from a type and an id): none unless it is long. */
-const quoteSteps = (chars: number): number => (chars > TEXT_PER_STEP ? Math.floor(chars / QUOTE_PER_STEP) : 0);
-
 /**
  * The entities of a request as one decision sees them: which entity a value
- * names, its data, and the hierarchy above it.
+ * names, its data, and the hierarchy above it. One is made for every
+ * evaluation of a decision and dropped with it: what it remembers, it
+ * remembers by the identity of objects that do not change while it lives (the
+ * stored event, the loaded policies, the provider results of the decision).
  *
  * An entity is known by its uid text (`Type::"id"`), and building that text
  * reads the whole id, as does finding it in a map. So the text is built once
  * for each object that names an entity (the request's principal, a value of
  * its context, a literal of a policy), and everything asked afterwards, an
- * attribute, a tag, an `in`, goes through the `Known` that object was given:
- * a read costs the same whatever the length of the id.
+ * attribute, a tag, an `in`, finds what is known by that object: a read costs
+ * the same whatever the length of the id (security review, G-41).
  *
  * Cedar works out, for every entity, everything it is a descendant of before
  * it evaluates a policy, and `in` is then a lookup; this does the same on
@@ -97,134 +97,148 @@ const quoteSteps = (chars: number): number => (chars > TEXT_PER_STEP ? Math.floo
  *
  * Charged to the budget: one step for every edge followed when a set is
  * built, and one step for every lookup; for a text longer than 256
- * characters, a step for every 64 characters when a uid is built from it
- * (once for each object that names the entity, and for each parent of an
- * entity walked through) and a step for every 256 when it is looked up as a
- * text (a scope's target).
+ * characters, `keySteps` of it when a uid is built (once for each object that
+ * names the entity, and once for each parent of an entity walked through),
+ * and when it is looked up as a text (a scope's target, a tag's key) what
+ * that reads.
  */
 export class Hierarchy {
   private readonly parents: (id: string) => readonly string[];
   private readonly budget: Budget | undefined;
   private readonly entities: ReadonlyMap<string, EntityData> | undefined;
   /** What is known of each entity, by its uid text. Made at the first question: many decisions ask none. */
-  private byText: Map<string, Known> | undefined = undefined;
+  private byText: TextMap<Known> | undefined = undefined;
   /** The same, by the object that named the entity. */
-  private byRef: Map<object, Known> | undefined = undefined;
+  private byRef: Map<Ref, Known> | undefined = undefined;
   /**
    * The values of `principal`, `resource` and `action` in this decision, once
-   * read: one object each however often a policy reads it, which is what
-   * `of` finds the entity by.
+   * read: one object each however often a policy reads it, since what is
+   * known of an entity is found by the object that names it.
    */
   readonly vars: { principal: Value | undefined; resource: Value | undefined; action: Value | undefined } = { principal: undefined, resource: undefined, action: undefined };
 
-  constructor(parents: (id: string) => readonly string[], budget?: Budget, entities?: ReadonlyMap<string, EntityData>) {
+  /** `entities` may be undefined only where nothing asks for an entity's data (`isIn`). */
+  constructor(parents: (id: string) => readonly string[], budget: Budget | undefined, entities: ReadonlyMap<string, EntityData> | undefined) {
     this.parents = parents;
     this.budget = budget;
     this.entities = entities;
   }
 
-  /** The entity with this uid text. The caller has charged for reading the text. */
+  /** The entity with this uid text. The caller has charged for reading it. */
   private entry(text: string): Known {
-    const byText = this.byText ??= new Map<string, Known>();
+    const byText = this.byText ??= new TextMap<Known>();
     let k = byText.get(text);
     if (k === undefined) byText.set(text, k = new Known(text));
     return k;
   }
 
-  /** The entity with this uid text. Finding it reads the text: charged when it is long. */
-  named(text: string): Known {
-    const budget = this.budget;
-    if (budget && text.length > TEXT_PER_STEP) budget.charge(textSteps(text.length));
-    return this.entry(text);
-  }
-
-  /**
-   * The entity `e` names: a value, or the `principal` or `resource` of an
-   * event. Its uid is built the first time this object is asked about, and
-   * charged then when it is long; afterwards the object itself finds it.
-   */
-  of(e: { readonly type: string; readonly id: string }): Known {
-    const byRef = this.byRef ??= new Map<object, Known>();
+  /** The entity `e` names. Its uid is built, and charged for, the first time this object is asked about; afterwards the object finds it. */
+  private of(e: Ref): Known {
+    const byRef = this.byRef ??= new Map<Ref, Known>();
     let k = byRef.get(e);
     if (k === undefined) {
-      const budget = this.budget, chars = e.type.length + e.id.length;
-      if (budget && chars > TEXT_PER_STEP) budget.charge(quoteSteps(chars));
+      const chars = e.type.length + e.id.length;
+      if (chars > TEXT_PER_STEP) this.budget?.charge(keySteps(chars));
       byRef.set(e, k = this.entry(uid(e)));
     }
     return k;
   }
 
-  /** What the request supplies for this entity, looked up once. */
-  data(k: Known): EntityData | undefined {
-    if (k.data === null) k.data = this.entities?.get(k.uid);
-    return k.data;
+  /** What the request supplies for an entity, looked up once. */
+  private data(k: Known): EntityData | undefined {
+    if (k.data !== null) return k.data;
+    // Answering "no such entity" here would read as an entity with no attributes.
+    if (this.entities === undefined) throw new DogwoodError('this hierarchy was made without the entities of its request');
+    return k.data = this.entities.get(k.uid);
+  }
+
+  /** The attributes the request supplies for the entity `e` names, if it supplies the entity. */
+  attrs(e: Ref): Map<string, Value> | undefined { return this.data(this.of(e))?.attrs; }
+
+  /** The tag `key` of the entity `e` names, if it has one. */
+  tag(e: Ref, key: string): Value | undefined {
+    const k = this.of(e), tags = own(this.data(k), 'tags');
+    if (tags === undefined) return undefined;
+    if (key.length <= HASHED_CHARS) {
+      if (key.length > TEXT_PER_STEP) this.budget?.charge(textSteps(key.length));
+      return tags.get(key);
+    }
+    // The request chose the tags' keys, and may have chosen many that a `Map` cannot tell apart without reading them.
+    this.budget?.charge(keySteps(key.length));
+    if (k.longTags === undefined) {
+      k.longTags = new TextMap<Value>();
+      for (const [name, v] of tags) {
+        if (name.length <= HASHED_CHARS) continue;
+        this.budget?.charge(keySteps(name.length));
+        k.longTags.set(name, v);
+      }
+    }
+    return k.longTags.get(key);
   }
 
   /** `k` and everything it is a descendant of. Built on first use. */
-  above(k: Known): Set<Known> {
+  private above(k: Known): Set<Known> {
     if (k.above !== undefined) return k.above;
-    const budget = this.budget, parents = this.parents;
+    const budget = this.budget;
     const seen = new Set<Known>([k]);
     const todo = [k];
     let steps = 0;
     while (todo.length) {
       const at = todo.pop()!;
-      let up = at.ups;
-      if (up === undefined) {
-        const texts = parents(at.uid);
-        if ((steps += texts.length) > MAX_HIERARCHY_STEPS) throw tooManyEdges();
-        budget?.charge(texts.length);
-        const made: Known[] = [];
-        for (let i = 0; i < texts.length; i++) {
-          const x = texts[i]!;
-          if (budget && x.length > TEXT_PER_STEP) budget.charge(quoteSteps(x.length));
-          made.push(this.entry(x));
+      const texts = at.ups === undefined ? this.parents(at.uid) : undefined;
+      const edges = texts === undefined ? at.ups!.length : texts.length;
+      if ((steps += edges) > MAX_HIERARCHY_STEPS) throw new EngineLimitError('hierarchy-budget', `an entity hierarchy walk followed more than ${MAX_HIERARCHY_STEPS} edges`);
+      budget?.charge(edges);
+      if (texts !== undefined) {
+        const ups: Known[] = [];
+        for (const x of texts) {
+          if (x.length > TEXT_PER_STEP) budget?.charge(keySteps(x.length));
+          ups.push(this.entry(x));
         }
-        at.ups = up = made;
-      } else {
-        if ((steps += up.length) > MAX_HIERARCHY_STEPS) throw tooManyEdges();
-        if (budget) {
-          budget.charge(up.length);
-          for (let i = 0; i < up.length; i++) { const n = up[i]!.uid.length; if (n > TEXT_PER_STEP) budget.charge(quoteSteps(n)); }
-        }
+        at.ups = ups;
       }
-      for (let i = 0; i < up.length; i++) {
-        const x = up[i]!;
-        if (!seen.has(x)) { seen.add(x); todo.push(x); }
-      }
+      for (const x of at.ups!) if (!seen.has(x)) { seen.add(x); todo.push(x); }
     }
-    k.above = seen;
-    return seen;
+    return k.above = seen;
   }
 
-  /** Is `child` the entity `ancestor`, or a descendant of it? */
-  within(child: Known, ancestor: Known): boolean {
+  private reaches(child: Known, ancestor: Known): boolean {
     if (child === ancestor) return true;
     this.budget?.charge(1);
     return this.above(child).has(ancestor);
   }
 
+  /** Is the entity `child` names one that `ancestors` name, or a descendant of one? The caller charges for the candidates. */
+  within(child: Ref, ancestors: readonly Ref[]): boolean {
+    const targets = ancestors.map((a) => this.of(a));
+    if (targets.length === 0) return false;
+    const k = this.of(child);
+    if (targets.length === 1) return this.reaches(k, targets[0]!);
+    const above = this.above(k);
+    return targets.some((t) => above.has(t));
+  }
+
   /**
-   * As `within`, for an ancestor given by its uid text (the target of a
-   * policy's scope). No entity is made for a text this decision has not met:
-   * once the hierarchy above `child` is known, everything in it has been.
+   * As `within`, for one ancestor given by its uid text (the target of a
+   * policy's scope). Nothing is remembered for a text the request does not
+   * mention: a large policy set asks about many.
    */
-  withinNamed(child: Known, ancestor: string): boolean {
-    const budget = this.budget, byText = this.byText!;
-    if (budget && ancestor.length > TEXT_PER_STEP) budget.charge(textSteps(ancestor.length));
-    let a = byText.get(ancestor);
-    if (a === child) return true;
-    budget?.charge(1);
-    if (child.above === undefined) { this.above(child); a = byText.get(ancestor); }
-    return a !== undefined && child.above!.has(a);
+  withinNamed(child: Ref, ancestor: string): boolean {
+    const k = this.of(child), byText = this.byText!; // `of` made it
+    if (ancestor.length > TEXT_PER_STEP) this.budget?.charge(ancestor.length > HASHED_CHARS ? keySteps(ancestor.length) : textSteps(ancestor.length));
+    if (byText.get(ancestor) === k) return true;
+    this.budget?.charge(1);
+    // Once the hierarchy above `child` is worked out, everything in it has an entry.
+    const above = this.above(k), a = byText.get(ancestor);
+    return a !== undefined && above.has(a);
   }
 
   /** Is the entity with uid text `child` equal to, or a descendant of, the one with uid text `ancestor`? */
   isIn(child: string, ancestor: string): boolean {
-    return this.within(this.named(child), this.named(ancestor));
+    for (const text of [child, ancestor]) if (text.length > TEXT_PER_STEP) this.budget?.charge(keySteps(text.length));
+    return this.reaches(this.entry(child), this.entry(ancestor));
   }
 }
-const tooManyEdges = (): EngineLimitError => new EngineLimitError('hierarchy-budget', `an entity hierarchy walk followed more than ${MAX_HIERARCHY_STEPS} edges`);
 
 /** The entities of the decision `cx` belongs to: the view it was given, or one made from its `parents` and `entities` and kept. */
 export function hierarchyOf(cx: Ctx): Hierarchy {
@@ -237,14 +251,12 @@ export function hierarchyOf(cx: Ctx): Hierarchy {
  * Inside a decision the engine asks its `Hierarchy`, which remembers.
  */
 export function isIn(child: string, ancestor: string, parents: (id: string) => readonly string[], budget?: Budget): boolean {
-  return new Hierarchy(parents, budget).isIn(child, ancestor);
+  return new Hierarchy(parents, budget, undefined).isIn(child, ancestor);
 }
 
 /** The attributes of `o`: an entity's, as the request supplies them (none when it supplies nothing), or a record's own. */
 function fieldsOf(o: Value, cx: Ctx): Map<string, Value> | undefined {
-  if (typeof o !== 'object' || o.k !== 'entity') return as(o, 'record').fields;
-  const entities = hierarchyOf(cx);
-  return entities.data(entities.of(o))?.attrs;
+  return typeof o === 'object' && o.k === 'entity' ? hierarchyOf(cx).attrs(o) : as(o, 'record').fields;
 }
 
 export function evaluate(e: Expr, cx: Ctx): Value {
@@ -309,19 +321,17 @@ export function evaluate(e: Expr, cx: Ctx): Value {
     }
     case 'method': {
       if (e.name === 'hasTag' || e.name === 'getTag') {
-        const entities = hierarchyOf(cx);
-        const tags = own(entities.data(entities.of(as(go(e.e), 'entity'))), 'tags');
+        const o = as(go(e.e), 'entity');
         if (e.args.length !== 1) fail(`${e.name} takes 1 argument`);
-        const key = text(go(e.args[0]!));
-        if (budget && key.length > TEXT_PER_STEP) budget.charge(textSteps(key.length));
-        return e.name === 'hasTag' ? Boolean(tags?.has(key)) : tags?.get(key) ?? fail(`no tag '${key}'`);
+        const key = text(go(e.args[0]!)), tag = hierarchyOf(cx).tag(o, key);
+        return e.name === 'hasTag' ? tag !== undefined : tag ?? fail(`no tag '${key}'`);
       }
       return method(go(e.e), e.name, e.args.map(go), budget);
     }
     case 'ext': {
       if (e.args.length !== 1) fail(`${e.name}() takes 1 argument`);
       const arg = text(go(e.args[0]!));
-      if (budget && arg.length > TEXT_PER_STEP) budget.charge(Math.floor(arg.length / TEXT_PER_STEP));
+      if (budget && arg.length > TEXT_PER_STEP) budget.charge(Math.floor(arg.length / LIKE_CHARS_PER_STEP));
       return cedar(() => extension(e.name, arg));
     }
     case 'provider': return cx.provider ? cx.provider(e.call) : fail(`no information providers are loaded (${e.call.name})`);
@@ -335,12 +345,7 @@ const order = (op: string, a: bigint, b: bigint): boolean => (op === '<' ? a < b
 function inValue(l: Extract<Obj, { k: 'entity' }>, r: Value, hierarchy: Hierarchy, budget: Budget | undefined): boolean {
   const targets = typeof r === 'object' && r.k === 'set' ? r.items : [r];
   budget?.charge(targets.length);
-  const ids = targets.map((t) => hierarchy.of(as(t, 'entity')));
-  if (ids.length === 0) return false;
-  const child = hierarchy.of(l);
-  if (ids.length === 1) return hierarchy.within(child, ids[0]!);
-  const above = hierarchy.above(child);
-  return ids.some((t) => above.has(t));
+  return hierarchy.within(l, targets.map((t) => as(t, 'entity')));
 }
 
 /** Lists up to this size are searched member by member; larger ones through their members' keys. */

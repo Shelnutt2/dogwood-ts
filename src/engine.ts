@@ -26,9 +26,9 @@ import { DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_PENDING_BYT
 import { assertsIncremental } from './internal/assert-incremental.ts';
 import { validationIsOff } from './internal/unvalidated.ts';
 import { Monitor, field, requestEnv } from './temporal.ts';
-import type { EntityData, Event } from './trace.ts';
+import type { EntityData, EntityUid, Event } from './trace.ts';
 import { validate, type ValidateOptions } from './validate.ts';
-import { entity, equals, uid, type Value } from './values.ts';
+import { entity, equals, sameText, uid, type Value } from './values.ts';
 
 export interface Options extends ValidateOptions {
   policies: string;
@@ -916,7 +916,7 @@ export class Engine {
    * those of this evaluation.
    */
   private verdict(window: HistoryWindow, at: number, ev: Event, run: ProviderRun | undefined, incremental: boolean): Decision {
-    if (run) run.failures = [];
+    if (run) run.failures = new Set();
     const env = requestEnv(ev);
     // Everything this decision does is charged to the one budget: both temporal evaluators and Cedar evaluation.
     const budget = new Budget(this.stepBudget);
@@ -928,7 +928,7 @@ export class Engine {
     const entities: Map<string, EntityData> = ev.entities;
     const parents = (id: string) => this.schema.actions.get(id)?.parents ?? (entities.get(id)?.parents ?? []).map(uid);
     const cx: Ctx = {
-      event: ev, entities, parents, budget, hierarchy: new Hierarchy(parents, budget),
+      event: ev, entities, parents, budget, hierarchy: new Hierarchy(parents, budget, entities),
       temporal: (e: Extract<Expr, { t: 'temporal' }>) => {
         const plan = indexed && plans!.planOf(e);
         return plan ? indexed.holds(plan) : monitor.holds(at, env, e.cond);
@@ -938,9 +938,10 @@ export class Engine {
     const decision = authorize(this.policies, cx, this.skipErrors, incremental ? this.policyIndex.candidates(ev) : null);
     // A failed provider that evaluation reached denies, whatever `onPolicyError` says about other errors.
     // Its failure is reported as it is when every call runs, ahead of what else went wrong.
-    if (!run?.failures.length) return decision;
+    if (!run?.failures.size) return decision;
     const failures = run.failures;
-    return { allowed: false, rules: [], errors: [...failures, ...decision.errors.filter((e) => !failures.some((f) => e.endsWith(f)))] };
+    // An error is `policy <i>: <message>`.
+    return { allowed: false, rules: [], errors: [...failures, ...decision.errors.filter((e) => !failures.has(e.slice(e.indexOf(': ') + 2)))] };
   }
 
   /** The canonical partition key `ev` would be filed under. Throws if the event does not conform. */
@@ -1188,20 +1189,21 @@ export function authorize(policies: Policy[], cx: Ctx, skipErrors: boolean, cand
   const permits: number[] = [], forbids: number[] = [], errors: string[] = [];
   let fatal = false, over = false;
   let code: LimitCode | undefined;
-  const actionId = uid({ type: ev.ns, id: ev.action });
-  const principal = own(ev, 'principal'), resource = own(ev, 'resource');
-  const subject = { principal, resource };
-  const scopeIds = { principal: principal ? uid(principal) : '', resource: resource ? uid(resource) : '' };
+  const action = { type: ev.ns, id: ev.action };
+  const subject = { principal: own(ev, 'principal'), resource: own(ev, 'resource') };
+  /** `v` in the scope's target: by type and id, which is what a uid is made of, without making one. */
+  const meets = (v: EntityUid, op: string | undefined, t: EntityUid): boolean =>
+    (op === '==' ? sameText(v.type, t.type, budget) && sameText(v.id, t.id, budget) : hierarchy.withinNamed(v, targetId(t)));
   const consider = (p: Policy, i: number): void => {
     try {
       // One step for each policy considered. An `in` in its scope is a lookup in what the hierarchy
       // already knows of the entity (a step); the walk that finds that out is charged once per decision.
       budget?.charge(1);
-      if (p.action.op !== 'any' && !p.action.targets.some((t) => (p.action.op === '==' ? actionId === targetId(t) : hierarchy.isIn(actionId, targetId(t))))) return;
+      if (p.action.op !== 'any' && !p.action.targets.some((t) => meets(action, p.action.op, t))) return;
       for (const s of ['principal', 'resource'] as const) {
         const c = p[s], v = subject[s]!;
         if (c.is && v.type !== c.is) return;
-        if (c.target && !(c.op === '==' ? scopeIds[s] === targetId(c.target) : hierarchy.isIn(scopeIds[s], targetId(c.target)))) return;
+        if (c.target && !meets(v, c.op, c.target)) return;
       }
       for (const c of p.conditions) {
         const v = evaluate(c.expr, cx);

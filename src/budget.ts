@@ -13,9 +13,15 @@
  * when what an entity is a descendant of is worked out (once per entity per
  * decision: `Hierarchy` in cedar.ts) and one for every `in` answered from it;
  * one per element when values are compared, keyed or searched (set members,
- * record fields, every 256 characters of a long string); one for every 32
- * characters a `like` search reads; and `ERROR_STEPS` for a policy whose
- * evaluation ends in an error.
+ * record fields); for a long text, one for every 256 characters compared and
+ * one for every 64 made into a key; one for every 32 characters a `like`
+ * search or an extension constructor reads; and `ERROR_STEPS` for a policy
+ * whose evaluation ends in an error.
+ *
+ * The rule behind the list: whoever sends an event chooses how long its
+ * strings and how large its sets are, so work proportional to a size the
+ * event chose is either done once a decision for each distinct value (an
+ * entity's uid, a provider call's arguments) or charged by that size.
  *
  * A decision ends where its budget does: the engine considers no policy
  * after the one that ran out.
@@ -59,14 +65,16 @@ export const ERROR_STEPS = 32;
  */
 export const ROW_STEPS = 4;
 
-/** Characters of text compared, copied or hashed for one step. */
+/** Characters of text compared or copied for one step. */
 export const TEXT_PER_STEP = 256;
-
 /**
- * Characters of text quoted for one step, where the text is longer than
- * `TEXT_PER_STEP`: an entity's uid is its type and its id as a JSON string,
- * and a string's key is the string as one. Quoting looks at every character
- * (2 to 3 ns each on Node 22), where a comparison or a copy passes over one
- * in a small fraction of that.
+ * Characters of text read one at a time for one step: hashed as a key that a
+ * table has not met, or quoted into an entity's uid (`Type::"id"`). Reading a
+ * character takes 1.5 to 5 ns, where a comparison passes over one in 0.2.
  */
-export const QUOTE_PER_STEP = 64;
+export const KEY_PER_STEP = 64;
+
+/** The steps of comparing a text once. Up to `TEXT_PER_STEP` characters it is part of the step of whatever compares it. */
+export const textSteps = (chars: number): number => (chars > TEXT_PER_STEP ? Math.floor(chars / TEXT_PER_STEP) : 0);
+/** The steps of making a key of a text and finding it in a table. Up to `TEXT_PER_STEP` characters it is part of the step that asks. */
+export const keySteps = (chars: number): number => (chars > TEXT_PER_STEP ? Math.floor(chars / KEY_PER_STEP) : 0);
