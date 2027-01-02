@@ -251,7 +251,10 @@ own behaviour (`onHistoryGap: 'report'`).
   an event before and 17 to 20 ns after; a ten-rule decision that rescans a
   key of 100,000 events (`incremental: false`), 214 ms before and 149 ms
   after, and 113 ms before and 19.5 ms after when every event is turned away
-  at its action. An event also takes about 350 bytes less heap.
+  at its action; by `bench/rescan-ab.ts`, the typical ten-rule set over
+  one-minute windows on such a key, 9.0 ms before and 1.0 ms after
+  (docs/performance.md, finding 2). An event also takes about 350 bytes less
+  heap.
 
 - **A refused history-only event now locks its partition key** (G-04). Before,
   it was only `recorded: false` in a return value, and later decisions were

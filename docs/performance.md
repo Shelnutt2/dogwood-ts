@@ -100,7 +100,9 @@ change; the column beside each says what was measured.
   requests both decided. Rounds of one scenario replay the same input and must
   repeat the same verdicts, or the scenario is marked failed.
 - **Limits.** A key holds 100,000 events or 64 MiB by default, and the
-  in-memory store 1,000,000 events or 1 GiB. Every scenario lifts these
+  in-memory store 1,000,000 events or 1 GiB (512 MiB since the run these
+  figures are from, with sizes counted as the heap an event holds:
+  [docs/stores.md](stores.md#what-an-event-is-counted-at)). Every scenario lifts these
   retention limits (`historyLimit`, `maxWindowBytes`, `MemoryStore`'s
   `maxEvents` and `maxBytes`), so that sizes up to 1,000,000 events on a key
   can be timed; `probe-history-limit` measures what the defaults do. No
@@ -511,6 +513,12 @@ text is the deployer's own input, not a caller's.
 - with one key full, a request on another key gets: allow
 - 100500 events spread over 1,000 keys are all recorded: the limits are per key
 
+Since that run an event's size is the heap its stored copy holds, not an
+estimate of its text (the security review's G-28: the old count was 2 to 14.8
+times under the heap). The same probe on that code: one key of these events
+stops recording at 22,234, with the same reason, and the other two rows are
+unchanged. The limit is the same 64 MiB; what it counts is larger.
+
 ## 7. Reference implementation
 
 `DOGWOOD_REPO=../dogwood DOGWOOD_WASM_DIR=<dir of @aws/dogwood-wasm> node --expose-gc bench/run.ts --only reference`
@@ -861,6 +869,38 @@ Windows of one minute to 24 hours, as in the typical set:
   evaluator is told the order by the key's index and makes no such pass
   (`history-short-*`: flat).
 
+**Fixed since this run.** A stored event is now an instance of a class with
+its fields at fixed places, whose prototype object is empty, frozen and has
+no prototype itself (`StoredEvent` in `src/snapshot.ts`, `bare` in
+`src/own.ts`): a field an event lacks is still undefined whatever
+`Object.prototype` holds, and a read is a load from a fixed place. The tables
+above are the run before that change. `bench/rescan-ab.ts` on the tree before
+the engine hardening (`6fd2318^`), on main before the change (`f09cbcc`) and
+on the tree with it, decision p50 in ms, one key of 100,000 events (single
+runs, load average 5 to 8):
+
+| rules, every window one minute | before the engine hardening | main before the change | with the change |
+| --- | --- | --- | --- |
+| one plain Cedar rule (no temporal condition) | 0.043 | 0.082 | 0.084 |
+| that rule and one `formerly within` | 1.190 | 8.342 | 0.479 |
+| that rule and one `count` | 0.837 | 8.189 | 0.813 |
+| that rule and one `since` | 1.009 | 8.152 | 0.553 |
+| the typical ten-rule set | 2.746 | 9.044 | 1.033 |
+
+| rules, windows of one minute to 24 hours | before the engine hardening | main before the change | with the change |
+| --- | --- | --- | --- |
+| one plain Cedar rule (no temporal condition) | 0.048 | 0.087 | 0.109 |
+| that rule and one `formerly within` | 2.403 | 12.6 | 2.166 |
+| that rule and one `count` | 5.263 | 12.5 | 5.156 |
+| that rule and one `since` | 10.3 | 17.2 | 10.1 |
+| the typical ten-rule set | 132 | 154 | 139 |
+
+`probe-rescan-read` on the tree with the change: 0.57 ms for one `formerly
+within` rule at 100,000 events and 1.3 ms for the ten rules (6 and 13 ns for
+each stored event, where the first table of this section has 80 to 109). A
+stored event also takes about 350 bytes less heap than in the memory figures
+above.
+
 ### 3. Policy load time is proportional to rules times actions
 
 `node --expose-gc bench/run.ts --only probe-load-actions`
@@ -928,7 +968,7 @@ this commit, by measurement:
 | --- | --- | --- | --- |
 | 1 | The step budget bounded steps, not time: one deny took 35.7 s at 16,000 events | **fixed** | The same rule at 2,000 to 64,000 events is decided in 0.05 to 0.10 ms (p50) by the default evaluator, and denied for budget after 28 to 58 ms by the rescanning one (`probe-step-budget`, second case). What is left is the 50 ms target above; in one case the deny takes longer on a longer history (89 ms at 3,000 events, 242 ms at 30,000, p50), so a step is still not a fixed amount of time. |
 | 2 | A legitimate long session was denied for budget from 2,236 logins | **fixed** for the default evaluator | Still decided with 64,000 logins and no logout; `node bench/budget-cliff.ts` puts this engine's answer at 4,000 logins beside the reference CLI's, and both allow. The rescanning evaluator now denies from 706 (the default budget went from 5,000,000 to 500,000 steps). |
-| 3 | `historyLimit` was one limit for all keys, and permanent | **changed** | Limits are per key; a full key does not affect another. A key of these events stops recording at 86,591 (64 MiB, before the 100,000-event limit) and denies every request until events leave it, which without `max_horizon` is never (`probe-history-limit`). |
+| 3 | `historyLimit` was one limit for all keys, and permanent | **changed** | Limits are per key; a full key does not affect another. A key of these events stops recording at 86,591 (64 MiB, before the 100,000-event limit) and denies every request until events leave it, which without `max_horizon` is never (`probe-history-limit`); at 22,234 since sizes are counted as heap, section 6). |
 | 4 | `like` took quadratic to cubic time | **partly fixed** | Steps are charged and a fixed pattern is linear in the input. A pathological pattern still costs 3.0 s for one decision inside the budget (`probe-like`). |
 | 5 | Deep nesting overflowed the stack | **fixed** for events, trace lines, schemas and operator chains; **open** for policy text | 8 of 40 cases overflow, all of them policy text (`probe-nesting`). |
 | 6 | Policy load time grew with the square of the number of actions | **open, and slower** | 12.5 s for 10,000 rules over 1,000 actions (2.8 s on the import commit), 1.9 s over 50 actions (`rules-wide-10k`, `rules-wide-10k-50actions`). It is proportional to rules times actions: [Open](#open), 3 (`probe-load-actions`). |
