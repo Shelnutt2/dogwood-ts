@@ -98,7 +98,7 @@ export function expectedSettings(owner) {
           deletion: null,
           non_fast_forward: null,
           pull_request: {
-            // No approval is required in general (the owner's decision). A code owner's approving review is required
+            // No approval is required in general (with one maintainer it would block every change). A code owner's approving review is required
             // for the files .github/CODEOWNERS lists, the release path, and GitHub applies that only to a pull
             // request whose author is not the code owner (docs/repo-settings.md, "The release path is owned").
             required_approving_review_count: 0, dismiss_stale_reviews_on_push: true, require_code_owner_review: true,

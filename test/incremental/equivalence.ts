@@ -9,7 +9,7 @@
  *   node test/incremental/equivalence.ts --seed 1 --decisions 50000   generated policy sets and traces
  *
  * `--corpora` needs DOGWOOD_REPO (or the path as the last argument).
- * docs/incremental.md says what each mode does and does not show.
+ * docs/testing.md says what each mode does and does not show.
  */
 import { parseTrace, type Options, type Outcome } from '../../src/index.ts';
 import { DEFAULT_STEP_BUDGET, compare, corpusCases, loader, newPlanTally, percent, planLine, steps, stepsOf, tallyPlans, BOTH_WAYS, type Most, type PlanTally } from './lib.ts';

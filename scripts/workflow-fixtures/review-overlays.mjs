@@ -1,6 +1,6 @@
 // The overlays from the second pass of the independent security review
-// (workstream G, finding G-35). Laid over the tree of main as it was then,
-// each broke a BRIEF.md "CI security" rule with every required check green:
+// (docs/security-review.md, G-35). Laid over the tree of main as it was then,
+// each broke a CONTRIBUTING.md "CI security" rule with every required check green:
 // the checker passed, and zizmor and actionlint were told by the pull request
 // itself to look away. They are kept byte for byte, and
 // check-workflows.test.mjs requires each to fail checkRepository for the
@@ -17,7 +17,7 @@
 const CI = `# Continuous integration: every pull request (forks included) and every push
 # to main.
 #
-# Security model (BRIEF.md "CI security", checked by scripts/check-workflows.mjs):
+# Security model (CONTRIBUTING.md "CI security", checked by scripts/check-workflows.mjs):
 # - \`pull_request\` only. The token is read-only and the repository has no
 #   Actions secrets, so code from a fork has nothing to steal.
 # - No permissions beyond \`contents: read\`. No caches. No artifacts.
@@ -42,7 +42,7 @@ concurrency:
   cancel-in-progress: \${{ github.event_name == 'pull_request' }}
 
 env:
-  # The pinned Dogwood reference commit. Keep in step with BRIEF.md and README.md.
+  # The pinned Dogwood reference commit. Keep in step with CONTRIBUTING.md and STATUS.md.
   DOGWOOD_URL: https://github.com/dogwood-policy/dogwood
   DOGWOOD_SHA: 51a1647ba86f7d6235d7ec6a8dc417de015abbb6
 

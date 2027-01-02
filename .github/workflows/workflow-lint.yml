@@ -1,8 +1,8 @@
 # Lints the workflows themselves and fails on unsafe patterns.
 #
 # Three independent checks:
-# - scripts/check-workflows.mjs, this repository's own invariants (BRIEF.md
-#   "CI security"), written as allowlists, with a self-test proving each rule
+# - scripts/check-workflows.mjs, this repository's own invariants
+#   (CONTRIBUTING.md "CI security"), written as allowlists, with a self-test proving each rule
 #   fires. It also checks every file under .github/, dependabot.yml and
 #   package-lock.json (scripts/check-lockfile.mjs), and the same step runs
 #   the self-tests of the release checks.

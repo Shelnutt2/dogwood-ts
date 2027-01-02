@@ -183,7 +183,7 @@ export const FAMILIES: readonly Family[] = [
   fam('trace-blank-lines', 'trace', false, '', ' \t\r\n', `${TR_HEAD + TR_REQ}1)`, '', ''),
   fam('trace-many-history-lines', 'trace', false, '', LINE, '', '', ''),
   fam('trace-many-request-lines', 'trace', false, '', REQ_LINE, '', '', '',
-    'each request rescans its partition of the history (README "Before relying on it"; incremental evaluation is workstream E)'),
+    'a decision may read its whole partition of the history (docs/incremental.md)'),
 ];
 
 export const familiesFor = (target: Target): Family[] => FAMILIES.filter((f) => f.target === target || (target === 'policy' && f.target === 'policy-eval'));

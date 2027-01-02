@@ -1,6 +1,4 @@
-# Dependabot proposes updates. Only the owner can merge them; CODEOWNERS
-# requests the owner's review, and GitHub does not require an approval
-# (docs/repo-settings.md). A pull request that moves an action fails CI until
+# Dependabot proposes updates, and a maintainer merges them. A pull request that moves an action fails CI until
 # the new commit has been checked against the action's own repository and
 # added to ACTION_COMMITS in scripts/check-workflows.mjs, and, for an action
 # used in release.yml, until scripts/release-shape.json is regenerated

@@ -95,14 +95,14 @@ export function totals(rows: Diagnostic[]): Record<string, number> {
 /** The whole document. `preamble` is the hand-written part (`docs/validator-audit.head.md`). */
 export function renderAudit(recording: Recording, preamble: string): string {
   const lines: string[] = [preamble.trimEnd(), ''];
-  lines.push('## Totals', '', '| Stage | Diagnostics | Reachable | Matched before the audit | Fixed by the audit | By design | Unreachable | Open |', '|---|---|---|---|---|---|---|---|');
+  lines.push('## Totals', '', '| Stage | Diagnostics | Reachable | Match | Fixed | By design | Unreachable | Open |', '|---|---|---|---|---|---|---|---|');
   const row = (name: string, rows: Diagnostic[]) => { const t = totals(rows); return `| ${name} | ${t['found']} | ${t['reachable']} | ${t['match']} | ${t['fixed']} | ${t['by design']} | ${t['unreachable']} | ${t['open']} |`; };
   for (const stage of STAGE_ORDER) lines.push(row(stage, DIAGNOSTICS.filter((d) => d.stage === stage)));
   lines.push(row('**all**', DIAGNOSTICS), '');
   const strict = DIAGNOSTICS.filter((d) => d.overStrict);
   const sites = new Set(DIAGNOSTICS.map((d) => d.ref.replace(/^.*?(dogwood-|~?\/?\.cargo)/, '$1')));
   lines.push(`The ${DIAGNOSTICS.length} rows name ${sites.size} distinct places in the reference (a place reached through two stages, or raised for two conditions, has a row for each). `
-    + `Of these rows, ${strict.length} record the converse: a form the reference accepts that this package refused before the audit. `
+    + `Of these rows, ${strict.length} record the converse: a form that the reference accepts and a stricter validator might refuse. `
     + `Hand-written cases: ${HAND_WRITTEN.length}, of which the reference accepts ${HAND_WRITTEN.filter((h) => recording.cases[h.id]?.accepted).length}.`, '');
 
   const byRow = new Map<string, string[]>();
@@ -121,7 +121,7 @@ export function renderAudit(recording: Recording, preamble: string): string {
     const rows = DIAGNOSTICS.filter((d) => d.stage === stage);
     if (!rows.length) continue;
     lines.push(`## ${stage[0]!.toUpperCase()}${stage.slice(1)}`, '');
-    lines.push('| Id | Reference | Meaning | Refused case / accepted neighbour | Reference says | This package says | Status |', '|---|---|---|---|---|---|---|');
+    lines.push('| Id | Reference | Meaning | Refused case / accepted neighbor | Reference says | This package says | Status |', '|---|---|---|---|---|---|---|');
     for (const d of rows) {
       const ref = d.reject ? recording.cases[d.reject] : undefined;
       const us = d.reject && byId.has(d.reject) ? oursOn(d.reject) : undefined;

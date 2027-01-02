@@ -1,5 +1,5 @@
-// The nineteen workflows from the independent security review (workstream G,
-// finding G-19). Each broke a BRIEF.md "CI security" rule and still passed the
+// The nineteen workflows from the security review (docs/security-review.md,
+// G-19). Each broke a CONTRIBUTING.md "CI security" rule and still passed the
 // checker as it was then; most also passed zizmor and actionlint. They are
 // kept byte for byte (characters outside printable ASCII are written as \u
 // escapes), and check-workflows.test.mjs requires each to fail for the reason

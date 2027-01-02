@@ -1,96 +1,93 @@
 # Validator audit
 
-Does this package refuse to load every policy set the reference refuses, for
-the corresponding reason, and load every set the reference accepts? This
-document is the inventory that answers it: every diagnostic the reference
-(`dogwood-policy/dogwood` at `51a1647`) can raise while loading a policy set
-through `dogwood validate`, `check-parse` or `lower`, one row each, with a
-hand-written policy set that raises it in the reference, a nearest neighbour
-the reference accepts, and what this package says for the same input.
+This package should refuse every policy set the reference refuses, for the
+corresponding reason, and load every set the reference accepts. This document is
+the inventory that shows where it does. It has one row for each diagnostic that
+the reference (`dogwood-policy/dogwood` at `51a1647`) can raise while loading a
+policy set through `dogwood validate`, `check-parse` or `lower`. A row names a
+hand-written policy set that raises the diagnostic in the reference, a nearest
+neighbor that the reference accepts, and what this package says about the same
+input.
 
-**This file is generated.** The rows are in `test/validator-cases/*.ts`, the
-reference's answers in `test/fixtures/validator-reference.json` (recorded from
-the reference CLI), and the tables below are rendered from the two by
-`DOGWOOD_BIN=… node test/validator-recorded.ts --record`. `npm test` fails if
-this file, the rows and the recording disagree, or if this package gives a
-hand-written case a verdict other than the recorded one.
-`node test/validator-parity.ts` (which needs the reference binary) checks that
-the recording is what the binary answers today.
+**This file is generated; do not edit it.** The rows are in
+`test/validator-cases/*.ts`, this introduction is in
+`docs/validator-audit.head.md`, and the reference's answers are in
+`test/fixtures/validator-reference.json`.
+
+| Command | What it does |
+|---|---|
+| `node test/validator-recorded.ts --render` | Renders this file again from the rows and the recording |
+| `DOGWOOD_BIN=… node test/validator-recorded.ts --record` | Records the reference's answers again, then renders |
+| `DOGWOOD_REPO=… DOGWOOD_BIN=… node test/validator-parity.ts` | Checks the recording against the reference binary |
+
+`npm test` fails if this file, the rows and the recording disagree, or if this
+package gives a hand-written case a verdict other than the recorded one and the
+case is not listed under [Known differences](#known-differences).
 
 ## How to read a row
 
 - **Reference**: where the reference raises the diagnostic, as a path in its
   checkout and a line.
-- **Refused case / accepted neighbour**: `<family>: <case name>` in
+- **Refused case / accepted neighbor**: `<family>: <case name>` in
   `test/validator-cases/*.ts` or `test/typecheck-cases.ts`. The reference
-  refuses the first with this diagnostic and accepts the second; both are
-  recorded. A row without a refused case records the converse: a form the
-  reference accepts that this package used to refuse.
+  refuses the first with this diagnostic and accepts the second. A row without a
+  refused case records the converse: a form that the reference accepts and a
+  stricter validator might refuse.
 - **Reference says / This package says**: the first diagnostic each side gives
-  for the refused case. The wording differs by design (README, "Deliberate
-  differences"); the two must be about the same rule.
-- **Status**
-  - `match`: both refused the case for this reason before the audit.
-  - `fixed`: the audit found a difference here and closed it; the note says
-    what was wrong.
-  - `by design`: a deliberate difference, with its reason; the README lists it.
-  - `unreachable`: no input reaches the diagnostic; the note is the argument.
-  - `open`: a difference that remains; the note says why and who owns it.
+  for the refused case. The wording differs by design (README.md, "Deliberate
+  differences from the reference"); the two must be about the same rule.
+- **Status**: one of these.
 
-## Limits
+| Status | Meaning |
+|---|---|
+| `match` | Both sides agree. |
+| `fixed` | Both sides agree, and the audit found a difference here first. The note says what was wrong, which is what the case guards against. |
+| `by design` | A deliberate difference. The note gives the reason, and README.md lists it. |
+| `unreachable` | No input reaches the diagnostic. The note is the argument. |
+| `open` | A difference that remains. The note says why. |
 
-Every numeric limit the reference enforces while loading is a row of the
-stage `limits` below, with this package's behaviour beside it. The reference's
-limits on *nesting depth* are applied at its numbers, by ports of its own
-scans and of its tree measure (`src/limits.ts`): policy text with more than 32
-brackets and `if`s open at once, a temporal block whose brackets and operand
-keywords pass 32, a condition, scope operand or macro body whose tree is
-deeper than 32, a condition deeper than 32 once its macros are expanded, an
-event schema with more than 32 brackets open, and an action schema with more
-than 64. Each has a case the reference refuses and the nearest one it loads.
+## Numeric limits
+
+Every numeric limit that the reference enforces while loading is a row of the
+stage [Limits](#limits), with this package's behavior beside it. The nesting
+limits are the reference's own; [testing.md](testing.md#depth-limits)
+has the table.
+
 Two limits of this package have no counterpart in the reference and are
-`by design`: a schema type more than 200 levels deep through the common types
-it names, and a policy set that makes us take more than 1,000,000 steps down
-the schema's entity and action hierarchies. The limits in the reference's
-`dogwood-ops/src/bounds.rs` (value depth 128, 100,000 values and 16 MiB of
-strings per event, a 4 MiB MCP manifest nested at most 128 deep) bound events
-and MCP manifests at run time, not policy sets at load; they are listed for
+`by design`: a schema type may be at most 200 levels deep through the common
+types it names, and a policy set may take at most 1,000,000 steps down the
+schema's entity and action hierarchies.
+
+The limits in the reference's `dogwood-ops/src/bounds.rs` apply to events and
+MCP manifests at run time, not to policy sets at load. They are listed for
 completeness.
 
 ## Generated cases
 
 The rows prove each rule at one point. `test/validator-gen/` checks the same
-accept-or-reject agreement at scale: a deterministic generator (a seeded
-PRNG, no dependencies) writes small valid and near-valid policy sets that
-between them use every construct of the reference's policy grammar, temporal
-grammar and event-schema grammar, and `node test/validator-gen/run.ts --seed N
---cases M` compares the two validators on them, printing the accept rate and
-every disagreement, minimized. A third of the
-cases carry one planted fault (a token changed, dropped or doubled, or one of
-the audit's rules broken on purpose), so both verdicts occur in number.
+agreement at scale. A seeded generator writes small valid and near-valid policy
+sets that between them use every construct of the reference's policy, temporal
+and event-schema grammars. A third of them carry one planted fault, so that both
+verdicts occur often. To compare the two validators on them, and print every
+disagreement in its smallest form:
 
-Measured against the reference at the pinned commit, after the fixes of this
-audit: seeds 1 to 8 at 3,000 cases each, 24,000 cases in all. The reference
-accepts between 56.3% and 58.4% of a seed's cases (seed 1: 1,752 of 3,000;
-1,636 of the 1,909 cases with no planted fault, 116 of the 1,091 with one),
-and refuses the others at parsing (745 in seed 1), in the temporal extension
-(227), in Cedar's type checker (174) and in lowering (116). The two
-validators disagree on none of the 24,000, and none crashes this package.
-Before the fixes, the first version of the generator found 185 disagreements
-in 9,500 cases (seeds 1 to 4 at 2,000 cases and seed 5 at 1,500); the rows
-marked `fixed` below closed them.
+    DOGWOOD_BIN=… node test/validator-gen/run.ts --seed N --cases M
+
+Over seeds 1 to 8 at 3,000 cases each, 24,000 in all, the two validators
+disagree on none, and none crashes this package. The reference accepts between
+56.3% and 58.4% of a seed's cases.
 
 `test/fixtures/validator-gen-reference.json` records the reference's verdicts
-for seed 1 at 3,000 cases, and `test/validator-gen.test.ts` compares this
-package with it on every `npm test`, so the check does not need the reference
-binary. What the generator does not do: it does not aim at the numeric limits
-(the rows of the stage `limits` do), it writes no provider declarations, and
-its policies are small, so it says nothing about rules that need a large
-input to reach.
+for seed 1, and `npm test` compares this package with them, so that check does
+not need the reference binary.
+
+The generator does not aim at the numeric limits, writes no provider
+declarations, and keeps its policies small, so it says nothing about rules that
+only a large input reaches.
 
 ## Totals
 
-| Stage | Diagnostics | Reachable | Matched before the audit | Fixed by the audit | By design | Unreachable | Open |
+| Stage | Diagnostics | Reachable | Match | Fixed | By design | Unreachable | Open |
 |---|---|---|---|---|---|---|---|
 | lexer | 17 | 17 | 9 | 8 | 0 | 0 | 0 |
 | parser | 104 | 76 | 55 | 21 | 0 | 28 | 0 |
@@ -106,7 +103,7 @@ input to reach.
 | limits | 38 | 35 | 2 | 27 | 6 | 3 | 0 |
 | **all** | 691 | 600 | 415 | 171 | 14 | 91 | 0 |
 
-The 691 rows name 557 distinct places in the reference (a place reached through two stages, or raised for two conditions, has a row for each). Of these rows, 50 record the converse: a form the reference accepts that this package refused before the audit. Hand-written cases: 4167, of which the reference accepts 1625.
+The 691 rows name 557 distinct places in the reference (a place reached through two stages, or raised for two conditions, has a row for each). Of these rows, 50 record the converse: a form that the reference accepts and a stricter validator might refuse. Hand-written cases: 4167, of which the reference accepts 1625.
 
 ## Known differences
 
@@ -128,7 +125,7 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 
 ## Lexer
 
-| Id | Reference | Meaning | Refused case / accepted neighbour | Reference says | This package says | Status |
+| Id | Reference | Meaning | Refused case / accepted neighbor | Reference says | This package says | Status |
 |---|---|---|---|---|---|---|
 | syntax-001 | `dogwood-syntax/src/grammar.pest:36` | only space, tab, carriage return and line feed separate tokens; form feed, vertical tab, a no-break space or any other Unicode space is an unexpected token | refused: syntax: whitespace and comments: form feed between tokens<br>accepted: syntax: whitespace and comments: tab, CR and LF between tokens | `unexpected token 'permit', expected 'permit', 'forbid', or a macro definition` | `unexpected character ' ' at 6` | fixed: the lexer skipped anything JavaScript calls white space (form feed, vertical tab, no-break space, ...); now only space, tab, CR and LF (src/lexer.ts lex) |
 | syntax-002 | `dogwood-syntax/src/lib.rs:357` | one byte-order mark is stripped from the start of the file; a second one, or one anywhere else, is an unexpected token | refused: syntax: whitespace and comments: BOM between tokens<br>accepted: syntax: whitespace and comments: one leading BOM | `unexpected token ' ', expected identifier` | `unexpected character ' ' at 19` | fixed: the lexer skipped U+FEFF wherever it stood; now only one at the very start is dropped |
@@ -150,7 +147,7 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 
 ## Parser
 
-| Id | Reference | Meaning | Refused case / accepted neighbour | Reference says | This package says | Status |
+| Id | Reference | Meaning | Refused case / accepted neighbor | Reference says | This package says | Status |
 |---|---|---|---|---|---|---|
 | syntax-018 | `dogwood-language/src/parser/mod.rs:457` | `permit` or `forbid` must be followed by `(` | refused: syntax: policy head: no parentheses around the scope<br>accepted: syntax: policy head: minimal | `expected '(' after 'permit' to begin the scope, found 'principal'` | `expected '(', found 'principal' at offset 7` | match |
 | syntax-019 | `dogwood-language/src/parser/mod.rs:485` | a macro name must be followed by `(` | refused: syntax: def: no parameter list<br>accepted: syntax: def: no parameters | `expected '(' after macro name 'f', found 'c'` | `expected '(', found '{' at offset 12` | match |
@@ -259,7 +256,7 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 
 ## Macro expansion
 
-| Id | Reference | Meaning | Refused case / accepted neighbour | Reference says | This package says | Status |
+| Id | Reference | Meaning | Refused case / accepted neighbor | Reference says | This package says | Status |
 |---|---|---|---|---|---|---|
 | macros-001 | `dogwood-language/src/macros/mod.rs:200` | a macro may not take one of the 16 reserved names, in either dialect, called or not | refused: macros: reserved names: def cedar decimal<br>accepted: macros: names that are not reserved: def cedar decimal2 | `macro name 'decimal' is reserved (built-in or keyword); pick a different name` | `macro name 'decimal' is reserved (built-in or keyword); pick a different name` | fixed: before: all 16 names (decimal, datetime, duration, ip, let, in, where, for, sum, count, tp, formerly, previous, since, true, false) were accepted; there was no reserved list. Now checkMacros refuses them, first of all checks, with the list the temporal parser exports (RESERVED_CALL_NAMES) |
 | macros-002 | `dogwood-language/src/macros/mod.rs:212` | two definitions of one name in the policy file, same dialect | refused: macros: duplicates: cedar twice<br>accepted: macros: duplicates: two names | `duplicate macro definition 'f' (previously defined at byte 0)` | `duplicate macro definition 'f'` | match |
@@ -317,7 +314,7 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 
 ## Event schema
 
-| Id | Reference | Meaning | Refused case / accepted neighbour | Reference says | This package says | Status |
+| Id | Reference | Meaning | Refused case / accepted neighbor | Reference says | This package says | Status |
 |---|---|---|---|---|---|---|
 | event-schema-001 | `dogwood-language/src/service_schema.rs:228` | an event schema given as an empty or whitespace-only text declares no events | refused: event-schema: file: empty<br>accepted: event-schema: file: comment only | `event schema error: event_schema_str was given an empty event schema, which declares no events (so authorization could never run); omit event_schema_str to use the default request/response schema, or pass a schema that declares a 'decision' event` | `event schema error: 'eventSchema' was given an empty event schema, which declares no events (so authorization could never run); omit 'eventSchema' to use the default request/response schema, or pass a schema that declares a 'decision' event` | fixed: before: accepted (`options.eventSchema ?? DEFAULT_EVENT_SCHEMA` parsed the empty text to a schema of no kinds). Now src/schema.ts:parseEventSchema refuses a text of nothing but white space as Rust's `trim` knows it; a comment-only, directive-only or BOM-only text loads, as in the reference |
 | event-schema-002 | `dogwood-language/src/event_schema/parse.rs:45` | the text is not a sequence of directives followed by event declarations (`[decision] event <A>::kind { … }`) | refused: event-schema: declarations: no angle brackets<br>accepted: event-schema: declarations: empty body | `event schema error: event schema parse error: --> 1:1 \| 1 \| decision event A::request { } \| ^--- \| = expected schema_entry` | `expected '<', found 'A' at offset 15` | match |
@@ -366,7 +363,7 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 
 ## Cedar schema
 
-| Id | Reference | Meaning | Refused case / accepted neighbour | Reference says | This package says | Status |
+| Id | Reference | Meaning | Refused case / accepted neighbor | Reference says | This package says | Status |
 |---|---|---|---|---|---|---|
 | cedar-schema-002 | `dogwood-language/src/policy_schema.rs:99` | one leading byte-order mark is stripped; any other U+FEFF is not whitespace to Cedar (Rust `\s`) and is an invalid token | refused: cedar-schema: lexical: bom mid<br>accepted: cedar-schema: lexical: bom leading | `event schema error: parse action schema: error parsing schema: invalid token` | `schema: unexpected character " " at offset 9` | fixed: accepted a U+FEFF anywhere between tokens (JavaScript `\s` has it); the tokenizer now skips Unicode White_Space only and drops one leading byte-order mark |
 | cedar-schema-003 | `cedar-policy-core-4.16.0/src/validator/cedar_schema/err.rs:198` | a character that starts no token (`#`, a non-ASCII letter, `'`, a zero-width space) | refused: cedar-schema: lexical: hash char<br>accepted: cedar-schema: lexical: ident underscore | `event schema error: parse action schema: error parsing schema: invalid token` | `schema: unexpected character "#" at offset 8` | match |
@@ -464,7 +461,7 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 
 ## Temporal parse
 
-| Id | Reference | Meaning | Refused case / accepted neighbour | Reference says | This package says | Status |
+| Id | Reference | Meaning | Refused case / accepted neighbor | Reference says | This package says | Status |
 |---|---|---|---|---|---|---|
 | temporal-syntax-001 | `dogwood-language/src/extension/temporal/parse.rs:982` | a string holds a backslash followed by a character that starts no escape | refused: temporal-syntax: strings: unknown escape<br>accepted: temporal-syntax: strings: every escape | `invalid string escape in "a\q": the input '\q' is not a valid escape` | `bad escape at 127` | match |
 | temporal-syntax-002 | `dogwood-language/src/extension/temporal/parse.rs:982` | `\*` is an escape only in a `like` pattern, and a temporal block has none | refused: temporal-syntax: strings: star escape<br>accepted: temporal-syntax: strings: plain star | `invalid string escape in "a\*": the input '\*' is not a valid escape` | `'\*' is only a valid escape in a 'like' pattern, found 'a*' at offset 123` | match |
@@ -534,7 +531,7 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 
 ## Temporal check
 
-| Id | Reference | Meaning | Refused case / accepted neighbour | Reference says | This package says | Status |
+| Id | Reference | Meaning | Refused case / accepted neighbor | Reference says | This package says | Status |
 |---|---|---|---|---|---|---|
 | temporal-syntax-062 | `dogwood-language/src/extension/temporal/check.rs:232` | an `exists` binder named principal, action, resource or context | refused: temporal-syntax: reserved binders: exists context<br>accepted: temporal-syntax: reserved binders: exists contextual | `'context' is a reserved word and cannot be used as a binder name; 'principal', 'action', 'resource', and 'context' are the Cedar request variables — rename the 'exists' / 'for' / 'tp' variable` | `'context' is a reserved word and cannot be used as a binder name; 'principal', 'action', 'resource', and 'context' are the Cedar request variables: rename the 'exists' / 'for' / 'tp' variable` | fixed: before the audit we accepted `context` and `action` as binder names; `principal` and `resource` were refused, but for a wrong reason (`'exists' variable … is not restricted`). The name is now checked first (src/validate.ts `restrict`) |
 | temporal-syntax-063 | `dogwood-language/src/extension/temporal/check.rs:854` | an aggregation `for` binder named principal, action, resource or context | refused: temporal-syntax: reserved binders: for context<br>accepted: temporal-syntax: aggregates: count | `'context' is a reserved word and cannot be used as a binder name; 'principal', 'action', 'resource', and 'context' are the Cedar request variables — rename the 'exists' / 'for' / 'tp' variable` | `'context' is a reserved word and cannot be used as a binder name; 'principal', 'action', 'resource', and 'context' are the Cedar request variables: rename the 'exists' / 'for' / 'tp' variable` | fixed: before the audit we accepted `context` and `action` |
@@ -569,7 +566,7 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 
 ## Temporal validity
 
-| Id | Reference | Meaning | Refused case / accepted neighbour | Reference says | This package says | Status |
+| Id | Reference | Meaning | Refused case / accepted neighbor | Reference says | This package says | Status |
 |---|---|---|---|---|---|---|
 | temporal-types-001 | `dogwood-language/src/event_schema/validate.rs:82` | a predicate names an (action, kind) pair no event signature was derived for | refused: temporal-types: events: unknown kind<br>accepted: temporal-types: events: response kind | `extension: predicate 'App::Action::"Read"::nope' does not name a declared event (no event kind 'nope' derived for action 'Read')` | `unknown event kind 'nope'` | match |
 | temporal-types-002 | `dogwood-language/src/event_schema/validate.rs:97` | a predicate argument names a field group (a record of fields), not a field | refused: temporal-types: events: field group<br>accepted: temporal-types: events: field in group | `extension: predicate 'App::Action::"Read"::request' mentions 'input', which is a field group, not a field; address a field inside it (e.g. 'input.<field>')` | `predicate 'App::Action::"Read"::request' mentions 'input', which is a field group, not a field; address a field inside it (e.g. 'input.<field>')` | fixed: we accepted a field group as a field: the predicate check only asked that the path resolved to a type, so a record-typed path (`input`, `input.rec`, a `{ … }` the event schema declares) took any argument, a wildcard included. The `input` / `output` group of a spread is a group even when the action's context has no such record (derive.rs:507) |
@@ -632,9 +629,9 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 
 ## Providers
 
-| Id | Reference | Meaning | Refused case / accepted neighbour | Reference says | This package says | Status |
+| Id | Reference | Meaning | Refused case / accepted neighbor | Reference says | This package says | Status |
 |---|---|---|---|---|---|---|
-| providers-001 | `dogwood-language/src/extension/provider/declarations.rs:142` | the text is not a JSON document | refused: providers: json: an unfinished object<br>accepted: providers: json: empty object | `providers.json: EOF while parsing an object at line 1 column 1` | `providers.json: expected a string key at offset 1` | match: Our reader has its own wording for syntax errors (`expected a string key`, `expected a value`, ...) and gives an offset, not line and column (docs/providers.md difference 9). |
+| providers-001 | `dogwood-language/src/extension/provider/declarations.rs:142` | the text is not a JSON document | refused: providers: json: an unfinished object<br>accepted: providers: json: empty object | `providers.json: EOF while parsing an object at line 1 column 1` | `providers.json: expected a string key at offset 1` | match: Our reader has its own wording for syntax errors (`expected a string key`, `expected a value`, ...) and gives an offset, not line and column (docs/providers.md difference 8). |
 | providers-002 | `dogwood-language/src/extension/provider/declarations.rs:142` | anything but whitespace follows the document | refused: providers: json: trailing characters<br>accepted: providers: json: surrounding whitespace | `providers.json: trailing characters at line 1 column 4` | `providers.json: trailing characters at offset 3` | match |
 | providers-003 | `dogwood-language/src/extension/provider/declarations.rs:141` | one byte order mark is dropped, a second is not | refused: providers: json: two byte order marks<br>accepted: providers: json: byte order mark | `providers.json: expected value at line 1 column 1` | `providers.json: expected a value at offset 0` | match |
 | providers-004 | `dogwood-language/src/extension/provider/declarations.rs:142` | strict JSON: no trailing comma, comment or single-quoted string | refused: providers: json: a trailing comma<br>accepted: providers: json: unknown top-level key | `providers.json: trailing comma at line 1 column 27` | `providers.json: expected a string key at offset 26` | match |
@@ -643,31 +640,31 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 | providers-007 | `dogwood-language/src/extension/provider/declarations.rs:142` | an escape JSON does not have | refused: providers: json: an unknown escape<br>accepted: providers: json: a surrogate pair escape in a key | `providers.json: invalid escape at line 1 column 4` | `providers.json: invalid escape at offset 4` | match |
 | providers-008 | `dogwood-language/src/extension/provider/declarations.rs:142` | a `\uD800`-`\uDFFF` escape that is not half of a pair, in a key or in a string the declarations read | refused: providers: json: a lone surrogate escape in a key<br>accepted: providers: json: a surrogate pair escape in a key | `providers.json: unexpected end of hex escape at line 1 column 9` | `providers.json: lone surrogate in hex escape at offset 1` | fixed: accepted a `\uD800`-`\uDFFF` escape that is not half of a pair: the reader turned any `\uXXXX` into a code unit. Now refused where the reference decodes the string (every key and string a declaration reads, and everything inside `implementation`, which serde buffers whole: `a lone surrogate escape inside the implementation`); in a value nothing reads it is still accepted, as there (`a lone surrogate escape in a value that is not read`). Ours names one reason (`lone surrogate in hex escape`) where serde_json has two. |
 | providers-009 | `dogwood-language/src/extension/provider/declarations.rs:142` | a malformed number, even in a value nothing reads | refused: providers: json: a number with a leading zero<br>accepted: providers: json: negative zero and exponents | `providers.json: invalid number at line 1 column 8` | `providers.json: expected ',' or '}' at offset 7` | match: A well-formed number of any size is accepted where nothing reads it: cases `a number past the float range`, `a number past the integer range`. |
-| providers-010 | `dogwood-language/src/extension/provider/declarations.rs:142` | the document is not an object (nor an array, see the next rows) | refused: providers: json: top-level null<br>accepted: providers: json: empty object | `providers.json: invalid type: null, expected struct ProviderDeclarations at line 1 column 4` | `providers.json: invalid type: null, expected struct ProviderDeclarations` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-011 | `dogwood-language/src/extension/provider/declarations.rs:142` | a struct written as an array of its members, with too few of them (serde accepts every struct positionally: ProviderDeclarations, ProviderDecl, MethodDecl, ParamType, EntityTypeDecl, Implementation) | refused: providers: json: a provider that is an empty array<br>accepted: providers: json: a provider that is a positional array | `providers.json: invalid length 1, expected struct ProviderDecl with 4 elements at line 1 column 34` | `providers.json: invalid type: sequence, expected struct ProviderDecl` | by design: docs/providers.md difference 11: positional arrays are an accident of serde's derived deserializer that depends on the order of the Rust struct's fields; the guide and every corpus write objects. We refuse every array in a struct position (`invalid type: sequence, expected struct ...`). Forms the reference loads and we refuse: cases `top-level array, positional`, `a provider that is a positional array`, `outputType is a positional array`, `a method that is a positional array`, `an entity type that is a positional array`, `an implementation that is a positional array`. |
-| providers-012 | `dogwood-language/src/extension/provider/declarations.rs:142` | a struct written as an array with more elements than it has members | refused: providers: json: a provider that is a positional array with an element too many<br>accepted: providers: json: a type that is a positional array with every member | `providers.json: trailing characters at line 1 column 73` | `providers.json: invalid type: sequence, expected struct ProviderDecl` | by design: docs/providers.md difference 11: positional arrays are an accident of serde's derived deserializer that depends on the order of the Rust struct's fields; the guide and every corpus write objects. We refuse every array in a struct position (`invalid type: sequence, expected struct ...`). The reject case is refused by both, ours for being an array at all. |
-| providers-013 | `dogwood-language/src/extension/provider/declarations.rs:142` | the whole document as an array: `[availableProviders, entityTypes]` | accepted: providers: json: top-level array with the providers first |  |  | by design: docs/providers.md difference 11: positional arrays are an accident of serde's derived deserializer that depends on the order of the Rust struct's fields; the guide and every corpus write objects. We refuse every array in a struct position (`invalid type: sequence, expected struct ...`). |
-| providers-014 | `dogwood-language/src/extension/provider/declarations.rs:142` | `availableProviders`, `fields`, `availableMethods` or `annotations` is not an object | refused: providers: json: availableProviders is an array<br>accepted: providers: json: unknown top-level key | `providers.json: invalid type: sequence, expected a map at line 1 column 23` | `providers.json: invalid type: sequence, expected a map` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-015 | `dogwood-language/src/extension/provider/declarations.rs:113` | `entityTypes` is not an object | refused: providers: json: entityTypes is an array<br>accepted: providers: json: entityTypes is empty | `providers.json: invalid type: sequence, expected a map of entity type declarations at line 1 column 16` | `providers.json: invalid type: sequence, expected a map of entity type declarations` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-016 | `dogwood-language/src/extension/provider/declarations.rs:142` | a provider is not an object | refused: providers: json: a provider that is a number<br>accepted: providers: json: a provider with only outputType | `providers.json: invalid type: integer '1', expected struct ProviderDecl at line 1 column 33` | `providers.json: invalid type: integer '1', expected struct ProviderDecl` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-017 | `dogwood-language/src/extension/provider/declarations.rs:142` | a provider has no `outputType` | refused: providers: json: a provider without outputType<br>accepted: providers: json: a provider with only outputType | `providers.json: missing field 'outputType' at line 1 column 53` | `providers.json: missing field 'outputType'` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-018 | `dogwood-language/src/extension/provider/declarations.rs:142` | `argumentTypes`, `required` or `enum` is not an array | refused: providers: json: argumentTypes is an object<br>accepted: providers: json: a provider with only outputType | `providers.json: invalid type: map, expected a sequence at line 1 column 50` | `providers.json: invalid type: map, expected a sequence` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-019 | `dogwood-language/src/extension/provider/declarations.rs:142` | a type is not an object | refused: providers: json: outputType is a string<br>accepted: providers: json: a provider with only outputType | `providers.json: invalid type: string "string", expected struct ParamType at line 1 column 55` | `providers.json: invalid type: string "string", expected struct ParamType` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-020 | `dogwood-language/src/extension/provider/declarations.rs:142` | a type has no `paramType` | refused: providers: json: a type without paramType<br>accepted: providers: json: a provider with only outputType | `providers.json: missing field 'paramType' at line 1 column 49` | `providers.json: missing field 'paramType'` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-021 | `dogwood-language/src/extension/provider/declarations.rs:142` | `paramType`, `entityType`, an entry of `required` or `enum`, an annotation, `script` or `scriptFile` is not a string | refused: providers: json: paramType is a number<br>accepted: providers: json: a provider with only outputType | `providers.json: invalid type: integer '1', expected a string at line 1 column 62` | `providers.json: invalid type: integer '1', expected a string` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-022 | `dogwood-language/src/extension/provider/declarations.rs:142` | `null` stands for "absent" only where the member is optional (`items`, `entityType`, `inputType`, `implementation`, `script`, `scriptFile`), not where it has a default (`fields`, `required`, `argumentTypes`, `availableMethods`, `annotations`, `availableProviders`, `entityTypes`) | refused: providers: json: fields is null<br>accepted: providers: json: items is null | `providers.json: invalid type: null, expected a map at line 1 column 85` | `providers.json: invalid type: null, expected a map` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-023 | `dogwood-language/src/extension/provider/declarations.rs:142` | a method is not an object | refused: providers: json: a method that is a number<br>accepted: providers: json: a method with only outputType | `providers.json: invalid type: integer '1', expected struct MethodDecl at line 1 column 99` | `providers.json: invalid type: integer '1', expected struct MethodDecl` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-024 | `dogwood-language/src/extension/provider/declarations.rs:142` | a method has no `outputType` | refused: providers: json: a method without outputType<br>accepted: providers: json: a method with only outputType | `providers.json: missing field 'outputType' at line 1 column 100` | `providers.json: missing field 'outputType'` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-025 | `dogwood-language/src/extension/provider/declarations.rs:142` | `implementation` is not an object | refused: providers: json: implementation is a string<br>accepted: providers: json: implementation with a script | `providers.json: invalid type: string "rhai", expected internally tagged enum Implementation at line 1 column 96` | `providers.json: invalid type: string "rhai", expected internally tagged enum Implementation` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-026 | `dogwood-language/src/extension/provider/declarations.rs:142` | `implementation` has no `kind` | refused: providers: json: implementation without kind<br>accepted: providers: json: implementation with a script | `providers.json: missing field 'kind' at line 1 column 127` | `providers.json: missing field 'kind'` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-027 | `dogwood-language/src/extension/provider/declarations.rs:142` | `implementation.kind` is not `rhai` | refused: providers: json: implementation of an unknown kind<br>accepted: providers: json: implementation with neither script nor scriptFile | `providers.json: unknown variant 'js', expected 'rhai' at line 1 column 103` | `providers.json: unknown variant 'js', expected 'rhai'` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
+| providers-010 | `dogwood-language/src/extension/provider/declarations.rs:142` | the document is not an object (nor an array, see the next rows) | refused: providers: json: top-level null<br>accepted: providers: json: empty object | `providers.json: invalid type: null, expected struct ProviderDeclarations at line 1 column 4` | `providers.json: invalid type: null, expected struct ProviderDeclarations` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-011 | `dogwood-language/src/extension/provider/declarations.rs:142` | a struct written as an array of its members, with too few of them (serde accepts every struct positionally: ProviderDeclarations, ProviderDecl, MethodDecl, ParamType, EntityTypeDecl, Implementation) | refused: providers: json: a provider that is an empty array<br>accepted: providers: json: a provider that is a positional array | `providers.json: invalid length 1, expected struct ProviderDecl with 4 elements at line 1 column 34` | `providers.json: invalid type: sequence, expected struct ProviderDecl` | by design: docs/providers.md difference 10: positional arrays are an accident of serde's derived deserializer that depends on the order of the Rust struct's fields; the guide and every corpus write objects. We refuse every array in a struct position (`invalid type: sequence, expected struct ...`). Forms the reference loads and we refuse: cases `top-level array, positional`, `a provider that is a positional array`, `outputType is a positional array`, `a method that is a positional array`, `an entity type that is a positional array`, `an implementation that is a positional array`. |
+| providers-012 | `dogwood-language/src/extension/provider/declarations.rs:142` | a struct written as an array with more elements than it has members | refused: providers: json: a provider that is a positional array with an element too many<br>accepted: providers: json: a type that is a positional array with every member | `providers.json: trailing characters at line 1 column 73` | `providers.json: invalid type: sequence, expected struct ProviderDecl` | by design: docs/providers.md difference 10: positional arrays are an accident of serde's derived deserializer that depends on the order of the Rust struct's fields; the guide and every corpus write objects. We refuse every array in a struct position (`invalid type: sequence, expected struct ...`). The reject case is refused by both, ours for being an array at all. |
+| providers-013 | `dogwood-language/src/extension/provider/declarations.rs:142` | the whole document as an array: `[availableProviders, entityTypes]` | accepted: providers: json: top-level array with the providers first |  |  | by design: docs/providers.md difference 10: positional arrays are an accident of serde's derived deserializer that depends on the order of the Rust struct's fields; the guide and every corpus write objects. We refuse every array in a struct position (`invalid type: sequence, expected struct ...`). |
+| providers-014 | `dogwood-language/src/extension/provider/declarations.rs:142` | `availableProviders`, `fields`, `availableMethods` or `annotations` is not an object | refused: providers: json: availableProviders is an array<br>accepted: providers: json: unknown top-level key | `providers.json: invalid type: sequence, expected a map at line 1 column 23` | `providers.json: invalid type: sequence, expected a map` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-015 | `dogwood-language/src/extension/provider/declarations.rs:113` | `entityTypes` is not an object | refused: providers: json: entityTypes is an array<br>accepted: providers: json: entityTypes is empty | `providers.json: invalid type: sequence, expected a map of entity type declarations at line 1 column 16` | `providers.json: invalid type: sequence, expected a map of entity type declarations` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-016 | `dogwood-language/src/extension/provider/declarations.rs:142` | a provider is not an object | refused: providers: json: a provider that is a number<br>accepted: providers: json: a provider with only outputType | `providers.json: invalid type: integer '1', expected struct ProviderDecl at line 1 column 33` | `providers.json: invalid type: integer '1', expected struct ProviderDecl` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-017 | `dogwood-language/src/extension/provider/declarations.rs:142` | a provider has no `outputType` | refused: providers: json: a provider without outputType<br>accepted: providers: json: a provider with only outputType | `providers.json: missing field 'outputType' at line 1 column 53` | `providers.json: missing field 'outputType'` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-018 | `dogwood-language/src/extension/provider/declarations.rs:142` | `argumentTypes`, `required` or `enum` is not an array | refused: providers: json: argumentTypes is an object<br>accepted: providers: json: a provider with only outputType | `providers.json: invalid type: map, expected a sequence at line 1 column 50` | `providers.json: invalid type: map, expected a sequence` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-019 | `dogwood-language/src/extension/provider/declarations.rs:142` | a type is not an object | refused: providers: json: outputType is a string<br>accepted: providers: json: a provider with only outputType | `providers.json: invalid type: string "string", expected struct ParamType at line 1 column 55` | `providers.json: invalid type: string "string", expected struct ParamType` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-020 | `dogwood-language/src/extension/provider/declarations.rs:142` | a type has no `paramType` | refused: providers: json: a type without paramType<br>accepted: providers: json: a provider with only outputType | `providers.json: missing field 'paramType' at line 1 column 49` | `providers.json: missing field 'paramType'` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-021 | `dogwood-language/src/extension/provider/declarations.rs:142` | `paramType`, `entityType`, an entry of `required` or `enum`, an annotation, `script` or `scriptFile` is not a string | refused: providers: json: paramType is a number<br>accepted: providers: json: a provider with only outputType | `providers.json: invalid type: integer '1', expected a string at line 1 column 62` | `providers.json: invalid type: integer '1', expected a string` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-022 | `dogwood-language/src/extension/provider/declarations.rs:142` | `null` stands for "absent" only where the member is optional (`items`, `entityType`, `inputType`, `implementation`, `script`, `scriptFile`), not where it has a default (`fields`, `required`, `argumentTypes`, `availableMethods`, `annotations`, `availableProviders`, `entityTypes`) | refused: providers: json: fields is null<br>accepted: providers: json: items is null | `providers.json: invalid type: null, expected a map at line 1 column 85` | `providers.json: invalid type: null, expected a map` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-023 | `dogwood-language/src/extension/provider/declarations.rs:142` | a method is not an object | refused: providers: json: a method that is a number<br>accepted: providers: json: a method with only outputType | `providers.json: invalid type: integer '1', expected struct MethodDecl at line 1 column 99` | `providers.json: invalid type: integer '1', expected struct MethodDecl` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-024 | `dogwood-language/src/extension/provider/declarations.rs:142` | a method has no `outputType` | refused: providers: json: a method without outputType<br>accepted: providers: json: a method with only outputType | `providers.json: missing field 'outputType' at line 1 column 100` | `providers.json: missing field 'outputType'` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-025 | `dogwood-language/src/extension/provider/declarations.rs:142` | `implementation` is not an object | refused: providers: json: implementation is a string<br>accepted: providers: json: implementation with a script | `providers.json: invalid type: string "rhai", expected internally tagged enum Implementation at line 1 column 96` | `providers.json: invalid type: string "rhai", expected internally tagged enum Implementation` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-026 | `dogwood-language/src/extension/provider/declarations.rs:142` | `implementation` has no `kind` | refused: providers: json: implementation without kind<br>accepted: providers: json: implementation with a script | `providers.json: missing field 'kind' at line 1 column 127` | `providers.json: missing field 'kind'` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-027 | `dogwood-language/src/extension/provider/declarations.rs:142` | `implementation.kind` is not `rhai` | refused: providers: json: implementation of an unknown kind<br>accepted: providers: json: implementation with neither script nor scriptFile | `providers.json: unknown variant 'js', expected 'rhai' at line 1 column 103` | `providers.json: unknown variant 'js', expected 'rhai'` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
 | providers-028 | `dogwood-language/src/extension/provider/declarations.rs:142` | `implementation.kind` is not a string | refused: providers: json: implementation kind is a number<br>accepted: providers: json: implementation with neither script nor scriptFile | `providers.json: invalid type: integer '1', expected variant identifier at line 1 column 100` | `providers.json: invalid type: integer '1', expected a string` | match: Ours says `expected a string` where the reference says `expected variant identifier`. |
-| providers-029 | `dogwood-language/src/extension/provider/declarations.rs:142` | an entity type declaration is not an object | refused: providers: json: an entity type that is a number<br>accepted: providers: json: an entity type with only enum | `providers.json: invalid type: integer '1', expected struct EntityTypeDecl at line 1 column 99` | `providers.json: invalid type: integer '1', expected struct EntityTypeDecl` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-030 | `dogwood-language/src/extension/provider/declarations.rs:142` | an entity type declaration has no `enum` | refused: providers: json: an entity type without enum<br>accepted: providers: json: an entity type with only enum | `providers.json: missing field 'enum' at line 1 column 100` | `providers.json: missing field 'enum'` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
+| providers-029 | `dogwood-language/src/extension/provider/declarations.rs:142` | an entity type declaration is not an object | refused: providers: json: an entity type that is a number<br>accepted: providers: json: an entity type with only enum | `providers.json: invalid type: integer '1', expected struct EntityTypeDecl at line 1 column 99` | `providers.json: invalid type: integer '1', expected struct EntityTypeDecl` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-030 | `dogwood-language/src/extension/provider/declarations.rs:142` | an entity type declaration has no `enum` | refused: providers: json: an entity type without enum<br>accepted: providers: json: an entity type with only enum | `providers.json: missing field 'enum' at line 1 column 100` | `providers.json: missing field 'enum'` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
 | providers-031 | `dogwood-language/src/extension/provider/declarations.rs:92` | an entity type declaration has a member other than `enum` and `annotations` (the one struct with `deny_unknown_fields`; unknown members are ignored everywhere else) | refused: providers: json: an entity type with an unknown key<br>accepted: providers: json: annotations | `providers.json: unknown field 'shape', expected 'enum' or 'annotations' at line 1 column 121` | `providers.json: unknown field 'shape', expected 'enum' or 'annotations'` | match: Unknown members elsewhere are accepted by both: cases `unknown top-level key`, `an unknown key in a provider`, `an unknown key in a type`, `an unknown key in a method`, `implementation with an unknown key`. |
 | providers-032 | `dogwood-language/src/extension/provider/declarations.rs:142` | a member of a struct written twice (`availableProviders`, `entityTypes`, `argumentTypes`, `outputType`, `availableMethods`, `implementation`, `inputType`, `paramType`, `fields`, `items`, `required`, `entityType`, `enum`, `annotations`, `kind`, `script`, `scriptFile`) | refused: providers: json: outputType twice<br>accepted: providers: json: a provider with only outputType | `providers.json: duplicate field 'outputType' at line 1 column 84` | `providers.json: key 'outputType' is written more than once` | match: Ours: `key `{name}` is written more than once`. More cases: `availableProviders twice`, `entityTypes twice`, `paramType twice`, `argumentTypes twice`, `enum twice`, `implementation kind twice`, `implementation with script twice`. |
-| providers-033 | `dogwood-language/src/extension/provider/declarations.rs:124` | an entity type declared twice (compared after decoding escapes) | refused: providers: json: an entity type twice<br>accepted: providers: json: an entity type with only enum | `providers.json: entity type 'P::E' is declared more than once at line 1 column 139` | `providers.json: entity type 'P::E' is declared more than once` | match: Worded like the reference without the line and column (docs/providers.md difference 9). |
-| providers-034 | `dogwood-language/src/extension/provider/declarations.rs:79` | a key of a map written twice (a provider name, a method name, a record field, an annotation) or an unknown member written twice: the reference keeps the last | accepted: providers: json: a provider name twice |  |  | by design: docs/providers.md difference 8: we refuse a key written twice anywhere in providers.json (`key `{name}` is written more than once`, `parseDeclarations` in src/providers.ts), because which declaration wins should not depend on reading order. More accept cases the reference loads and we refuse: `a method name twice`, `a field name twice`, `an annotation twice`, `an unknown top-level key twice`, `an unknown key in a provider, twice`. When the earlier of the two is malformed both refuse (`a provider name twice, the first malformed`). |
+| providers-033 | `dogwood-language/src/extension/provider/declarations.rs:124` | an entity type declared twice (compared after decoding escapes) | refused: providers: json: an entity type twice<br>accepted: providers: json: an entity type with only enum | `providers.json: entity type 'P::E' is declared more than once at line 1 column 139` | `providers.json: entity type 'P::E' is declared more than once` | match: Worded like the reference without the line and column (docs/providers.md difference 8). |
+| providers-034 | `dogwood-language/src/extension/provider/declarations.rs:79` | a key of a map written twice (a provider name, a method name, a record field, an annotation) or an unknown member written twice: the reference keeps the last | accepted: providers: json: a provider name twice |  |  | by design: docs/providers.md difference 7: we refuse a key written twice anywhere in providers.json (`key `{name}` is written more than once`, `parseDeclarations` in src/providers.ts), because which declaration wins should not depend on reading order. More accept cases the reference loads and we refuse: `a method name twice`, `a field name twice`, `an annotation twice`, `an unknown top-level key twice`, `an unknown key in a provider, twice`. When the earlier of the two is malformed both refuse (`a provider name twice, the first malformed`). |
 | providers-035 | `dogwood-language/src/extension/provider/declarations.rs:474` | an `entityTypes` name with a `__cedar` segment | refused: providers: declarations: entity type named __cedar<br>accepted: providers: declarations: entity type with __cedar inside a segment | `providers.json: entityTypes: 'P::__cedar' uses the reserved '__cedar' namespace` | `providers.json: entityTypes: 'P::__cedar' uses the reserved '__cedar' namespace` | match |
 | providers-036 | `dogwood-language/src/extension/provider/declarations.rs:477` | an `entityTypes` name that is not a Cedar name (identifiers joined by `::`, no spaces, no reserved words) | refused: providers: declarations: entity type with a keyword segment<br>accepted: providers: declarations: entity type in a provider namespace | `providers.json: entityTypes: 'P::if' is not a valid Cedar entity type name` | `providers.json: entityTypes: 'P::if' is not a valid Cedar entity type name` | match |
 | providers-037 | `dogwood-language/src/extension/provider/declarations.rs:480` | an `entityTypes` name without a namespace | refused: providers: declarations: entity type without a namespace<br>accepted: providers: declarations: entity type in a provider namespace | `providers.json: entityTypes: 'E' must be fully qualified ('Ns::Type')` | `providers.json: entityTypes: 'E' must be fully qualified ('Ns::Type')` | match |
@@ -697,7 +694,7 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 | providers-063 | `dogwood-language/src/cedarify/to_ast.rs:670` | `-` before anything but an integer literal | refused: providers: calls: a negated path<br>accepted: providers: calls: a negative integer literal | `a provider argument is not allowed to use '-' except directly before a number, e.g. '-5'` | `a provider argument is not allowed to use '-' except directly before a number, e.g. '-5'` | match: Also refused by both: `--5`, `-(5)`. |
 | providers-064 | `dogwood-language/src/cedarify/to_ast.rs:676` | any other expression as an argument (operators, conditionals, records, entity literals, other calls, `ip(...)`) | refused: providers: calls: arithmetic<br>accepted: providers: calls: an integer literal | `a provider argument must be an attribute path rooted at 'context', 'principal', or 'resource', a string / integer / bool / 'decimal(…)' literal, or a set of those` | `a provider argument must be an attribute path rooted at 'context', 'principal', or 'resource', a string / integer / bool / 'decimal(…)' literal, or a set of those` | match |
 | providers-065 | `dogwood-language/src/cedarify/to_ast.rs:676` | a bare `action` as an argument gets the general message | refused: providers: calls: the action<br>accepted: providers: calls: a principal attribute | `a provider argument must be an attribute path rooted at 'context', 'principal', or 'resource', a string / integer / bool / 'decimal(…)' literal, or a set of those` | `a provider argument must be an attribute path rooted at 'context', 'principal', or 'resource', a string / integer / bool / 'decimal(…)' literal, or a set of those` | fixed: wrong reason: both refused, but we gave the attribute-access message of to_ast.rs:636 for a bare `action`. The reference gives that one only for `action.x` (case `an action attribute`). |
-| providers-066 | `dogwood-language/src/cedarify/to_ast.rs:643` | `decimal("...")` whose text Cedar would not accept as a decimal is passed on as written | accepted: providers: calls: a decimal whose text Cedar does not accept |  |  | by design: docs/providers.md difference 5: we refuse it at load (`... is not a decimal Cedar accepts ...`, src/providers.ts toArg); the reference hands the text to the script, and its specification says the argument is absent. More accept cases: `a decimal with five fraction digits`, `a decimal without a fraction`. |
+| providers-066 | `dogwood-language/src/cedarify/to_ast.rs:643` | `decimal("...")` whose text Cedar would not accept as a decimal is passed on as written | accepted: providers: calls: a decimal whose text Cedar does not accept |  |  | by design: docs/providers.md difference 4: we refuse it at load (`... is not a decimal Cedar accepts ...`, src/providers.ts toArg); the reference hands the text to the script, and its specification says the argument is absent. More accept cases: `a decimal with five fraction digits`, `a decimal without a fraction`. |
 | providers-067 | `dogwood-syntax/src/grammar.pest:416` | a provider name whose first segment is `if`, `principal`, `action`, `resource` or `context` (any identifier may be a segment of a name with `::`; only `true` and `false` cannot come first) | refused: providers: calls: a provider in a namespace named true<br>accepted: providers: calls: a provider in a namespace named if | `unexpected token '::'` | `expected '}', found '::' at offset 63` | fixed: refused the accept case: the parser read `if` as the conditional and the four variables as variables before looking for `::` (fixed in the parser). Also cases `a provider in a namespace named principal`, `a provider in a namespace named context`. Probed and the same on both sides: every other keyword as a first segment (then, else, in, is, like, has, permit, forbid, when, unless, temporal, guardrails, def, cedar), and every keyword as a last segment. |
 | providers-068 | `dogwood-language/src/parser/mod.rs:1373` | a provider call in the policy scope | refused: providers: calls: in the scope<br>accepted: providers: calls: in unless | `expected an entity reference ('Ns::Type::"id"') or a template slot ('?principal')` | `expected an entity reference ('Ns::Type::"id"') at offset 8` | match |
 | providers-069 | `dogwood-language/src/extension/temporal/grammar.pest:1` | a provider call inside `temporal { ... }` | refused: providers: calls: in a temporal block<br>accepted: providers: calls: in when guardrails | `unexpected token 'P', expected 'within' clause, arithmetic operator, comparison operator` | `expected 'within', found 'P' at offset 77` | match |
@@ -766,7 +763,7 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 
 ## Lowering
 
-| Id | Reference | Meaning | Refused case / accepted neighbour | Reference says | This package says | Status |
+| Id | Reference | Meaning | Refused case / accepted neighbor | Reference says | This package says | Status |
 |---|---|---|---|---|---|---|
 | temporal-types-066 | `dogwood-language/src/api.rs:1277` | an array constant anywhere in a temporal condition, a comparison operand and an aggregation body included (so validate.rs never types an array literal) | refused: temporal-types: unreachable: array compared<br>accepted: temporal-types: comparisons: equal sets | `temporal predicate arguments cannot contain array constants (e.g. 'field: ["a", "b"]'); use scalar values or 'context' field references instead` | `temporal predicate arguments cannot contain arrays` | fixed: we accepted an array as a comparison operand (`x == [1]`, `context.input.nums == [1, 2]`, `[1] == [1]`): arrays were refused in predicate arguments only. Our sentence is the one we had for arguments (`temporal predicate arguments cannot contain arrays`) |
 | lowering-001 | `dogwood-language/src/cedarify/to_ast.rs:153` | a record literal Cedar refuses to build (a repeated key) | accepted: lowering: records and calls: distinct record keys | `invalid record literal: {e}` |  | unreachable: The parser refuses a repeated key first, comparing keys after decoding (parser/mod.rs:2265, "duplicate key `{key}` in record literal"), and Cedar's record builder has no other error. Tried `{a: 1, a: 2}` and `{"a": 1, a: 2}`: both stop in `check-parse`. |
@@ -789,7 +786,7 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 
 ## Cedar type checking
 
-| Id | Reference | Meaning | Refused case / accepted neighbour | Reference says | This package says | Status |
+| Id | Reference | Meaning | Refused case / accepted neighbor | Reference says | This package says | Status |
 |---|---|---|---|---|---|---|
 | lowering-032 | `dogwood-language/src/validate.rs:76` | a rule reads the context attribute `providers`, with or without leaves (text from cedarify/to_ast.rs:248, test in api.rs:2325) | refused: lowering: context reads: reserved providers attribute<br>accepted: lowering: context reads: providers attribute below the top level | `cedar: for policy 'policy_0', attribute 'providers' in context for Action::"a" not found` | `for policy 'policy_0', the rule reads the request context attribute 'providers', a name reserved for the value of a temporal or provider leaf` | match |
 | lowering-033 | `dogwood-language/src/api.rs:2329` | a rule reads a context attribute shaped like a hoisted temporal name, `…__temporal_<digits>` | refused: lowering: context reads: reserved temporal attribute<br>accepted: lowering: context reads: temporal-like attribute without an ordinal | `cedar: for policy 'policy_0', policy is impossible: the policy expression evaluates to false for all valid requests` | `for policy 'policy_0', the rule reads the request context attribute 'a__temporal_0', a name reserved for the value of a temporal or provider leaf` | match |
@@ -836,7 +833,7 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 
 ## Limits
 
-| Id | Reference | Meaning | Refused case / accepted neighbour | Reference says | This package says | Status |
+| Id | Reference | Meaning | Refused case / accepted neighbor | Reference says | This package says | Status |
 |---|---|---|---|---|---|---|
 | syntax-119 | `dogwood-syntax/src/lib.rs:264` | before parsing, the source is scanned: open `(`, `[`, `{` and each `if` keyword not yet closed by a bracket may number at most 31 at once (strings and comments are skipped; an `if` counts even as an attribute name) | refused: syntax: limits: 32 nested parentheses<br>accepted: syntax: limits: 31 nested parentheses | `nesting exceeds the maximum depth of 32` | `nesting exceeds the maximum depth of 32 at offset 75` | fixed (limit 32): nothing bounded nesting before: the same scan now runs over the source before it is lexed (src/limits.ts `nestingViolation`, a port of `nesting_scan`) |
 | syntax-120 | `dogwood-language/src/parser/mod.rs:83` | the built tree of one condition body, scope operand or `def cedar` body may be at most 32 levels deep, flat chains included (`a && b && ...` nests to the left; each `.field`, `!` and `-` is a level) | refused: syntax: limits: 33 conjuncts<br>accepted: syntax: limits: 32 conjuncts | `expression nested deeper than the limit of 32` | `expression nested deeper than the limit of 32` | fixed (limit 32): nothing bounded the tree before: each condition body, scope operand and `def cedar` body is now measured as the reference measures its own tree (src/limits.ts `treeDepth`, after `tree_measure`: a `has` path counts as the tests it lowers to, a folded extension literal as a call over a string) |
@@ -872,7 +869,7 @@ On 33 of the 4167 hand-written cases this package gives another verdict than the
 | providers-132 | `dogwood-language/src/extension/provider/declarations.rs:142` | providers.json: a value nothing reads (an unknown member) is skipped without recursion and may be nested to any depth | accepted: providers: limits: an unknown key nested 2000 deep |  |  | fixed: refused: the same 64 limit applied to every value. The reader no longer recurses and a value nothing reads may be nested to any depth (`an unknown key nested 64 deep`, 127 and 2000 load). Declarations given as a JS object (no counterpart in the reference) are limited to 127 levels whether read or not, because an object can contain itself. |
 | providers-133 | `dogwood-syntax/src/lib.rs:264` | a set argument nested more than 30 deep in `when { P::F([...]) == "x" }` passes the parser's nesting limit of 32 | refused: providers: limits: a set argument nested 31 deep<br>accepted: providers: limits: a set argument nested 30 deep | `nesting exceeds the maximum depth of 32` | `nesting exceeds the maximum depth of 32 at offset 94` | fixed (limit 32): the whole-file scan of syntax-119 |
 | providers-134 | `dogwood-language/src/parser/mod.rs:84` | a chain of more than 28 provider methods in `when { P::F(x).m()... == "x" }` passes the expression nesting limit of 32 | refused: providers: limits: a chain of 29 methods<br>accepted: providers: limits: a chain of 28 methods | `expression nested deeper than the limit of 32` | `expression nested deeper than the limit of 32` | fixed (limit 32): the tree measure of syntax-120: each output method is a level over the call |
-| providers-135 | `dogwood-language/src/extension/provider/eval.rs:37` | run-time bounds of the Rhai sandbox: 1,000,000 operations, 64 call levels, strings of 65,536 bytes, arrays and maps of 4,096 entries, an HTTP response of 1 MiB (eval.rs:37-50, :211) |  | `provider '{key}': {Rhai error}` |  | by design: Not load-time: they bound a script while it runs. docs/providers.md differences 1 and 10: we run TypeScript functions under a time budget and bound the output (64 KiB strings in UTF-16 units, 4,096 entries, depth 32, src/providers.ts MAX_STRING / MAX_ITEMS / MAX_DEPTH). Nothing bounds the number of providers, methods, arguments or calls at load on either side (`a call with 300 arguments` loads). |
+| providers-135 | `dogwood-language/src/extension/provider/eval.rs:37` | run-time bounds of the Rhai sandbox: 1,000,000 operations, 64 call levels, strings of 65,536 bytes, arrays and maps of 4,096 entries, an HTTP response of 1 MiB (eval.rs:37-50, :211) |  | `provider '{key}': {Rhai error}` |  | by design: Not load-time: they bound a script while it runs. docs/providers.md differences 1 and 9: we run TypeScript functions under a time budget and bound the output (64 KiB strings in UTF-16 units, 4,096 entries, depth 32, src/providers.ts MAX_STRING / MAX_ITEMS / MAX_DEPTH). Nothing bounds the number of providers, methods, arguments or calls at load on either side (`a call with 300 arguments` loads). |
 | lowering-077 | `dogwood-language/src/api.rs:1311` | the body of one `when`/`unless` clause has more nodes than the node budget (`DEFAULT_MAX_NODES`, dogwood-syntax/src/lib.rs:195) | refused: lowering: limits: clause of 1,000,001 nodes<br>accepted: lowering: limits: clause of 1,000,000 nodes | `lowering exceeds the node budget of 1000000` | `lowering exceeds the node budget of 1000000` | fixed (limit 1000000): refused the accept case: this package had one budget of 100,000 nodes counted over every policy of the set, and said "macro expansion is too large". It now counts each clause body against 1,000,000 as the reference does (src/macros.ts, after expansion) and has no total. |
 | lowering-078 | `dogwood-language/src/api.rs:1311` | no budget spans the clauses or the policies of a set: many small policies load | accepted: lowering: limits: 30,000 small policies |  |  | fixed: refused the accept case: 30,000 policies of 5 nodes each pass the reference and exceeded this package's set-wide budget of 100,000, which is gone. |
 | lowering-083 | `dogwood-language/src/identity.rs:50` | a stable policy id longer than `MAX_POLICY_ID_LEN` | accepted: lowering: annotations and ids: @id of 200 characters | `a policy id must be at most {MAX_POLICY_ID_LEN} characters (this one has {n})` |  | unreachable (limit 128): API only: stable ids come from `IdSource::Annotation` or `IdSource::Explicit` (`ParsedPolicySet::with_ids`) and a distincter from `Distincter::try_from`; nothing in dogwood-ops or dogwood-cli calls either (grep for `with_ids`, `IdSource`, `Distincter` finds no use), so the CLI always lowers with positional ids `policy_<k>`. Tried an `@id` of 200 characters: accepted. |

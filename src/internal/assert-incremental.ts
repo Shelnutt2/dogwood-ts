@@ -1,6 +1,6 @@
 /**
  * Test-only switch: decide every request twice, from the index and by
- * rescanning, and deny, loudly, when the two differ (docs/incremental.md,
+ * rescanning, and deny, loudly, when the two differ (docs/testing.md,
  * "Testing"). The tests turn it on by loading `test/assert-incremental.ts`
  * before anything else (`node --import`); nothing in the engine reads the
  * environment.

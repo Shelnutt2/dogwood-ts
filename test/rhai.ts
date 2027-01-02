@@ -12,7 +12,7 @@
  * cannot quietly run differently. `RhaiError` is the script failing the way
  * it would under the reference (which denies the request).
  *
- * See docs/providers.md for what running the corpus through this proves.
+ * See docs/testing.md for what running the corpus through this proves.
  */
 
 /** The script failed, as it would in Rhai: the provider fails. */
