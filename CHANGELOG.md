@@ -229,6 +229,12 @@ review (`docs/security-review.md`). Each changes what is decided for some
 input; none changes a verdict of the reference corpora under the reference's
 own behaviour (`onHistoryGap: 'report'`).
 
+- **A gap the engine holds itself does not clear too early** (G-48; a wrong
+  allow). For a store that has no `openGap`, or whose `openGap` threw, the gap
+  was dated by the next event on the key even when that was stamped before the
+  lost one, and could clear while the lost event was still inside a window. It
+  is now dated as `MemoryStore` dates it.
+- `acknowledgeGaps({ cause: '' })` is refused: it cleared every gap.
 - **An event schema with many partition pins loads in linear time.** Every
   pin was compared with every other: 32,768 pins took 16 seconds to load with
   a temporal rule, and take under one.

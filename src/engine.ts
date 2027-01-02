@@ -602,7 +602,7 @@ export class Engine {
         outcome.gap = openGap.call(this.store, gap.key, gap.cause, gap.at, this.retention);
       } catch (e) {
         // The store cannot keep the gap, so this engine does: the loss denies here all the same.
-        outcome.gapError = { key: this.held.open(gap.key, gap.cause).key, cause: gap.cause, error: messageOf(e), held: true };
+        outcome.gapError = { key: this.held.open(gap.key, gap.cause, gap.at).key, cause: gap.cause, error: messageOf(e), held: true };
       }
       const opened = own(outcome, 'gap');
       if ((opened && own(opened, 'storeWide') === true) || own(outcome, 'gapError')?.key === STORE_WIDE) {

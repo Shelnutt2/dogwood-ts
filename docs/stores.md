@@ -189,9 +189,10 @@ its key, whatever the store is.
   and clear what the engine holds, after what the store holds. Such a gap
   differs from a stored one in three ways. It has no date until the next
   event is recorded on its key (the engine does not know the key's clock in
-  your store, so it does not trust the lost event's own timestamp), and is
-  dated by that event, or by `engine.prune(now)`; from its date it clears as
-  any gap does. It is that engine's alone: another engine on the same store
+  your store, so the lost event's own timestamp alone does not date it), and is
+  dated by that event, or by `engine.prune(now)`, no earlier than the lost
+  event claimed to be, as an undated gap in `MemoryStore` is; from its date it
+  clears as any gap does. It is that engine's alone: another engine on the same store
   is not denying on its account, and it is gone when the process ends. And
   the engine remembers at most 10,000 keys this way: a loss beyond that
   becomes a store-wide gap, which denies every
