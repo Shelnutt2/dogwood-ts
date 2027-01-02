@@ -27,6 +27,7 @@ import { checkShape, recordShape, type ShapeBaseline } from './lib/shape.ts';
 import type { RunFile, ScenarioResult } from './lib/types.ts';
 
 const args = process.argv.slice(2);
+const OPTIONS = ['--shape', '--record-shape', '--tolerance', '--allow-verdict-changes'];
 const toleranceAt = args.indexOf('--tolerance');
 const toleranceGiven = toleranceAt >= 0 ? Number(args[toleranceAt + 1]) : undefined;
 const files = args.filter((a, i) => !a.startsWith('--') && (toleranceAt < 0 || i !== toleranceAt + 1));
@@ -37,6 +38,18 @@ const usage = (): never => {
     + '       node bench/compare.ts --record-shape <baseline.json> <run.json> [<run.json> ...] [--tolerance <factor>]');
   process.exit(2);
 };
+if (args.includes('--help') || args.includes('-h')) {
+  console.log('usage: node bench/compare.ts <before.json> <after.json> [--allow-verdict-changes]\n'
+    + '       node bench/compare.ts --shape <baseline.json> <run.json>\n'
+    + '       node bench/compare.ts --record-shape <baseline.json> <run.json> [<run.json> ...] [--tolerance <factor>]');
+  process.exit(0);
+}
+// An option this does not know is refused, not ignored.
+const unknown = args.find((a) => a.startsWith('-') && !OPTIONS.includes(a));
+if (unknown !== undefined) {
+  console.error(`bench/compare.ts: unknown option ${unknown}`);
+  usage();
+}
 if (shape || record ? files.length < 2 || (shape && files.length !== 2) : files.length !== 2) usage();
 const load = (path: string): RunFile => {
   try {

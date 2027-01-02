@@ -224,6 +224,24 @@ indexes weigh shows against the rescanning runs, which keep none: 2,258 bytes
 per event at 1,000,000 events against 2,344 here. One million events are
 2,249 MB of heap and a peak resident size of 2,486 MB.
 
+**An independent run.** The orchestrator ran two of these rows again, not on
+this page's run but on the merged tree (this suite on main at `6298498`), on
+the same machine at a load average of about 8, with
+`node --expose-gc bench/run.ts --only history-mixed-1M,history-mixed-100k`:
+
+| Scenario | Run | Indexed p50 ms | Indexed p99 ms | Indexed max ms | Rescan p50 ms | Heap B/event |
+| --- | --- | --- | --- | --- | --- | --- |
+| history-mixed-100k | this page | 0.056 | 0.185 | 2.509 | 139.3 | 2,337 |
+| history-mixed-100k | the orchestrator's | 0.055 | 0.153 | | 152.8 | |
+| history-mixed-1M | this page | 0.078 | 0.242 | 28.76 | 582.0 (5 decisions) | 2,344 |
+| history-mixed-1M | the orchestrator's | 0.105 | 0.480 | 39.2 | 245.4 (5 decisions) | 2,344 |
+
+The empty cells were not reported. The indexed figures of the two runs agree
+within the factor of two that a single latency here is good to; both made
+2,000 indexed decisions at 1,000,000 events. The rescanning figure at
+1,000,000 events rests on five decisions in each run and differs by more
+than that factor.
+
 ## 2. Policy set size
 
 `node --expose-gc bench/run.ts --only rules-,probe-rule-limit`
@@ -985,6 +1003,12 @@ larger failure counts at once. The job pins Node 24.24.0, which is not
 installed on the machine these figures come from: the check was run there on
 Node 22.19 and 26.15 only.
 
+**The first run on GitHub's runner**, as the orchestrator reported it from
+pull request #22: the `bench` job passed on its first attempt in 1 min 36 s
+on Node 24.24.0, and the toolchain digests matched. Its ratios were 0.77x to
+1.02x for the six size checks, 6.44x for the aggregation-heavy one and 9.05x
+for the load check, against limits of 2.98x to 4.05x, 35.1x and 31x.
+
 **Recording the baseline again**, after a change that is meant to alter a
 ratio:
 
@@ -996,7 +1020,9 @@ It prints each ratio's median with the lowest and highest seen.
 ## What was not measured
 
 - **An idle machine.** Every figure was taken with other work running.
-- **GitHub's runners and Node 24.** The shape check has not run there yet.
+- **GitHub's runners and Node 24, more than once.** The shape check has run
+  there one time (above); the baseline it compares with was recorded on this
+  machine.
 - **A durable or remote Postgres**, and any PostgreSQL but 16.13. The Postgres
   figures leave out the commit's wait for the disk and every network round
   trip.

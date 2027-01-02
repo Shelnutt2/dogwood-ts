@@ -12,7 +12,19 @@ export const fmt = (n: number | undefined, digits = 3): string => {
   return n.toFixed(digits);
 };
 const int = (n: number | undefined) => (n === undefined ? '' : Math.round(n).toLocaleString('en-US'));
-const cell = (v: string | number) => String(v).replace(/\|/g, '\\|').replace(/\n/g, ' ');
+/**
+ * One table cell of GitHub-flavoured Markdown, in one pass over its characters.
+ * The only character a cell cannot hold as written is `|`, which the table
+ * parser reads back from `\|`; a line break would end the row, so it becomes a
+ * space. A backslash stays as it is: the cells are figures, names and code
+ * spans, where a backslash is literal and doubling it would change what the
+ * reader sees.
+ */
+const cell = (v: string | number): string => {
+  let out = '';
+  for (const ch of String(v)) out += ch === '|' ? '\\|' : ch === '\n' ? ' ' : ch;
+  return out;
+};
 
 export function table(columns: string[], rows: (string | number)[][]): string {
   const head = `| ${columns.map(cell).join(' | ')} |`;

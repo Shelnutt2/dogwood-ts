@@ -17,16 +17,19 @@
  *   DOGWOOD_CLI=/path/to/dogwood            (or DOGWOOD_REPO=/path/to/dogwood, using target/release/dogwood)
  *   DOGWOOD_WASM_DIR=/path/to/node_modules/@aws/dogwood-wasm
  *   BENCH_SCRATCH=/path/for/generated/traces  (default: the system temp directory)
+ *
+ * The policies and traces the CLI reads are written to a directory of this run
+ * alone and removed afterwards (lib/scratch.ts).
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import os from 'node:os';
 import { join } from 'node:path';
 import type { Event, Value } from '../../src/index.ts';
 import { buildEngine, engineOptions, sources } from './driver.ts';
 import { REPO_ROOT } from './machine.ts';
 import { baseResult } from './measure.ts';
+import { removeScratch, scratchDir, writePrivate } from './scratch.ts';
 import { median, summarize } from './stats.ts';
 import type { ReferenceScenario, Reporter, ScenarioResult, Table } from './types.ts';
 import { DEFAULT_SPEC, historyEvent, requestEvent, toTraceLine, type WorkloadSpec } from './workload.ts';
@@ -34,11 +37,6 @@ import { DEFAULT_SPEC, historyEvent, requestEvent, toTraceLine, type WorkloadSpe
 const now = () => performance.now();
 const round = (n: number, digits = 2) => (Number.isFinite(n) ? Number(n.toFixed(digits)) : n);
 const RAISED = { historyLimit: 'raised', stepBudget: 'default' } as const;
-const scratch = () => {
-  const dir = join(process.env['BENCH_SCRATCH'] ?? join(os.tmpdir(), 'dogwood-ts-bench'), 'reference');
-  mkdirSync(dir, { recursive: true });
-  return dir;
-};
 
 // ---------------------------------------------------------------- reference CLI
 
@@ -49,10 +47,25 @@ export function cliPath(): string | undefined {
   return repo ? join(repo, 'target', 'release', 'dogwood') : undefined;
 }
 
-export function spawnTimed(cmd: string, args: string[]): { ms: number; stdout: string; ok: boolean; stderr: string } {
+/** `started` is false when the program could not be run at all: no such file, or not one this user may execute. */
+export function spawnTimed(cmd: string, args: string[]): { ms: number; stdout: string; ok: boolean; stderr: string; started: boolean } {
   const t = now();
   const r = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'pipe'] });
-  return { ms: now() - t, stdout: r.stdout ?? '', ok: r.status === 0, stderr: (r.stderr ?? '').slice(0, 300) };
+  const code = (r.error as { code?: unknown } | undefined)?.code;
+  return { ms: now() - t, stdout: r.stdout ?? '', ok: r.status === 0, stderr: (r.stderr ?? '').slice(0, 300), started: code !== 'ENOENT' && code !== 'EACCES' && code !== 'ENOTDIR' };
+}
+
+/**
+ * The reference CLI, found by running it: its path and what it says its
+ * version is, or `missing` with the path that was tried (none when nothing is
+ * configured). Whether the file exists is not asked first; it is run, and a
+ * binary that is not there is the error of that one call.
+ */
+export function referenceCli(): { path: string; version: string } | { missing: string | undefined } {
+  const path = cliPath();
+  if (!path) return { missing: undefined };
+  const r = spawnTimed(path, ['--version']);
+  return r.started ? { path, version: r.stdout.trim() } : { missing: path };
 }
 
 /** Verdict lines with whitespace collapsed and rule indexes sorted: the reference lists determining rules in no fixed order. */
@@ -62,18 +75,28 @@ const verdictLines = (stdout: string) => stdout.split('\n').map((l) => l.replace
 function runCli(sc: ReferenceScenario, io: Reporter): ScenarioResult {
   const started = now();
   const res = baseResult(sc, { target: 'cli', quick: sc.quick });
-  const cli = cliPath();
-  if (!cli || !existsSync(cli)) {
+  const found = referenceCli();
+  if ('missing' in found) {
     res.status = 'skipped';
-    res.notes.push(`the reference CLI was not found${cli ? ` at ${cli}` : ''}: set DOGWOOD_CLI to a built \`dogwood\` binary, or DOGWOOD_REPO to a checkout with target/release/dogwood`);
+    res.notes.push(`the reference CLI was not found${found.missing ? ` at ${found.missing}` : ''}: set DOGWOOD_CLI to a built \`dogwood\` binary, or DOGWOOD_REPO to a checkout with target/release/dogwood`);
     return res;
   }
-  const version = spawnTimed(cli, ['--version']).stdout.trim();
+  const { path: cli, version } = found;
   res.params['reference'] = version;
+  const dir = scratchDir('reference');
+  try {
+    replayThroughCli(sc, io, res, cli, version, dir);
+  } finally {
+    removeScratch(dir);
+  }
+  res.wallMs = Math.round(now() - started);
+  return res;
+}
+
+function replayThroughCli(sc: ReferenceScenario, io: Reporter, res: ScenarioResult, cli: string, version: string, dir: string): void {
   const spec: WorkloadSpec = { ...DEFAULT_SPEC };
   const src = sources(spec);
-  const dir = scratch();
-  const file = (name: string, text: string) => { const p = join(dir, name); writeFileSync(p, text); return p; };
+  const file = (name: string, text: string) => writePrivate(dir, name, text);
   const policy = file('policy.dw', src.policies), schema = file('schema.cedarschema', src.schema), events = file('events.dwschema', src.eventSchema);
   const replayTs = join(REPO_ROOT, 'bench', 'replay-cli.ts');
   const sizes: [n: number, d: number][] = sc.quick ? [[100, 200], [1000, 200]] : [[100, 200], [1000, 200], [10_000, 100], [100_000, 20]];
@@ -126,8 +149,6 @@ function runCli(sc: ReferenceScenario, io: Reporter): ScenarioResult {
     '"per added decision" is (time with D requests - time with 1 request) / (D - 1): start-up and history loading cancel, run-to-run noise does not',
     mismatches ? `${mismatches} verdict line(s) differed from the reference` : 'every verdict line, including the determining rules, matched the reference',
   );
-  res.wallMs = Math.round(now() - started);
-  return res;
 }
 
 // ---------------------------------------------------------------- wasm live authorizer
@@ -162,12 +183,22 @@ function runWasm(sc: ReferenceScenario, io: Reporter): ScenarioResult {
   const started = now();
   const res = baseResult(sc, { target: 'wasm', quick: sc.quick });
   const dir = process.env['DOGWOOD_WASM_DIR'];
-  if (!dir || !existsSync(join(dir, 'package.json'))) {
+  // One read: the package is there if its package.json can be read, and nothing is checked first and used after.
+  let manifest: string | undefined;
+  if (dir) {
+    try {
+      manifest = readFileSync(join(dir, 'package.json'), 'utf8');
+    } catch (e) {
+      const code = (e as { code?: unknown } | null)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw e;
+    }
+  }
+  if (!dir || manifest === undefined) {
     res.status = 'skipped';
     res.notes.push('the wasm build was not found: install @aws/dogwood-wasm somewhere outside this repository and set DOGWOOD_WASM_DIR to its package directory');
     return res;
   }
-  const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { name: string; version: string; license?: string };
+  const pkg = JSON.parse(manifest) as { name: string; version: string; license?: string };
   res.params['reference'] = `${pkg.name}@${pkg.version} (${pkg.license ?? 'no licence field'})`;
   const wasm = createRequire(import.meta.url)(dir) as WasmModule;
   // The reference's default event schema, pinned to the caller: the only shape its live authorizer can be fed in full.

@@ -3,14 +3,12 @@
  * the engine does with it, and reports a table. They measure; they do not
  * assert. The scaling-shape check (`compare.ts --shape`) is where thresholds live.
  */
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
-import { join } from 'node:path';
 import { DEFAULT_EVENT_SCHEMA, DogwoodError, long, parseTraceLine, type Event, type Options, type Value } from '../../src/index.ts';
 import { UNLIMITED_PER_KEY, buildEngine, type Driver } from './driver.ts';
 import { baseResult } from './measure.ts';
 import { Rng } from './prng.ts';
-import { cliPath, spawnTimed } from './reference.ts';
+import { referenceCli, spawnTimed } from './reference.ts';
+import { removeScratch, scratchDir, writePrivate } from './scratch.ts';
 import { growthExponent, median, summarize } from './stats.ts';
 import type { ProbeScenario, Reporter, ScenarioResult, Table } from './types.ts';
 import { DEFAULT_SPEC, T0, cedarSchema, eventSchema, historyEvent, makeEvent, policies, record, requestEvent, toTraceLine, type WorkloadSpec } from './workload.ts';
@@ -148,10 +146,9 @@ function ruleLimit(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
       principal: { type: 'App::User', id: 'u' }, resource: { type: 'App::Doc', id: 'd' },
     };
   };
-  const cli = cliPath();
-  const haveCli = cli !== undefined && existsSync(cli);
-  if (!haveCli) res.notes.push('the reference validator was not asked: set DOGWOOD_CLI or DOGWOOD_REPO (see lib/reference.ts)');
-  const dir = join(process.env['BENCH_SCRATCH'] ?? join(os.tmpdir(), 'dogwood-ts-bench'), 'rule-limit');
+  const found = referenceCli();
+  const cli = 'missing' in found ? undefined : found.path;
+  if (cli === undefined) res.notes.push('the reference validator was not asked: set DOGWOOD_CLI or DOGWOOD_REPO (see lib/reference.ts)');
   const table: Table = {
     title: 'Five rule shapes over 50 actions (200 rules an action at 10,000); 2,000 events on the key',
     columns: ['rules', 'event schema', 'this validator', 'load ms (min of 3)', 'reference `dogwood validate`', 'plan', 'indexed p50 ms', 'indexed p99 ms', 'rescan p50 ms', 'rescan p99 ms', 'indexed: allow / deny / error'], rows: [],
@@ -173,12 +170,15 @@ function ruleLimit(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
     }
     const loadMs = round(Math.min(...loads), 1);
     let reference = 'not asked';
-    if (haveCli) {
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, 'p.dogwood'), policies);
-      writeFileSync(join(dir, 's.cedarschema'), schema);
-      writeFileSync(join(dir, 'e.dwschema'), unpinned);
-      const r = spawnTimed(cli, ['validate', '--policy-schema', join(dir, 's.cedarschema'), ...(pinned ? [] : ['--event-schema', join(dir, 'e.dwschema')]), join(dir, 'p.dogwood')]);
+    if (cli !== undefined) {
+      const dir = scratchDir('rule-limit');
+      const p = writePrivate(dir, 'p.dogwood', policies), s = writePrivate(dir, 's.cedarschema', schema), e = writePrivate(dir, 'e.dwschema', unpinned);
+      let r: ReturnType<typeof spawnTimed>;
+      try {
+        r = spawnTimed(cli, ['validate', '--policy-schema', s, ...(pinned ? [] : ['--event-schema', e]), p]);
+      } finally {
+        removeScratch(dir);
+      }
       const said = `${r.stdout}\n${r.stderr}`.split('\n').map((l) => l.replace(/[^\x20-\x7e]/g, ' ').replace(/\s+/g, ' ').trim()).filter(Boolean);
       reference = r.ok ? `accepted (${Math.round(r.ms)} ms, whole process)` : `refused: ${(said.find((l) => /budget|exceed/i.test(l)) ?? said[0] ?? 'no message').slice(0, 160)}`;
       if (r.ok === (refused !== undefined)) res.notes.push(`VALIDATORS DISAGREE at ${n} rules, ${pinned ? 'default event schema' : 'no pin'}: this one ${refused === undefined ? 'accepted' : 'refused'}, the reference ${r.ok ? 'accepted' : 'refused'}`);

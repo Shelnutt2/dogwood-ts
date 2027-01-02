@@ -10,18 +10,22 @@
  * decides with the default step budget and with the budget lifted, and, when
  * the reference CLI is available (DOGWOOD_CLI, or DOGWOOD_REPO with
  * target/release/dogwood built), what `dogwood replay` decides on the same
- * files. The files are left in BENCH_SCRATCH (or the system temp directory).
+ * files. Those files are written to a directory of this run alone, under
+ * BENCH_SCRATCH or the system temp directory, and removed when it ends
+ * (lib/scratch.ts).
  */
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
-import { join } from 'node:path';
 import { Engine, long, type Event } from '../src/index.ts';
 import { unlimitedHistory } from './lib/driver.ts';
+import { referenceCli, spawnTimed } from './lib/reference.ts';
+import { newRunDir, writePrivate } from './lib/scratch.ts';
 import { DEFAULT_SPEC, T0, cedarSchema, eventSchema, makeEvent, record, toTraceLine } from './lib/workload.ts';
 
+if (process.argv[2] === '--help' || process.argv[2] === '-h') {
+  console.log('usage: node bench/budget-cliff.ts [logins]');
+  process.exit(0);
+}
 const logins = Number(process.argv[2] ?? 4000);
-if (!Number.isInteger(logins) || logins < 1) {
+if (process.argv.length > 3 || !Number.isInteger(logins) || logins < 1) {
   console.error('usage: node bench/budget-cliff.ts [logins]');
   process.exit(2);
 }
@@ -49,18 +53,15 @@ for (const [label, stepBudget] of [['default step budget', undefined], ['step bu
   console.log(`dogwood-ts, ${label}: ${verdict}, ${ms.toFixed(1)} ms`);
 }
 
-const dir = join(process.env['BENCH_SCRATCH'] ?? join(os.tmpdir(), 'dogwood-ts-bench'), 'budget-cliff');
-mkdirSync(dir, { recursive: true });
-const file = (name: string, text: string) => { const p = join(dir, name); writeFileSync(p, text); return p; };
-const args = ['replay', file('policies.dw', policies), '--policy-schema', file('schema.cedarschema', schema),
-  '--event-schema', file('events.dwschema', eventSchemaText), '--trace', file('trace.log', events.map(toTraceLine).join('\n') + '\n')];
-const cli = process.env['DOGWOOD_CLI'] ?? (process.env['DOGWOOD_REPO'] ? join(process.env['DOGWOOD_REPO'], 'target', 'release', 'dogwood') : undefined);
-if (!cli || !existsSync(cli)) {
-  console.log(`reference: not run (set DOGWOOD_CLI or DOGWOOD_REPO); files are in ${dir}`);
+const found = referenceCli();
+if ('missing' in found) {
+  console.log(`reference: not run (${found.missing ? `no \`dogwood\` binary at ${found.missing}` : 'set DOGWOOD_CLI or DOGWOOD_REPO'})`);
 } else {
-  const start = performance.now();
-  const r = spawnSync(cli, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  const ms = performance.now() - start;
-  const out = (r.status === 0 ? r.stdout : r.stderr).trim().replace(/\s+/g, ' ');
-  console.log(`reference (${cli}): ${out}, whole trace in ${ms.toFixed(0)} ms`);
+  // Removed when this process ends, however it ends.
+  const dir = newRunDir();
+  const file = (name: string, text: string) => writePrivate(dir, name, text);
+  const r = spawnTimed(found.path, ['replay', file('policies.dw', policies), '--policy-schema', file('schema.cedarschema', schema),
+    '--event-schema', file('events.dwschema', eventSchemaText), '--trace', file('trace.log', events.map(toTraceLine).join('\n') + '\n')]);
+  const out = (r.ok ? r.stdout : r.stderr).trim().replace(/\s+/g, ' ');
+  console.log(`reference (${found.path}): ${out}, whole trace in ${r.ms.toFixed(0)} ms`);
 }

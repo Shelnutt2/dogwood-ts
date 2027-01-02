@@ -18,16 +18,26 @@ import { rescanRuleSets } from './lib/probes.ts';
 import { median } from './lib/stats.ts';
 import { DEFAULT_SPEC, cedarSchema, eventSchema, historyEvent, requestEvent, type WorkloadSpec } from './lib/workload.ts';
 
+const USAGE = 'usage: node bench/rescan-ab.ts [--events N] [--windows short|mixed|long] <src dir> [<src dir> ...]';
 const args = process.argv.slice(2);
+if (args.includes('--help') || args.includes('-h')) { console.log(USAGE); process.exit(0); }
+const refuse: (why: string) => never = (why) => {
+  console.error(`bench/rescan-ab.ts: ${why}\n${USAGE}`);
+  process.exit(2);
+};
 const option = (name: string, fallback: string): string => {
   const at = args.indexOf(name);
-  return at < 0 ? fallback : args.splice(at, 2)[1] ?? fallback;
+  if (at < 0) return fallback;
+  const [, value] = args.splice(at, 2);
+  return value ?? refuse(`${name} needs a value`);
 };
 const events = Number(option('--events', '100000'));
 const windows = option('--windows', 'short');
-if (windows !== 'short' && windows !== 'mixed' && windows !== 'long') throw new Error(`--windows ${windows}: short, mixed or long`);
-if (!Number.isInteger(events) || events < 1) throw new Error('--events takes a positive whole number');
-if (args.length < 1) throw new Error('usage: node bench/rescan-ab.ts [--events N] [--windows short|mixed|long] <src dir> [<src dir> ...]');
+if (windows !== 'short' && windows !== 'mixed' && windows !== 'long') refuse(`--windows ${windows}: short, mixed or long`);
+if (!Number.isInteger(events) || events < 1) refuse('--events takes a positive whole number');
+const unknown = args.find((a) => a.startsWith('-'));
+if (unknown !== undefined) refuse(`unknown option ${unknown}`);
+if (args.length < 1) refuse('no source tree was named');
 
 const spec: WorkloadSpec = { ...DEFAULT_SPEC, windows };
 const BIG = Number.MAX_SAFE_INTEGER;
