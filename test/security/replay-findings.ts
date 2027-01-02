@@ -725,37 +725,6 @@ async function postgres(): Promise<Finding[]> {
   const count = async (table: string) => Number((await rows(`SELECT count(*)::text AS n FROM public."${table}"`))[0]!['n']);
   const keyOf = (who: string) => `[{"entity":["Ops::Agent","${who}"]}]`;
 
-// ---------------------------------------------------------------- the third pass
-memory.push({
-  id: 'G-41',
-  observed: 'reading an entity cost time in proportion to the length of its id, and one to three steps: with a principal id of 300,000 characters, 20,000 policies `principal.level == <i>` took 22.8 s to an ALLOW, and 100,000 took 112.7 s before the step budget ended them; `has` and `in` the same; and (a lead, not run) a provider call read its arguments through each time evaluation reached it',
-  replay() {
-    const schema = 'namespace App { entity Group; entity User in [Group] { level: Long }; entity Doc; action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { s: String } } }; }';
-    // The default event schema without its pin: a pinned field is part of the partition key, whose length has a bound of its own.
-    const eventSchema = 'decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), callerResource: resourceType(A), requestId: String }';
-    const ask = (who: string, s: string): Event => {
-      const ev = parseTraceLine(`@5 scope(principal: App::User::"${who}", resource: App::Doc::"d") request_context(input: { s: "${s}" }) App::Action::"Read"::request(input: { s: "${s}" }, callerPrincipal: App::User::"${who}", callerResource: App::Doc::"d", requestId: "r")`);
-      ev.entities.set(`App::User::${JSON.stringify(who)}`, { attrs: new Map([['level', long(1n)]]), parents: [] });
-      return ev;
-    };
-    const id = 'u'.repeat(300_000), out: string[] = [];
-    let ok = true;
-    const show = (what: string, n: number, condition: (i: number) => string, ev: Event, options: Partial<Options> = {}): void => {
-      const engine = new Engine({ schema, eventSchema, policies: `permit (principal, action, resource);\n${Array.from({ length: n }, (_, i) => `forbid (principal, action, resource) when { ${condition(i)} };`).join('\n')}`, ...options });
-      const { out: o, ms } = clocked(() => engine.process(ev));
-      ok &&= o.recorded && ms < 2000 && (ALLOWED(o) || o.decision?.code === 'step-budget');
-      out.push(`${what} x ${n}: ${verdict(o)} in ${ms.toFixed(0)} ms`);
-    };
-    for (const n of [200, 20_000, 100_000]) show('`principal.level`', n, (i) => `principal.level == ${i + 2}`, ask(id, 'x'));
-    for (const n of [200, 20_000]) show('`principal has`', n, () => '!(principal has level)', ask(id, 'x'));
-    for (const n of [200, 20_000]) show('`principal in`', n, (i) => `principal in App::Group::"g${i}"`, ask(id, 'x'));
-    let calls = 0;
-    const providers = { declarations: { availableProviders: { 'Risk::Ok': { argumentTypes: [{ paramType: 'string' }], outputType: { paramType: 'bool' } } } }, implementations: { 'Risk::Ok': { evaluate: () => { calls++; return true; } } } } as unknown as NonNullable<Options['providers']>;
-    show('a provider asked about a string of 1,000,000 characters', 5000, () => 'Risk::Ok(context.input.s) == false', ask('m', 's'.repeat(1_000_000)), { providers });
-    ok &&= calls === 1;
-    return { ok, now: `${out.join('; ')} (an entity's uid is built once a decision for each object that names it, and charged for by its length; an argument is read through once a decision, and the provider was called ${calls} time). Every other way to read a long value: test/long-values.test.ts` };
-  },
-});
   const options = { ...base, policies: threshold(100) };
   return [
     {

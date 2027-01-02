@@ -309,7 +309,7 @@ times for each event or decision, and is bounded by the limits on one event:
 | Work | Cost in the size of what it reads | Done |
 |---|---|---|
 | Copying the event, checking it against the schemas, comparing its pinned fields with the request | the event | once an event; the checks of the request and its entities, once an evaluation |
-| The partition key | the pinned fields | once an event |
+| The partition key | the pinned fields; a key is at most 4,096 characters (`MAX_KEY_LENGTH`), and an event whose key would be longer is refused | once an event |
 | The policy index: which policies' scopes can match | characters of the principal's and the resource's type and id | one key for each, once an evaluation |
 | The values a temporal condition reads off the request (`requestEnv`) | fields of the context and of the principal and resource; the values are not copied | once an evaluation |
 | A bucket key of a history index | at most 256 characters of each value; an event with a longer one is not in the bucket, and the loop compares it, charged as `==` | once an event for each index; once for each lookup, part of its node |
