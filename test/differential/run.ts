@@ -6,15 +6,21 @@
  *   node test/differential/run.ts --seed 1 --cases 2000 --mode mutate
  *   node test/differential/run.ts --mode corpus                 # the shipped cases, unmutated
  *   node test/differential/run.ts --replay <reproducer dir>
+ *   node test/differential/run.ts --seed 1 --cases 5000 --out <dir>    # reproducers in a directory you name
  *   node test/differential/run.ts --seed 1 --cases 1000 --mode gen --record   # rewrite the recording `npm test` replays
+ *
+ * Case files go in a directory of this run alone, made with mkdtemp (a name nobody can predict,
+ * mode 0700) under --scratch DIR or $DOGWOOD_SCRATCH, or under the system's temporary directory
+ * when neither is given. Reproducers are written beneath it, or in --out DIR; each path is
+ * printed. The run's directory is removed at the end unless a reproducer is in it.
  *
  * See docs/testing.md for what is generated, what is compared, and the
  * documented differences.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { policyText, traceText, writeCase, type Case, type Outcome } from './case.ts';
+import { PRIVATE_FILE, policyText, readIfPresent, traceText, writeCase, type Case, type Outcome } from './case.ts';
 import { compare, type Class, type Comparison } from './compare.ts';
 import { loadCorpus, splitStatements, traceLines } from './corpus.ts';
 import { generateCase } from './gen.ts';
@@ -28,15 +34,16 @@ import { WasmOracle } from './wasm-oracle.ts';
 
 interface Args {
   seed: string; cases: number; mode: 'gen' | 'mutate' | 'mutate-schema' | 'corpus'; oracle: 'cli' | 'wasm' | 'both';
-  jobs: number; timeoutMs: number; strict: boolean; maxRepros: number; replay?: string; scratch: string;
+  jobs: number; timeoutMs: number; strict: boolean; maxRepros: number; replay?: string; scratch?: string; out?: string;
   only?: string; verbose: boolean; minimize: boolean; record: boolean;
 }
 
 function parseArgs(argv: string[]): Args {
   const a: Args = {
     seed: '1', cases: 1000, mode: 'gen', oracle: 'cli', jobs: 6, timeoutMs: 20_000, strict: false, maxRepros: 25,
-    scratch: process.env['DOGWOOD_SCRATCH'] ?? join(tmpdir(), 'dogwood-ts-differential'), verbose: false, minimize: true, record: false,
+    verbose: false, minimize: true, record: false,
   };
+  if (process.env['DOGWOOD_SCRATCH']) a.scratch = process.env['DOGWOOD_SCRATCH'];
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i]!;
     const v = () => { const x = argv[++i]; if (x === undefined) throw new Error(`${k} needs a value`); return x; };
@@ -50,6 +57,7 @@ function parseArgs(argv: string[]): Args {
     else if (k === '--max-repros') a.maxRepros = Number(v());
     else if (k === '--replay') a.replay = v();
     else if (k === '--scratch') a.scratch = v();
+    else if (k === '--out') a.out = v();
     else if (k === '--only') a.only = v();
     else if (k === '--verbose') a.verbose = true;
     else if (k === '--no-minimize') a.minimize = false;
@@ -69,7 +77,7 @@ interface Evaluated { ref: Outcome; ours: Outcome; oursDefault: Outcome; oursStr
 const FAILING: Class[] = ['verdict-disagree', 'accept-reject-disagree', 'ours-crash'];
 
 function readRepro(dir: string): Case {
-  const opt = (f: string) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8') : undefined);
+  const opt = (f: string) => readIfPresent(join(dir, f));
   const eventSchema = opt('event.dwschema'), macros = opt('macros.dw');
   return {
     id: `replay:${dir}`,
@@ -82,10 +90,34 @@ function readRepro(dir: string): Case {
   };
 }
 
+/**
+ * This run's own directory. mkdtemp makes it under a name nobody can predict and with mode 0700, so
+ * no other user of the machine can have put anything where this run writes, or read what it writes.
+ */
+function newRunDir(parent: string | undefined): string {
+  if (parent === undefined) return mkdtempSync(join(tmpdir(), 'dogwood-ts-differential-'));
+  mkdirSync(parent, { recursive: true });
+  return mkdtempSync(join(resolve(parent), 'run-'));
+}
+
+/** Removes what the run no longer needs: each worker's case files, and the directory itself unless a reproducer is in it. */
+function tidy(runDir: string, slots: number): void {
+  for (let slot = 0; slot < slots; slot++) rmSync(join(runDir, `slot-${slot}`), { recursive: true, force: true });
+  for (const dir of [join(runDir, 'repro'), runDir]) {
+    try { rmdirSync(dir); } catch { /* it holds reproducers, or was never made */ }
+  }
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
-  const runDir = join(args.scratch, `run-${process.pid}`);
-  mkdirSync(runDir, { recursive: true });
+  const runDir = newRunDir(args.scratch);
+  // On every way out: the end of the run, an error, and an interrupt (reference.ts exits from its signal handlers).
+  process.once('exit', () => tidy(runDir, args.jobs));
+  await run(args, runDir);
+}
+
+async function run(args: Args, runDir: string): Promise<void> {
+  const reproRoot = args.out !== undefined ? resolve(args.out) : join(runDir, 'repro');
   const pool = new Pool(args.jobs);
   const bin = args.oracle === 'wasm' ? '' : referenceBin();
   const wasm = args.oracle === 'cli' ? null : new WasmOracle({ timeoutMs: args.timeoutMs, scratch: runDir });
@@ -108,13 +140,13 @@ async function main(): Promise<void> {
     });
 
   const writeRepro = (name: string, c: Case, original: Case, e: Evaluated, note: string): string => {
-    const dir = join(runDir, 'repro', name.replace(/[^A-Za-z0-9_.-]+/g, '_'));
+    const dir = join(reproRoot, name.replace(/[^A-Za-z0-9_.-]+/g, '_'));
     writeCase(c, dir);
     writeCase(original, join(dir, 'original'));
-    writeFileSync(join(dir, 'reference.json'), JSON.stringify(e.ref, null, 2));
-    writeFileSync(join(dir, 'ours.json'), JSON.stringify(e.ours, null, 2));
-    writeFileSync(join(dir, 'ours-default-mode.json'), JSON.stringify(e.oursDefault, null, 2));
-    writeFileSync(join(dir, 'ours-every-default.json'), JSON.stringify(e.oursStrict, null, 2));
+    writeFileSync(join(dir, 'reference.json'), JSON.stringify(e.ref, null, 2), PRIVATE_FILE);
+    writeFileSync(join(dir, 'ours.json'), JSON.stringify(e.ours, null, 2), PRIVATE_FILE);
+    writeFileSync(join(dir, 'ours-default-mode.json'), JSON.stringify(e.oursDefault, null, 2), PRIVATE_FILE);
+    writeFileSync(join(dir, 'ours-every-default.json'), JSON.stringify(e.oursStrict, null, 2), PRIVATE_FILE);
     writeFileSync(join(dir, 'README.txt'), [
       `case: ${original.id}`,
       `class: ${e.cmp.class}`,
@@ -123,7 +155,7 @@ async function main(): Promise<void> {
       note,
       `rerun: node test/differential/run.ts --replay ${dir}`,
       '',
-    ].join('\n'));
+    ].join('\n'), PRIVATE_FILE);
     return dir;
   };
 
@@ -161,6 +193,7 @@ async function main(): Promise<void> {
   };
 
   const referenceErrors: string[] = [];
+  const referenceErrorIds: string[] = [];
   // ---- totals
   const counts = new Map<Class, number>();
   const known = new Map<string, number>();
@@ -212,6 +245,7 @@ async function main(): Promise<void> {
     if (e.cmp.class === 'reference-error') {
       // Not a disagreement, but not a comparison either: keep the case and say so.
       referenceErrors.push(`${writeRepro(`reference-error-${c.id}`, c, c, e, 'the reference did not produce a result (not minimized)')}\n      ${e.cmp.detail.slice(0, 300)}`);
+      referenceErrorIds.push(c.id);
     }
     if (FAILING.includes(e.cmp.class)) {
       failures.push({ c, e });
@@ -281,7 +315,9 @@ async function main(): Promise<void> {
   console.log(`  accept-reject-disagree:  ${n('accept-reject-disagree')}`);
   console.log(`  ours-crash:              ${n('ours-crash')}`);
   console.log(`  reference-error:         ${n('reference-error')}`);
+  // Every one is named: a case that was not compared must not pass for one that was.
   for (const r of referenceErrors.slice(0, 20)) console.log(`      ${r}`);
+  if (referenceErrors.length > 20) console.log(`      and ${referenceErrors.length - 20} more, kept beside those: ${referenceErrorIds.slice(20).join(' ')}`);
   console.log(`  generator-invalid:       ${n('generator-invalid')}`);
   console.log(`  known-difference:        ${n('known-difference')}`);
   for (const [k, v] of known) console.log(`      ${v} x ${k}`);

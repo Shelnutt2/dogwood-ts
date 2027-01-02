@@ -3,7 +3,7 @@
  * setup) and, when DOGWOOD_REPO is set, the reference corpora read as data.
  * Nothing from a corpus is ever executed.
  */
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 
 export type Target = 'policy' | 'schema' | 'event-schema' | 'trace';
@@ -96,8 +96,10 @@ const MAX_SEED_CHARS = 20_000;
 
 /** Every file under `root` (sorted, so the order is stable), skipping the huge Cedar corpus directory except a sample. */
 function walk(root: string, out: string[]): void {
-  if (!existsSync(root)) return;
-  const entries = readdirSync(root, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  let entries: Dirent[];
+  try { entries = readdirSync(root, { withFileTypes: true }); }
+  catch (e) { if ((e as { code?: unknown } | null)?.code === 'ENOENT') return; throw e; }
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const sample = root.endsWith('corpus_fuzz');
   let k = 0;
   for (const e of entries) {

@@ -25,7 +25,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import type { Case, Outcome } from './case.ts';
+import { readIfPresent, type Case, type Outcome } from './case.ts';
 import { compare } from './compare.ts';
 import { splitStatements, traceLines } from './corpus.ts';
 import { oursOutcome } from './ours.ts';
@@ -37,7 +37,7 @@ const bin = process.env['DOGWOOD_BIN'] ?? (process.env['DOGWOOD_REPO'] ? join(pr
 const haveReference = Boolean(bin) && existsSync(bin);
 
 export function readCase(dir: string): Case {
-  const opt = (f: string) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8') : undefined);
+  const opt = (f: string) => readIfPresent(join(dir, f));
   const eventSchema = opt('event.dwschema'), macros = opt('macros.dw');
   return {
     id: `known:${dir}`,
@@ -56,9 +56,9 @@ const labels = readdirSync(KNOWN, { withFileTypes: true }).filter((e) => e.isDir
 
 const RECORDING = join(dirname(fileURLToPath(import.meta.url)), '../fixtures/differential-known-reference.json');
 interface Recording { note: string; reference: string; cases: Record<string, { digest: string; outcome: string }> }
-const recording: Recording = existsSync(RECORDING)
-  ? JSON.parse(readFileSync(RECORDING, 'utf8')) as Recording
-  : { note: '', reference: '', cases: {} };
+// Read at once. A recording that is not there yet (before the first UPDATE=1) is an empty one: every case is then unrecorded, and fails.
+const recordedText = readIfPresent(RECORDING);
+const recording: Recording = recordedText === undefined ? { note: '', reference: '', cases: {} } : JSON.parse(recordedText) as Recording;
 const updating = Boolean(process.env['UPDATE']) && haveReference;
 const fresh: Recording['cases'] = {};
 /**

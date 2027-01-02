@@ -1,5 +1,5 @@
 /** One differential test case: everything both implementations are given. */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export interface Case {
@@ -24,15 +24,28 @@ export const traceText = (c: Case): string => c.trace.map((l) => l + '\n').join(
 
 export interface CaseFiles { dir: string; policy: string; schema: string; eventSchema?: string; macros?: string; trace: string }
 
+/**
+ * How the harnesses create a file: for the user who runs them and nobody else. The directory is
+ * the caller's to choose, and a caller with no better place makes one with `mkdtempSync` (a name
+ * nobody can predict, mode 0700), never a fixed name under the shared temporary directory.
+ */
+export const PRIVATE_FILE = { mode: 0o600 } as const;
+
+/** The file's text, or undefined where there is no such file. One read: nothing is checked first and used after. */
+export function readIfPresent(path: string): string | undefined {
+  try { return readFileSync(path, 'utf8'); }
+  catch (e) { if ((e as { code?: unknown } | null)?.code === 'ENOENT') return undefined; throw e; }
+}
+
 /** Write the case's inputs into `dir` (created if needed) and return their paths. */
 export function writeCase(c: Case, dir: string): CaseFiles {
   mkdirSync(dir, { recursive: true });
   const files: CaseFiles = { dir, policy: join(dir, 'policy.dw'), schema: join(dir, 'schema.cedarschema'), trace: join(dir, 'trace.log') };
-  writeFileSync(files.policy, policyText(c));
-  writeFileSync(files.schema, c.schema);
-  writeFileSync(files.trace, traceText(c));
-  if (c.eventSchema !== undefined) { files.eventSchema = join(dir, 'event.dwschema'); writeFileSync(files.eventSchema, c.eventSchema); }
-  if (c.macros !== undefined) { files.macros = join(dir, 'macros.dw'); writeFileSync(files.macros, c.macros); }
+  writeFileSync(files.policy, policyText(c), PRIVATE_FILE);
+  writeFileSync(files.schema, c.schema, PRIVATE_FILE);
+  writeFileSync(files.trace, traceText(c), PRIVATE_FILE);
+  if (c.eventSchema !== undefined) { files.eventSchema = join(dir, 'event.dwschema'); writeFileSync(files.eventSchema, c.eventSchema, PRIVATE_FILE); }
+  if (c.macros !== undefined) { files.macros = join(dir, 'macros.dw'); writeFileSync(files.macros, c.macros, PRIVATE_FILE); }
   return files;
 }
 

@@ -2,14 +2,16 @@
  * Loads the shipped Dogwood corpora as differential cases. Corpus files are
  * third-party data: they are read, never executed.
  */
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Case } from './case.ts';
+import { readIfPresent as opt, type Case } from './case.ts';
 
 const read = (p: string): string => readFileSync(p, 'utf8');
-const opt = (p: string): string | undefined => (existsSync(p) ? read(p) : undefined);
-const dirs = (p: string): string[] =>
-  existsSync(p) ? readdirSync(p, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort() : [];
+/** The directories in `p`, sorted; none where there is no `p`. */
+const dirs = (p: string): string[] => {
+  try { return readdirSync(p, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort(); }
+  catch (e) { if ((e as { code?: unknown } | null)?.code === 'ENOENT') return []; throw e; }
+};
 
 /**
  * Split a policy file into its top-level statements (each ends at a `;`
@@ -67,7 +69,7 @@ export function loadCorpus(repo: string): CorpusCase[] {
       const statements = files.filter((f) => /^policy_.*\.dw$/.test(f)).flatMap((f) => splitStatements(read(join(dir, f))));
       const traces = files.filter((f) => /^trace_.*\.log$/.test(f));
       const macros = opt(join(dir, 'macros.dw'));
-      const providers = existsSync(join(dir, 'providers.json'));
+      const providers = files.includes('providers.json');
       for (const t of traces.length ? traces : [null]) {
         out.push({
           id: `${corpus}/${name}${t ? '/' + t : ''}`,
@@ -88,20 +90,22 @@ export function loadCorpus(repo: string): CorpusCase[] {
   const examples = join(repo, 'dogwood-docs/examples');
   for (const name of dirs(examples)) {
     const dir = join(examples, name);
-    if (!existsSync(join(dir, 'policy.dw')) || !existsSync(join(dir, 'schema.cedarschema'))) continue;
-    const es = readdirSync(dir).sort().find((f) => f.endsWith('.dwschema'));
+    const policy = opt(join(dir, 'policy.dw')), schema = opt(join(dir, 'schema.cedarschema'));
+    if (policy === undefined || schema === undefined) continue;
+    const files = readdirSync(dir).sort();
+    const es = files.find((f) => f.endsWith('.dwschema'));
     const macros = opt(join(dir, 'macros.dw'));
     const log = opt(join(dir, 'trace.log'));
     out.push({
       id: `examples/${name}`,
       corpus: 'examples', name,
-      statements: splitStatements(read(join(dir, 'policy.dw'))),
-      schema: read(join(dir, 'schema.cedarschema')),
+      statements: splitStatements(policy),
+      schema,
       ...(es ? { eventSchema: read(join(dir, es)) } : {}),
       ...(macros !== undefined ? { macros } : {}),
       trace: log ? traceLines(log) : [],
       features: ['corpus:examples'],
-      ...(existsSync(join(dir, 'providers.json')) ? { todo: 'providers' } : {}),
+      ...(files.includes('providers.json') ? { todo: 'providers' } : {}),
     });
   }
   return out;

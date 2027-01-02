@@ -82,20 +82,34 @@ export type Val =
   | { t: 'ext'; fn: 'datetime' | 'duration' | 'ip'; arg: string };
 
 /** A string literal in the escape syntax shared by Cedar policies and `.log` traces. */
+/** One character of a Cedar string literal, as it is written between the quotes. */
+function escaped(ch: string): string {
+  const cp = ch.codePointAt(0)!;
+  if (ch === '"') return '\\"';
+  if (ch === '\\') return '\\\\';
+  if (ch === '\n') return '\\n';
+  if (ch === '\t') return '\\t';
+  if (ch === '\r') return '\\r';
+  if (ch === '\0') return '\\0';
+  if (cp < 0x20 || cp === 0x7f) return `\\u{${cp.toString(16)}}`;
+  return ch;
+}
+
 export function quote(s: string): string {
   let out = '"';
-  for (const ch of s) {
-    const cp = ch.codePointAt(0)!;
-    if (ch === '"') out += '\\"';
-    else if (ch === '\\') out += '\\\\';
-    else if (ch === '\n') out += '\\n';
-    else if (ch === '\t') out += '\\t';
-    else if (ch === '\r') out += '\\r';
-    else if (ch === '\0') out += '\\0';
-    else if (cp < 0x20 || cp === 0x7f) out += `\\u{${cp.toString(16)}}`;
-    else out += ch;
-  }
+  for (const ch of s) out += escaped(ch);
   return out + '"';
+}
+
+/**
+ * `s` as the text of a `like` pattern that matches exactly `s`, without the quotes: every character
+ * written as in a string literal, and `*` written `\*` so that it is a star and not a wildcard.
+ * One pass over the characters: a backslash of `s` is escaped once, and no escape is escaped again.
+ */
+export function likeLiteral(s: string): string {
+  let out = '';
+  for (const ch of s) out += ch === '*' ? '\\*' : escaped(ch);
+  return out;
 }
 
 /** A value as a `.log` trace writes it. */

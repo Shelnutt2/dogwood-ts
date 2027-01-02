@@ -6,7 +6,7 @@
  * error) is reported the same way.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -60,11 +60,12 @@ export function runWorker(base: Omit<WorkerConfig, 'progressPath' | 'resultsPath
       live.delete(child);
       clearInterval(timer);
       const messages: Msg[] = [];
-      if (existsSync(cfg.resultsPath)) {
-        for (const line of readFileSync(cfg.resultsPath, 'utf8').split('\n')) {
-          if (!line) continue;
-          try { messages.push(JSON.parse(line) as Msg); } catch { /* a line cut off by the kill */ }
-        }
+      let results = '';
+      try { results = readFileSync(cfg.resultsPath, 'utf8'); }
+      catch (e) { if ((e as { code?: unknown } | null)?.code !== 'ENOENT') throw e; /* the worker wrote nothing */ }
+      for (const line of results.split('\n')) {
+        if (!line) continue;
+        try { messages.push(JSON.parse(line) as Msg); } catch { /* a line cut off by the kill */ }
       }
       const p = readProgress();
       rmSync(cfg.progressPath, { force: true });

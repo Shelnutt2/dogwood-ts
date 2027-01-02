@@ -7,7 +7,7 @@
  * binding, range-restriction and timepoint-dependence rules.
  */
 import type { Rng } from './prng.ts';
-import { cedarValue, leaves, q, quote, termValue, valueOf, type ActionDecl, type EntityDecl, type EventKind, type EventSchemaModel, type Field, type Pools, type SchemaModel, type Ty, type Val } from './gen-model.ts';
+import { cedarValue, leaves, likeLiteral, q, quote, termValue, valueOf, type ActionDecl, type EntityDecl, type EventKind, type EventSchemaModel, type Field, type Pools, type SchemaModel, type Ty, type Val } from './gen-model.ts';
 
 export interface PolicyGen { statements: string[]; windows: number[]; focus: string[]; macros?: string }
 
@@ -230,14 +230,12 @@ const lit = (cx: Cx, t: Ty): Val => valueOf(t, cx.schema, cx.pools);
 function likePattern(cx: Cx): string {
   const { rng } = cx;
   const s = cx.pools.string();
-  const star = (x: string) => x.replace(/\*/g, '\\*');
-  const body = (x: string) => quote(x).slice(1, -1).replace(/\*/g, '\\*');
+  const body = likeLiteral;
   const head = [...s].slice(0, 1).join(''), tail = [...s].slice(-1).join('');
   const pattern = rng.weighted([
     [10, '*'], [14, `${body(head)}*`], [12, `*${body(tail)}`], [10, `*${body(head)}*`], [10, body(s)], [5, '**'],
     [6, `*${body(head)}*${body(tail)}*`], [4, ''], [4, `${body(s)}*`], [3, '\\*'], [3, `*\\**`], [3, `${body(head)}*${body(tail)}`],
   ] as const);
-  void star;
   return `"${pattern}"`;
 }
 

@@ -4,7 +4,7 @@
  * huge repeated inputs, a `recipe` (see families.ts) so that a 100,000-deep
  * input is a few hundred bytes on disk.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expand, type ExecTarget, type Recipe } from './families.ts';
@@ -38,15 +38,19 @@ export function fixtureName(f: Fixture, key: string): string {
 export function saveFixture(dir: string, f: Fixture, key: string): { path: string; created: boolean } {
   mkdirSync(dir, { recursive: true });
   const path = join(dir, fixtureName(f, key));
-  if (existsSync(path)) return { path, created: false };
   const known = loadFixtures(dir).find((x) => x.fixture.key === key);
   if (known) return { path: join(dir, known.name), created: false };
-  writeFileSync(path, JSON.stringify({ ...f, key }, null, 2) + '\n');
+  // `wx`: the file is created only if there is none, by the call that writes it. Nothing is checked beforehand.
+  try { writeFileSync(path, JSON.stringify({ ...f, key }, null, 2) + '\n', { flag: 'wx' }); }
+  catch (e) { if (errorCode(e) === 'EEXIST') return { path, created: false }; throw e; }
   return { path, created: true };
 }
 
+const errorCode = (e: unknown): unknown => (e as { code?: unknown } | null)?.code;
+
 export function loadFixtures(dir: string = REGRESSIONS_DIR): { name: string; fixture: Fixture }[] {
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter((n) => n.endsWith('.json')).sort()
+  let names: string[];
+  try { names = readdirSync(dir); } catch (e) { if (errorCode(e) === 'ENOENT') return []; throw e; }
+  return names.filter((n) => n.endsWith('.json')).sort()
     .map((name) => ({ name, fixture: JSON.parse(readFileSync(join(dir, name), 'utf8')) as Fixture }));
 }

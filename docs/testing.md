@@ -56,8 +56,20 @@ DOGWOOD_ASSERT_INCREMENTAL=1 npm run differential -- --seed 1 --cases 5000 --mod
 `--oracle cli|wasm|both`, `--jobs N` (at most 6), `--timeout MS`, `--strict`
 (count the documented differences as disagreements), `--max-repros N`,
 `--no-minimize`, `--only TEXT` (cases whose id or one of whose features
-contains TEXT), `--scratch DIR`, `--verbose`, `--record`; `FEATURES=1` prints
-the reference's accept rate for every generator feature.
+contains TEXT), `--scratch DIR`, `--out DIR`, `--verbose`, `--record`;
+`FEATURES=1` prints the reference's accept rate for every generator feature.
+
+The reference reads files, so the driver writes each case to disk. The files
+go in a directory of the run's own, created under a random name and open to
+the user who runs it and to nobody else: under `--scratch DIR` (or
+`$DOGWOOD_SCRATCH`) when one is given, and under the system's temporary
+directory otherwise. Nothing is ever written to a fixed name in a shared
+directory, where another user of the machine could have put something first.
+Reproducers are written beneath the run's directory, or in `--out DIR` when
+you want them in a place you choose (a reproducer of the same name there is
+overwritten). The path of every reproducer is printed, `--replay` takes that
+path, and when the run ends its directory is removed unless a reproducer is
+in it.
 
 For every case the driver writes the files, runs the reference (`validate`,
 then `replay`), runs dogwood-ts in process, and classifies the pair:
@@ -70,8 +82,9 @@ then `replay`), runs dogwood-ts in process, and classifies the pair:
   minimized reproducer directory is written (policy, schemas, trace, both
   outputs, the original case) and its path printed.
 - **reference-error**: the reference timed out or printed something
-  unreadable. Not a disagreement and not a comparison: the case is kept and
-  listed.
+  unreadable. Not a disagreement and not a comparison: the case is named in
+  the report, its files are kept, and no total of compared cases or decisions
+  includes it. See "The reference CLI has no step budget".
 - **generator-invalid**: the reference cannot parse the trace, and neither
   can dogwood-ts. (If dogwood-ts reads a trace the reference cannot, that is
   an accept-reject disagreement.)
@@ -330,8 +343,20 @@ an aggregation), with or without a pin. dogwood-ts stops at its step budget
 `step-budget`. This is why the generator nests `previous`, not `formerly`,
 near the depth limit, and why a few cases in ten thousand still end as
 `reference-error`: the reference did not answer within the 20 seconds a case
-is given (one of them did not within 150 seconds, run alone). Such a case is
-counted, its files are kept, and nothing is compared for it.
+is given (one of them did not within 150 seconds, run alone).
+
+A case that ends this way is not compared, and is not counted as agreeing.
+The report names it under `reference-error`, with the directory its files
+were kept in and what the reference did, and the totals of agreeing cases and
+of decisions compared leave it out. The shape above is the one known cause.
+Case 481 of seed 31337 is an example that reproduces alone: a trace of 28
+lines and a policy set in which one condition is `previous` nested twelve
+deep (eleven `previous within 90s` around one `previous within 1s`) around a
+conjunction that holds one more, negated, `previous`. The reference spends
+more than 20 seconds of CPU on it without answering; dogwood-ts gives its 19
+decisions in under a second, within the default step budget. A
+`reference-error` of another shape, or one that is not a timeout, is to be
+looked into and not taken for this one.
 
 ### The wasm build as a second oracle
 

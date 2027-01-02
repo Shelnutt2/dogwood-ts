@@ -648,7 +648,10 @@ const verdictsOf = (answer: string): { allow: boolean; error: boolean }[] | unde
 
 test('the reference accepts and rejects the same policy sets as the tests above, and gives the verdicts they expect', () => {
   assert.ok(loaded.length >= 80, `${loaded.length} policy sets recorded`);
-  const recording: Recording = existsSync(RECORDING) ? JSON.parse(readFileSync(RECORDING, 'utf8')) as Recording : { note: '', reference: '', answers: {} };
+  // Read at once. A recording that is not there yet (before the first UPDATE=1) is an empty one: every question is then unrecorded, and fails.
+  let recording: Recording = { note: '', reference: '', answers: {} };
+  try { recording = JSON.parse(readFileSync(RECORDING, 'utf8')) as Recording; }
+  catch (e) { if ((e as { code?: unknown } | null)?.code !== 'ENOENT') throw e; }
   const updating = Boolean(process.env['UPDATE']) && haveReference;
   const dir = haveReference ? mkdtempSync(join(tmpdir(), 'dogwood-agreement-')) : '';
   const asked: Record<string, string> = {};
