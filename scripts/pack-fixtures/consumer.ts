@@ -1,7 +1,7 @@
 // Copied into an empty project by scripts/pack-check.mjs and type-checked with
 // `tsc --strict` against the declarations shipped in the tarball. It is never
 // run. It must not import anything except `dogwood-ts`.
-import { CedarEvaluationError, DEFAULT_EVENT_SCHEMA, DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, DogwoodError, Engine, EngineLimitError, MemoryStore, decimal, entity, estimateBytes, long, parseTrace, parseTraceLine } from 'dogwood-ts';
+import { CedarEvaluationError, DEFAULT_EVENT_SCHEMA, DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_BYTES, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_EVENTS, DEFAULT_MAX_WINDOW_BYTES, DogwoodError, Engine, EngineLimitError, MAX_GAP_CAUSE_LENGTH, MAX_TRACE_LINE_LENGTH, MemoryStore, STORE_WIDE, decimal, entity, estimateBytes, long, parseTrace, parseTraceLine } from 'dogwood-ts';
 import type { Decision, EntityUid, Event, HistoryGap, LimitCode, MemoryPruneOptions, MemoryStoreOptions, Options, Outcome, PruneResult, Value } from 'dogwood-ts';
 import type { ProviderCallInfo, ProviderData, ProviderDecimal, ProviderFunction, ProviderImplementation, ProviderMethod, ProviderOptions } from 'dogwood-ts';
 
@@ -32,7 +32,7 @@ const warnings: readonly string[] = engine.warnings;
 const wrong: ProviderFunction = () => new Date();
 
 // Limits, refusals and history gaps.
-const caps: MemoryStoreOptions = { maxEvents: 1_000_000, maxBytes: 2 ** 30 };
+const caps: MemoryStoreOptions = { maxEvents: DEFAULT_MAX_EVENTS, maxBytes: DEFAULT_MAX_BYTES };
 const refusals: string[] = [];
 const bounded: Options = {
   ...options,
@@ -46,7 +46,9 @@ const guarded: Engine = new Engine(bounded);
 const code: LimitCode | undefined = decision?.code;
 const gapDenied: boolean = code === 'history-gap';
 const opened: HistoryGap | undefined = outcome.gap;
-const unrecorded: { key: string; cause: string; error: string } | undefined = outcome.gapError;
+const unrecorded: { key: string; cause: string; error: string; pending?: true; held?: true } | undefined = outcome.gapError;
+const everyKey: boolean = opened?.storeWide === true && opened.key === STORE_WIDE && (opened.at === undefined || opened.cause.length <= MAX_GAP_CAUSE_LENGTH + 3);
+const longestLine: number = MAX_TRACE_LINE_LENGTH;
 const key: string | undefined = guarded.keyOf(event);
 const open: HistoryGap[] = guarded.gaps();
 const one: HistoryGap | null = guarded.gap(key ?? '');
@@ -65,4 +67,4 @@ const narrow: Value = long(1);
 // @ts-expect-error -- `policies` must be a string; the declarations are strict enough to say so.
 const bad: Options = { policies: 1, schema: '' };
 
-export { allowed, bad, clearsAt, error, events, gapDenied, ignoring, later, limit, narrow, one, open, opened, principal, pruned, size, skippable, unrecorded, values, warnings, wrong };
+export { allowed, bad, clearsAt, error, events, everyKey, longestLine, gapDenied, ignoring, later, limit, narrow, one, open, opened, principal, pruned, size, skippable, unrecorded, values, warnings, wrong };

@@ -7,7 +7,7 @@ import { CommitOutcomeUnknownError, PostgresEngine, PostgresStore, type PgClient
 import { identifier } from '../../src/postgres-store.ts';
 import { unsafeSetTestHooks } from '../../src/internal/test-hooks.ts';
 import type { HistoryWindow, Retention } from '../../src/store.ts';
-import { approve, approved, base, pay, paid, pinned, randomEvent, randomTrace, rng, schema, threshold, unpinned } from '../store-fixtures.ts';
+import { approve, approved, base, pay, paid, pinned, plainEvent, randomEvent, randomTrace, rng, schema, threshold, unpinned } from '../store-fixtures.ts';
 import { attach, cacheSwitch, cleanup, fresh, newPool, newPrefix, sleep, url, wrapPool } from './helpers.ts';
 
 after(cleanup);
@@ -168,10 +168,11 @@ test('events are stamped by the database; the client timestamp is ignored and ne
     assert.doesNotMatch(q.text, /1234567|1233568/);
     for (const v of q.values) assert.doesNotMatch(String(v), /1234567|1233568|NaN/);
   }
-  // The stamp statements take no time parameter at all: the key's hash and text, and the event's size.
+  // The stamp statements take no time parameter at all: the key's hash and text, the event's size, and the hash the store-wide gap is looked up by.
   for (const q of stamps) {
-    assert.equal(q.values.length, 3);
-    assert.match(String(q.values[2]), /^[1-9][0-9]{2}$/);
+    assert.equal(q.values.length, 4);
+    assert.match(String(q.values[2]), /^[1-9][0-9]{2,3}$/);
+    assert.match(String(q.values[3]), /^-?[0-9]+$/);
   }
 });
 
@@ -587,7 +588,7 @@ test('every value type and every entity round-trips through the database exactly
     const sent = events.filter((_, i) => i % 3 === k);
     assert.equal(back.length, sent.length);
     back.forEach((s, i) => {
-      assert.deepStrictEqual({ ...s.event, ts: 0 }, { ...sent[i]!, ts: 0 });
+      assert.deepStrictEqual({ ...plainEvent(s.event), ts: 0 }, { ...sent[i]!, ts: 0 });
       assert.deepStrictEqual([...s.event.logged.keys()], [...sent[i]!.logged.keys()]);
       assert.equal(s.decision, null);
     });
@@ -597,7 +598,7 @@ test('every value type and every entity round-trips through the database exactly
   await engine.store.record({ key: 'k0', event: events[0]!, decide: (w) => { window = w.events.slice(w.start); return { allowed: false, rules: [7], errors: ['e'] }; }, retention: forever });
   const sent = [...events.filter((_, i) => i % 3 === 0), events[0]!];
   assert.equal(window.length, sent.length);
-  window.forEach((ev, i) => assert.deepStrictEqual({ ...ev, ts: 0 }, { ...sent[i]!, ts: 0 }));
+  window.forEach((ev, i) => assert.deepStrictEqual({ ...plainEvent(ev), ts: 0 }, { ...sent[i]!, ts: 0 }));
   assert.deepEqual((await engine.store.read('k0')).at(-1)!.decision, { allowed: false, rules: [7], errors: ['e'] }, 'the decision is stored with the event');
   // Keys must be the engine's canonical ones.
   await assert.rejects(engine.store.record({ key: 'naïve', event: events[0]!, decide: null, retention: forever }), /printable ASCII/);

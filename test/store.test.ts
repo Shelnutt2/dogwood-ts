@@ -11,7 +11,7 @@ import { KeyedQueue } from '../src/keyed-queue.ts';
 import { storeDefinition } from '../src/postgres-store.ts';
 import { canonical, cloneEvent, partitionKey } from '../src/store.ts';
 import { equals } from '../src/values.ts';
-import { approve, approved, base, pay, paid, pinned, policies, randomEvent, randomTrace, randomValue, rng, schema, threshold, unpinned } from './store-fixtures.ts';
+import { approve, approved, base, pay, paid, pinned, plainEvent, policies, randomEvent, randomTrace, randomValue, rng, schema, threshold, unpinned } from './store-fixtures.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -50,9 +50,11 @@ class NaiveStore implements HistoryStore {
     return { recorded: true, decision: gap ? decide(window, ev, gap) : decide(window, ev) };
   }
   openGap(key: string, cause: string, at: number | undefined, retention: Retention): HistoryGap {
-    const g = this.open.get(key);
-    const times = [at, this.clock.get(key), g?.at].filter((t): t is number => t !== undefined);
-    this.open.set(key, { cause, at: times.length ? Math.max(...times) : undefined, count: (g?.count ?? 0) + 1 });
+    const g = this.open.get(key), clock = this.clock.get(key);
+    // The lost event's own timestamp dates the gap, unless it is behind the key's clock: then nothing does, until the next event recorded on the key.
+    const usable = at !== undefined && (clock === undefined || at >= clock) ? at : undefined;
+    const when = g ? (g.at === undefined || usable === undefined ? undefined : Math.max(g.at, usable)) : usable;
+    this.open.set(key, { cause, at: when, count: (g?.count ?? 0) + 1 });
     return this.view(key, retention)!;
   }
 }
@@ -267,11 +269,11 @@ test('time is monotonic per partition key, and a full key refuses instead of for
   assert.equal(capped.size, 3);
   // What expires on the writing key makes room.
   assert.equal(c.process(approved(7201, 'a')).recorded, true);
-  const bytes = new MemoryStore({ maxBytes: 1000 });
+  const bytes = new MemoryStore({ maxBytes: 5000 });
   const byBytes = new Engine({ ...base, store: bytes, onHistoryGap: 'report' });
   assert.equal(byBytes.process(approved(0, 'a')).recorded, true);
-  assert.ok(bytes.byteSize > 500 && bytes.byteSize < 1000, `${bytes.byteSize}`);
-  assert.deepEqual(byBytes.process(approved(1, 'b')), { recorded: false, reason: 'the history store is full (maxBytes: 1000 bytes over all keys)' });
+  assert.ok(bytes.byteSize > 2500 && bytes.byteSize < 5000, `${bytes.byteSize}`);
+  assert.deepEqual(byBytes.process(approved(1, 'b')), { recorded: false, reason: 'the history store is full (maxBytes: 5000 bytes over all keys)' });
   for (const bad of [-1, 1.5, NaN, '3']) assert.throws(() => new MemoryStore({ maxEvents: bad as number }), /maxEvents must be/);
   for (const bad of [-1, 1.5, NaN, '3']) assert.throws(() => new Engine({ ...base, historyLimit: bad as number }), /historyLimit must be/);
 
@@ -312,7 +314,7 @@ test('a store that throws or refuses is a deny, never an allow', () => {
   const e = new Engine({ ...base, store: broken });
   assert.deepEqual(e.process(pay(0, 'a', 1)), { recorded: false, reason: 'disk on fire', decision: { allowed: false, rules: [], errors: ['disk on fire'] } });
   // A refused history event leaves a gap, and a store that cannot record one makes the outcome say so.
-  const lost: Outcome = { recorded: false, reason: 'disk on fire', gapError: { key: '[{"entity":["Ops::Agent","a"]}]', cause: 'disk on fire', error: 'the history store does not track gaps' } };
+  const lost: Outcome = { recorded: false, reason: 'disk on fire', gapError: { key: '[{"entity":["Ops::Agent","a"]}]', cause: 'disk on fire', error: 'the history store does not track gaps', held: true } };
   assert.deepEqual(e.process(approved(0, 'a')), lost);
   assert.deepEqual(new Engine({ ...base, store: broken, onHistoryGap: 'report' }).process(approved(0, 'a')), { recorded: false, reason: 'disk on fire' });
   const refusing: HistoryStore = { record: () => ({ recorded: false, reason: 'no' }) };
@@ -379,21 +381,21 @@ test('events round-trip through the codec exactly', () => {
     const text = encodeEvent(ev);
     assert.match(text, /^[\u0020-\u007e]*$/, 'printable ASCII: storable as Postgres text whatever the strings held');
     const back = decodeEvent(text, ev.ts);
-    // A decoded event has no prototype (a missing principal is missing, whatever Object.prototype holds); its fields are the event's.
-    assert.equal(Object.getPrototypeOf(back), null);
-    assert.deepStrictEqual({ ...back }, ev);
+    // A decoded event inherits nothing (a missing principal is missing, whatever Object.prototype holds); its fields are the event's.
+    assert.equal(Object.getPrototypeOf(Object.getPrototypeOf(back)), null);
+    assert.deepStrictEqual(plainEvent(back), ev);
     // Order is part of "exactly": deepStrictEqual does not look at it for Maps.
     assert.deepStrictEqual([...back.logged.keys()], [...ev.logged.keys()]);
     assert.deepStrictEqual([...back.entities.keys()], [...ev.entities.keys()]);
     assert.equal(encodeEvent(back), text);
   }
   // The trace parser's own events too.
-  for (const ev of randomTrace(rng(4), 200)) assert.deepStrictEqual({ ...decodeEvent(encodeEvent(ev), ev.ts) }, ev);
+  for (const ev of randomTrace(rng(4), 200)) assert.deepStrictEqual(plainEvent(decodeEvent(encodeEvent(ev), ev.ts)), ev);
   // 64-bit integers beyond 2^53, field order with integer-like names, and hostile names.
   const ev = pay(1, 'a', 1);
   ev.logged.set('big', { k: 'record', fields: new Map([['10', { k: 'long', v: 2n ** 63n - 1n }], ['2', { k: 'long', v: -(2n ** 63n) }], ['__proto__', { k: 'decimal', v: 9007199254740993n }]]) });
   const back = decodeEvent(encodeEvent(ev), 1);
-  assert.deepStrictEqual({ ...back }, ev);
+  assert.deepStrictEqual(plainEvent(back), ev);
   const big = back.logged.get('big') as { fields: Map<string, { v: bigint }> };
   assert.deepStrictEqual([...big.fields.keys()], ['10', '2', '__proto__']);
   assert.equal(big.fields.get('10')!.v, 9223372036854775807n);

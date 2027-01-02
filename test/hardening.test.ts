@@ -7,14 +7,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { isIn, MAX_HIERARCHY_STEPS } from '../src/cedar.ts';
 import { authorize } from '../src/engine.ts';
-import { CedarEvaluationError, DogwoodError, Engine, EngineLimitError, MemoryStore, estimateBytes, long, parseTraceLine, type Event, type HistoryGap, type Options, type Outcome, type Value } from '../src/index.ts';
+import { CedarEvaluationError, DogwoodError, Engine, EngineLimitError, MemoryStore, estimateBytes, long, parseTraceLine, type Event, type HistoryGap, type HistoryStore, type Options, type Outcome, type Value } from '../src/index.ts';
+import { MAX_HELD_GAPS } from '../src/held-gaps.ts';
 import { decodeEvent, encodeEvent } from '../src/codec.ts';
 import { KeyedQueue } from '../src/keyed-queue.ts';
 import { MAX_EXPANSION_NODES } from '../src/macros.ts';
 import { parse } from '../src/parser.ts';
 import { MAX_EVENT_VALUES, UnreadableValue, readEvent, snapshot } from '../src/snapshot.ts';
-import { partitionKey } from '../src/store.ts';
-import { approve, approved, base, pay, pinned, randomTrace, rng, schema, threshold } from './store-fixtures.ts';
+import { MAX_GAP_CAUSE_LENGTH, STORE_WIDE, cloneEvent, partitionKey } from '../src/store.ts';
+import { approve, approved, base, pay, pinned, plainEvent, randomTrace, rng, schema, threshold, unpinned } from './store-fixtures.ts';
 
 const keyOf = (who: string) => partitionKey([{ k: 'entity', type: 'Ops::Agent', id: who }]);
 /** A policy set where rule 1, a `forbid`, is what stands between a payment and an allow. */
@@ -85,11 +86,37 @@ test('G-02/G-11: what is checked is what is stored and decided, whatever the cal
   assert.equal((stored.logged.get('input') as Extract<Value, { k: 'record' }>).fields.get('invoice'), 'inv1');
   assert.equal(e.process(pay(2, 'a', 1)).decision!.allowed, false, 'the approval of inv1 is still what history holds');
   // The copy has no prototype to inherit from: a polluted Object.prototype cannot give an event a principal.
-  assert.equal(Object.getPrototypeOf(stored), null);
+  // What it does inherit from is empty, frozen and inherits nothing itself; and the event has a fixed layout (read fast), not a hash table.
+  const inherits = Object.getPrototypeOf(stored) as object;
+  assert.equal(Object.getPrototypeOf(inherits), null);
+  assert.deepEqual(Reflect.ownKeys(inherits), []);
+  assert.ok(Object.isFrozen(inherits));
+  assert.throws(() => { (inherits as { principal?: unknown }).principal = 1; }, TypeError);
+  for (const name of ['constructor', 'toString', 'hasOwnProperty', '__proto__', 'tags']) assert.equal((stored as unknown as Record<string, unknown>)[name], undefined, name);
   const anonymous = parseTraceLine('@3 request_context(input: { invoice: "i", amount: 1 }) Ops::Action::"Pay"::request(input: { invoice: "i", amount: 1 }, callerResource: Ops::Gateway::"g", requestId: "r")');
   const proto = Object.prototype as { principal?: unknown };
   proto.principal = { type: 'Ops::Agent', id: 'a' };
-  try { assert.equal(snapshot(readEvent(anonymous)).event.principal, undefined); } finally { delete proto.principal; }
+  (Object.prototype as { tags?: unknown }).tags = new Map([['admin', true]]);
+  try {
+    const copy = snapshot(readEvent(anonymous)).event;
+    assert.equal(copy.principal, undefined);
+    assert.equal('principal' in copy, false);
+    // The same for what the Postgres store reads back, for a copy of either, and for an entity's data.
+    const entities = new Map([['Ops::Agent::"a"', { attrs: new Map(), parents: [] }]]);
+    const withEntity = snapshot(readEvent({ ...anonymous, entities })).event;
+    for (const ev of [copy, withEntity, decodeEvent(encodeEvent(withEntity), 3), cloneEvent(withEntity), cloneEvent(decodeEvent(encodeEvent(copy), 3))]) {
+      assert.equal(ev.principal, undefined);
+      assert.equal('principal' in ev, false);
+      assert.equal(Object.getPrototypeOf(ev), inherits);
+      for (const data of ev.entities.values()) {
+        assert.equal(data.tags, undefined);
+        assert.equal(Object.getPrototypeOf(Object.getPrototypeOf(data)), null);
+        assert.ok(Object.isFrozen(Object.getPrototypeOf(data)));
+      }
+    }
+    // A stored event handed back to the engine is an event like any other.
+    assert.equal(snapshot(readEvent(withEntity)).event.entities.size, 1);
+  } finally { delete proto.principal; delete (Object.prototype as { tags?: unknown }).tags; }
   // Nothing that is not an event gets as far as a store: each is a refusal with a reason, and neither call throws.
   for (const bad of [null, undefined, 7, 'event', [], new Map(), () => 1, Object.create({ kind: 'request' }), { ...pay(5, 'a', 1), logged: {} }, { ...pay(5, 'a', 1), entities: undefined }, { ...pay(5, 'a', 1), kind: 7 }]) {
     for (const o of [e.process(bad as Event), await e.processAsync(bad as Event)]) {
@@ -190,7 +217,7 @@ forbid (principal, action == App::Action::"Write", resource) when temporal { for
   // The stored form keeps it: an event round-trips exactly, and the size estimate counts it.
   const ev = line(0, 'Read', '{ d: 1.50000 }', '{ }', 'entities(App::User::"alice": { score: datetime("yesterday") }) ');
   const back = decodeEvent(encodeEvent(ev), 0);
-  assert.deepStrictEqual({ ...back }, ev);
+  assert.deepStrictEqual(plainEvent(back), ev);
   assert.equal(encodeEvent(back), encodeEvent(ev));
   assert.equal(snapshot(readEvent(ev)).bytes, estimateBytes(ev));
   assert.throws(() => decodeEvent(encodeEvent(ev).replace('"x","decimal"', '"x","float"'), 0), /unreadable text of no known type/);
@@ -333,12 +360,15 @@ test('G-04: a refused history event opens a gap on its key, and decisions on tha
 
   // A second refusal on the key: the latest time and cause, and a count.
   const second = e.process(approved(120, 'a'));
-  assert.deepEqual(second.gap, { key: keyOf('a'), cause: 'timestamp went backwards', at: 200, clearsAt: 7401, count: 2 });
-  assert.match(e.process(pay(201, 'a', 1)).decision!.errors[0]!, /2 history events were refused, the latest at 200 \(timestamp went backwards\)/);
+  // Its own timestamp is behind the key's clock, so it says nothing about when the event was lost, and neither does the clock of a key
+  // that may have been idle: the gap has no date until the next event recorded on the key gives it one (G-32).
+  assert.deepEqual(second.gap, { key: keyOf('a'), cause: 'timestamp went backwards', count: 2 });
+  assert.match(e.process(pay(201, 'a', 1)).decision!.errors[0]!, /2 history events were refused, the latest at 201 \(timestamp went backwards\)/);
+  assert.deepEqual(e.gap(keyOf('a')), { key: keyOf('a'), cause: 'timestamp went backwards', at: 201, clearsAt: 7402, count: 2 });
 
   // The edge: at `at + max_horizon` the lost event could still be in a window; one second later it could not.
-  assert.equal(e.process(pay(7400, 'a', 1)).decision!.code, 'history-gap');
-  const after = e.process(pay(7401, 'a', 1));
+  assert.equal(e.process(pay(7401, 'a', 1)).decision!.code, 'history-gap');
+  const after = e.process(pay(7402, 'a', 1));
   assert.deepEqual(after.decision, { allowed: true, rules: [0], errors: [] });
   assert.deepEqual(e.gaps(), []);
   // A history event moves the key's clock just as well, and so does `prune`.
@@ -364,13 +394,13 @@ test('G-04: a refused history event opens a gap on its key, and decisions on tha
 });
 
 test('G-04: a full key, an oversized event and a failing store open gaps too; a decision event never does', () => {
-  const e = new Engine({ ...base, policies: threshold(100), historyLimit: 2, maxEventBytes: 2000 });
+  const e = new Engine({ ...base, policies: threshold(100), historyLimit: 2, maxEventBytes: 4000 });
   e.process(approved(1, 'a'));
   e.process(approved(2, 'a'));
   assert.deepEqual(e.process(approved(3, 'a')).gap, { key: keyOf('a'), cause: 'history is full', at: 3, clearsAt: 7204, count: 1 });
   const big = approved(4, 'b', 'x'.repeat(3000));
   const refused = e.process(big);
-  assert.match(refused.reason!, /the event is larger than maxEventBytes \(about \d+ bytes; the limit is 2000\)/);
+  assert.match(refused.reason!, /the event is larger than maxEventBytes \(about \d+ bytes; the limit is 4000\)/);
   assert.equal(refused.gap!.key, keyOf('b'));
   // A refused decision event is a deny already, and leaves no gap.
   const c = new Engine({ ...base, policies: threshold(100), historyLimit: 1 });
@@ -453,7 +483,8 @@ test('G-04: acknowledgeGap clears a gap, which never clears by itself without ma
   assert.equal(e.acknowledgeGap(keyOf('never seen')), null);
   assert.equal(e.process(pay(2 ** 40, 'a', 1)).decision!.allowed, true);
   assert.equal(asked, 1);
-  assert.throws(() => new Engine({ ...options, store: { record: () => ({ recorded: false, reason: 'no' }) } }).acknowledgeGap('k'), /does not track gaps/);
+  // Over a store that tracks no gaps the engine keeps them itself, so there is always something to ask.
+  assert.equal(new Engine({ ...options, store: { record: () => ({ recorded: false, reason: 'no' }) } }).acknowledgeGap('k'), null);
 
   // 'report': exactly what the engine did before there were gaps, and what the reference does.
   const reporting = new Engine({ ...options, onHistoryGap: 'report' });
@@ -488,11 +519,12 @@ test('G-07: with the default event schema one principal cannot fill the store fo
 
 test('G-08: one event and one key\'s history are bounded in bytes', () => {
   const store = new MemoryStore();
-  const e = new Engine({ ...base, policies: threshold(1000), maxEventBytes: 4000, maxWindowBytes: 10_000, store, onHistoryGap: 'report' });
+  const e = new Engine({ ...base, policies: threshold(1000), maxEventBytes: 8000, maxWindowBytes: 10_000, store, onHistoryGap: 'report' });
   // The estimate the engine makes as it copies an event is the one the store would make itself.
   for (const ev of randomTrace(rng(3), 50)) assert.equal(snapshot(readEvent(ev)).bytes, estimateBytes(ev));
+  // The size of an event is the heap its copy holds (test/heap-accounting.test.ts): kilobytes for the smallest.
   const small = estimateBytes(pay(0, 'a', 1));
-  assert.ok(small > 300 && small < 1000, `${small}`);
+  assert.ok(small > 1500 && small < 4000, `${small}`);
   assert.match(e.process(pay(1, 'a', 1, 'x'.repeat(4000))).reason!, /larger than maxEventBytes/);
   let recorded = 0;
   for (let t = 2; t < 40; t++) if (e.process(pay(t, 'a', 1)).recorded) recorded++;
@@ -500,7 +532,7 @@ test('G-08: one event and one key\'s history are bounded in bytes', () => {
   const full = e.process(pay(50, 'a', 1));
   assert.deepEqual([full.recorded, full.decision!.allowed], [false, false]);
   assert.match(full.reason!, /history is full: the key's events would take more than maxWindowBytes \(10000 bytes\)/);
-  assert.ok(store.byteSize <= 10_000);
+  assert.ok(store.events(keyOf('a')).reduce((n, ev) => n + estimateBytes(ev), 0) <= 10_000);
   // Another key has its own room, and expiry makes room.
   assert.equal(e.process(pay(50, 'b', 1)).recorded, true);
   assert.equal(e.process(pay(50 + 7201, 'a', 1)).recorded, true);
@@ -510,8 +542,11 @@ test('G-08: one event and one key\'s history are bounded in bytes', () => {
   const many = pay(1, 'a', 1);
   many.context.set('extra', { k: 'set', items: Array.from({ length: MAX_EVENT_VALUES }, () => true) });
   assert.match(unbounded.process(many).reason!, /event has more than the limit of 100000 values/);
-  const long16 = pay(1, 'a', 1, 'x'.repeat(16 * 1024 * 1024));
+  // (Built in place: the trace reader takes no line that long.)
+  const long16 = pay(1, 'a', 1);
+  long16.context.set('extra', 'x'.repeat(16 * 1024 * 1024));
   assert.match(unbounded.process(long16).reason!, /event strings total more than the limit of 16777216 characters/);
+  assert.throws(() => pay(1, 'a', 1, 'x'.repeat(16 * 1024 * 1024)), /a trace line longer than the limit of 16777216 characters/);
   let deep: Value = 'leaf';
   for (let i = 0; i < 130; i++) deep = { k: 'set', items: [deep] };
   const nested = pay(1, 'a', 1);
@@ -637,4 +672,348 @@ forbid (principal, action == Ops::Action::"Pay", resource) when temporal { forme
   const input = ev.context.get('input') as Extract<Value, { k: 'record' }>;
   assert.deepEqual([...input.fields.keys()], ['__proto__', 'constructor', 'invoice', 'amount']);
   assert.equal(({} as { admin?: boolean }).admin, undefined);
+});
+
+// ================================================================ the second review (G-26 to G-34)
+// G-26 is in test/trace-linearity.test.ts and G-28 in test/heap-accounting.test.ts.
+
+// ---------------------------------------------------------------- G-32: gaps are inside the limits, dated safely, and attributed when there is one key
+
+test('G-32: gaps count against the store\'s limit; with no room for a new key the store opens its store-wide gap, and drops none', () => {
+  const store = new MemoryStore({ maxBytes: 40_000 });
+  const e = new Engine({ ...base, policies: threshold(100), store });
+  assert.equal(e.process(pay(10, 'a', 1)).decision!.allowed, true);
+  // Refused history events, a principal each: each leaves a key that holds a gap and nothing else, and each is counted.
+  let perKey = 0;
+  const opened: HistoryGap[] = [];
+  for (let i = 0; opened.at(-1)?.storeWide !== true; i++) {
+    const before = store.byteSize;
+    opened.push(e.process(malformed(20, `p${i}`)).gap!);
+    if (i === 0) perKey = store.byteSize - before;
+    assert.ok(i < 200, 'the store filled');
+  }
+  const own = opened.length - 1;
+  assert.ok(perKey > 600 && perKey < 1200, `a key that holds only a gap is counted at ${perKey} bytes`);
+  assert.ok(own >= 35 && own <= 70, `${own} keys fitted`);
+  assert.ok(store.byteSize <= 40_000, `${store.byteSize}`);
+  assert.equal(store.keysHeld, own + 1);
+  // The one it had no room for is not forgotten: it is the store-wide gap, which says so.
+  const wide: HistoryGap = { key: STORE_WIDE, cause: 'a history event was refused (the store had no room to keep the reason)', count: 1, at: 20, clearsAt: 7221, storeWide: true };
+  assert.deepEqual(opened.at(-1), wide);
+  assert.deepEqual(e.process(malformed(25, 'another')).gap, { ...wide, count: 2, at: 25, clearsAt: 7226 });
+  assert.equal(store.keysHeld, own + 1, 'and it costs nothing more');
+  assert.equal(e.gaps().length, own + 1);
+  assert.deepEqual(e.gap(STORE_WIDE), { ...wide, count: 2, at: 25, clearsAt: 7226 });
+  // A full store refuses every event, so every decision is denied already. When there is room again
+  // (here: thirty gaps acknowledged and their keys dropped), the store-wide gap still stands:
+  for (let i = 0; i < 30; i++) assert.equal(e.acknowledgeGap(keyOf(`p${i}`))!.count, 1);
+  assert.deepEqual(e.prune(30, { dropEmptyKeys: true }), { events: 0, keys: 30 });
+  // a key the store held when it opened is not under it (the lost event was not that key's: it would have got the gap);
+  assert.deepEqual(e.process(pay(31, 'a', 1)).decision, { allowed: true, rules: [0], errors: [] });
+  // a key with a gap of its own shows its own;
+  assert.equal(e.gap(keyOf('p32'))!.storeWide, undefined);
+  // and every other key is under it: one the store never saw, and one it dropped and so can no longer vouch for.
+  for (const who of ['never-seen', 'p0']) {
+    assert.deepEqual(e.gap(keyOf(who)), { ...wide, count: 2, at: 25, clearsAt: 7226 });
+    const d = e.process(pay(32, who, 1)).decision!;
+    assert.equal(d.code, 'history-gap');
+    assert.match(d.errors[0]!, /^the history store has a store-wide gap, which covers this partition key: 2 history events were refused, the latest at 25 and the store had no room to record on which key/);
+  }
+  // It ends as any gap does: acknowledged, or aged out under `prune(now)`.
+  assert.deepEqual(e.acknowledgeGap(STORE_WIDE), { ...wide, count: 2, at: 25, clearsAt: 7226 });
+  assert.equal(e.acknowledgeGap(STORE_WIDE), null);
+  assert.equal(e.process(pay(33, 'never-seen', 1)).decision!.allowed, true);
+
+  // `prune` removes what has aged out: the gaps, the store-wide one, and the keys that held nothing else.
+  const aged = new MemoryStore({ maxBytes: 12_000 });
+  const f = new Engine({ ...base, policies: threshold(100), store: aged });
+  let n = 0;
+  while (f.process(malformed(50, `q${n}`)).gap!.storeWide !== true) n++;
+  assert.equal(aged.keysHeld, n);
+  assert.deepEqual(f.prune(50 + 7200, { dropEmptyKeys: true }), { events: 0, keys: 0 }, 'not yet: the lost events could still be in a window');
+  assert.equal(f.gaps().length, n + 1);
+  assert.deepEqual(f.prune(50 + 7201, { dropEmptyKeys: true }), { events: 0, keys: n });
+  assert.deepEqual([f.gaps(), aged.keysHeld, aged.byteSize, aged.size], [[], 0, 0, 0]);
+
+  // A reason is cut to a bounded length, and a store with room for the gap but not for the reason keeps the gap.
+  const long200 = new Engine({ ...base, policies: threshold(100), maxEventBytes: 3000 });
+  const cut = long200.process({ ...approved(1, 'a'), action: 'x'.repeat(5000) });
+  assert.equal(cut.gap, undefined, 'an undeclared action names no key');
+  const store2 = new MemoryStore({ maxBytes: 4200 });
+  const tight = new Engine({ ...base, policies: threshold(100), store: store2 });
+  assert.equal(tight.process(approved(1, 'a')).recorded, true);
+  const kept = tight.process(malformed(2, 'a')).gap!;
+  assert.ok(kept.cause === 'field requestId has the wrong type' || kept.cause === 'a history event was refused (the store had no room to keep the reason)', kept.cause);
+  assert.equal(tight.gap(keyOf('a'))!.count, 1);
+  const direct = new MemoryStore();
+  assert.equal(direct.openGap('k', 'y'.repeat(1000), 5, { historyLimit: 10, monotonicTime: true }).cause, `${'y'.repeat(MAX_GAP_CAUSE_LENGTH)}...`);
+});
+
+test('G-32: a gap is dated by the lost event when its timestamp can be trusted, and otherwise by the next event on the key, never by an idle clock', () => {
+  const horizon: Options = { ...base, eventSchema: pinned('1h'), policies: GUARDED };
+  // The reviewer's case: the key was last written at 100; the response arrives at 4100 stamped 0.
+  const e = new Engine(horizon);
+  assert.equal(e.process(approve(100, 'a')).recorded, true);
+  const lost = e.process(approved(0, 'a', 'inv9'));
+  // Not dated at the key's clock (100), which would have the gap over at 3701 while the fact it lost is 4000 seconds younger.
+  assert.deepEqual(lost, { recorded: false, reason: 'timestamp went backwards', gap: { key: keyOf('a'), cause: 'timestamp went backwards', count: 1 } });
+  const d = e.process(pay(4101, 'a', 1, 'inv9'));
+  assert.equal(d.decision!.code, 'history-gap');
+  assert.deepEqual(e.gap(keyOf('a')), { key: keyOf('a'), cause: 'timestamp went backwards', count: 1, at: 4101, clearsAt: 4101 + 3600 + 1 });
+  // The control: had the response been recorded at 4100, the Pay is denied by the policy. The gap denies no less.
+  const control = new Engine(horizon);
+  control.process(approve(100, 'a'));
+  control.process(approved(4100, 'a', 'inv9'));
+  assert.deepEqual(control.process(pay(4101, 'a', 1, 'inv9')).decision, { allowed: false, rules: [1], errors: [] });
+  assert.equal(e.process(pay(4101 + 3600, 'a', 1, 'inv9')).decision!.code, 'history-gap');
+  assert.equal(e.process(pay(4101 + 3601, 'a', 1, 'inv9')).decision!.allowed, true);
+
+  // A timestamp at or after the key's clock is the event's own time: the gap is dated there, and clears a horizon later.
+  const usable = new Engine(horizon);
+  usable.process(approve(100, 'a'));
+  assert.deepEqual(usable.process(malformed(150, 'a')).gap, { key: keyOf('a'), cause: 'field requestId has the wrong type', count: 1, at: 150, clearsAt: 3751 });
+  assert.equal(usable.process(pay(3750, 'a', 1)).decision!.code, 'history-gap');
+  assert.equal(usable.process(pay(3751, 'a', 1)).decision!.allowed, true);
+  // A later loss moves the date later; one without a usable time takes the date away until the next event. It never moves earlier.
+  const moving = new Engine(horizon);
+  moving.process(approve(100, 'a'));
+  assert.equal(moving.process(malformed(150, 'a')).gap!.at, 150);
+  assert.equal(moving.process(malformed(120, 'a')).gap!.at, 150, 'an earlier loss does not move it back');
+  assert.equal(moving.process(malformed(300, 'a')).gap!.at, 300);
+  assert.deepEqual(moving.process(approved(50, 'a')).gap, { key: keyOf('a'), cause: 'timestamp went backwards', count: 4 });
+  assert.deepEqual(moving.process({ ...malformed(0, 'a'), ts: NaN }).gap, { key: keyOf('a'), cause: 'timestamp is not an integer', count: 5 });
+  assert.equal(moving.process(malformed(400, 'a')).gap!.at, undefined, 'still undated: one of its events had no time');
+  moving.process(approve(500, 'a'));
+  assert.deepEqual(moving.gap(keyOf('a')), { key: keyOf('a'), cause: 'field requestId has the wrong type', count: 6, at: 500, clearsAt: 4101 });
+  // `prune(now)` is the other thing that says what time it is.
+  const pruned = new Engine(horizon);
+  pruned.process(approve(100, 'a'));
+  pruned.process(approved(0, 'a'));
+  pruned.prune(9000);
+  assert.deepEqual(pruned.gap(keyOf('a')), { key: keyOf('a'), cause: 'timestamp went backwards', count: 1, at: 9000, clearsAt: 12_601 });
+});
+
+test('a store that tracks no gaps: the engine keeps the gap of a lost history event itself and denies, by process and by processAsync', async () => {
+  /** A store with `record` and nothing else: what a caller's own store is before it takes part in gap tracking. */
+  const bare = (): HistoryStore => { const inner = new MemoryStore(); return { record: (r) => inner.record(r) }; };
+  const a = keyOf('a');
+  const refusals: string[] = [];
+  const e = new Engine({ ...guarded, store: bare(), onRefused: (_, why) => refusals.push(why) });
+  assert.equal(e.process(pay(10, 'a', 1)).decision!.allowed, true);
+  // The approval arrives stamped behind the key's clock, and the store refuses it: the fact the forbid needs is lost.
+  const lost = e.process(approved(9, 'a'));
+  assert.deepEqual(lost, { recorded: false, reason: 'timestamp went backwards', gapError: { key: a, cause: 'timestamp went backwards', error: 'the history store does not track gaps', held: true } });
+  assert.match(refusals[0]!, /^timestamp went backwards; the history store could not record the gap this leaves on partition key .* \(the history store does not track gaps\): this engine is keeping it in memory and denies decisions on its account; no other engine on the store does, and it is gone when the process ends$/);
+  // Held, with no date: the engine does not know the key's clock in someone else's store.
+  assert.deepEqual(e.gaps(), [{ key: a, cause: 'timestamp went backwards', count: 1 }]);
+  assert.deepEqual(e.gap(a), { key: a, cause: 'timestamp went backwards', count: 1 });
+  assert.equal(e.gap(keyOf('b')), null);
+
+  // The payment the approval should have stopped: denied for the gap, and recorded.
+  const sync = e.process(pay(11, 'a', 1));
+  assert.deepEqual([sync.recorded, sync.decision!.allowed, sync.decision!.rules, sync.decision!.code], [true, false, [], 'history-gap']);
+  assert.match(sync.decision!.errors[0]!, /^the history of this partition key has a gap: a history event was refused at 11 \(timestamp went backwards\); decisions on the key are denied until the key's clock reaches 7212 or the gap is acknowledged/);
+  const later = await e.processAsync(pay(12, 'a', 1));
+  assert.deepEqual([later.recorded, later.decision!.allowed, later.decision!.code], [true, false, 'history-gap']);
+  // The first event recorded on the key after the loss dated the gap: it clears max_horizon (2h) and a second after that.
+  assert.deepEqual(e.gap(a), { key: a, cause: 'timestamp went backwards', at: 11, clearsAt: 11 + 7200 + 1, count: 1 });
+  // Another key is not under it.
+  assert.equal(e.process(pay(12, 'b', 1)).decision!.allowed, true);
+  assert.equal((await e.processAsync(pay(12, 'b', 1))).decision!.allowed, true);
+  // The edge is a store's: still a gap one second before, none at `clearsAt`.
+  assert.equal(e.process(pay(7211, 'a', 1)).decision!.code, 'history-gap');
+  assert.equal(e.process(pay(7212, 'a', 1)).decision!.allowed, true);
+  assert.deepEqual(e.gaps(), []);
+
+  // A second loss takes the date away again, and a recorded history-only event dates it as a request does.
+  const again = new Engine({ ...guarded, store: bare() });
+  again.process(malformed(5, 'a'));
+  again.process(pay(20, 'a', 1));
+  assert.equal(again.gap(a)!.at, 20);
+  again.process(malformed(21, 'a'));
+  assert.deepEqual(again.gap(a), { key: a, cause: 'field requestId has the wrong type', count: 2 });
+  assert.equal(again.process(approved(30, 'a', 'other')).recorded, true);
+  assert.deepEqual(again.gap(a), { key: a, cause: 'field requestId has the wrong type', at: 30, clearsAt: 30 + 7200 + 1, count: 2 });
+  assert.equal((await again.processAsync(pay(7230, 'a', 1))).decision!.code, 'history-gap');
+  // The operator's way out, and `prune` for a key nothing is written to.
+  assert.equal(again.acknowledgeGap(a)!.count, 2);
+  assert.equal(again.acknowledgeGap(a), null);
+  assert.equal(again.process(pay(7231, 'a', 1)).decision!.allowed, true);
+  again.process(malformed(7232, 'c'));
+  again.prune(8000);
+  assert.deepEqual(again.gap(keyOf('c')), { key: keyOf('c'), cause: 'field requestId has the wrong type', at: 8000, clearsAt: 8000 + 7200 + 1, count: 1 });
+  again.prune(8000 + 7200);
+  assert.equal(again.gaps().length, 1);
+  again.prune(8000 + 7201);
+  assert.deepEqual(again.gaps(), []);
+  // With no max_horizon nothing clears by itself.
+  const forever = new Engine({ ...guarded, eventSchema: pinned(''), store: bare() });
+  forever.process(malformed(5, 'a'));
+  assert.equal(forever.process(pay(2 ** 40, 'a', 1)).decision!.code, 'history-gap');
+  assert.deepEqual(forever.gap(a), { key: a, cause: 'field requestId has the wrong type', at: 2 ** 40, count: 1 });
+
+  // A store that asks for the decision and then refuses the event has recorded nothing: the gap is as it was.
+  // (One that did move would be cleared by an event stamped far ahead that never entered history.)
+  let commits = true;
+  const kept = new MemoryStore();
+  const flaky: HistoryStore = {
+    record: (r) => {
+      if (commits) return kept.record(r);
+      r.decide?.({ events: [r.event], start: 0 }, r.event);
+      return { recorded: false, reason: 'the commit failed' };
+    },
+  };
+  const k = new Engine({ ...guarded, store: flaky });
+  k.process(malformed(5, 'a'));
+  commits = false;
+  const unrecorded = { recorded: false, reason: 'the commit failed', decision: { allowed: false, rules: [], errors: ['the commit failed'] } };
+  assert.deepEqual(k.process(pay(2 ** 40, 'a', 1)), unrecorded);
+  assert.deepEqual(await k.processAsync(pay(2 ** 40, 'a', 1)), unrecorded);
+  assert.deepEqual(k.gap(a), { key: a, cause: 'field requestId has the wrong type', count: 1 }, 'not dated by an event that was not recorded');
+  commits = true;
+  assert.equal(k.process(pay(11, 'a', 1)).decision!.code, 'history-gap');
+  commits = false;
+  assert.equal(k.process(pay(2 ** 40, 'a', 1)).recorded, false);
+  commits = true;
+  assert.deepEqual(k.gap(a), { key: a, cause: 'field requestId has the wrong type', at: 11, clearsAt: 11 + 7200 + 1, count: 1 }, 'not cleared by one either');
+  assert.equal(k.process(pay(12, 'a', 1)).decision!.code, 'history-gap');
+
+  // A store whose own `openGap` fails is the same case: the engine keeps what the store could not.
+  const inner = new MemoryStore();
+  const failing: HistoryStore = { record: (r) => inner.record(r), openGap: () => { throw new Error('the gap table is down'); }, gaps: () => inner.gaps(), gap: (k) => inner.gap(k), acknowledgeGap: (k) => inner.acknowledgeGap(k) };
+  const f = new Engine({ ...guarded, store: failing });
+  assert.deepEqual(f.process(malformed(5, 'a')).gapError, { key: a, cause: 'field requestId has the wrong type', error: 'the gap table is down', held: true });
+  assert.equal(f.process(pay(6, 'a', 1)).decision!.code, 'history-gap');
+  assert.deepEqual(f.gaps().map((g) => g.key), [a]);
+  assert.equal(f.acknowledgeGap(a)!.count, 1);
+  assert.equal(f.process(pay(7, 'a', 1)).decision!.allowed, true);
+
+  // No room to remember another key: the loss is every key's, not dropped.
+  const many = new Engine({ ...guarded, store: bare() });
+  for (let i = 0; i < MAX_HELD_GAPS; i++) assert.equal(many.process(malformed(5, `p${i}`)).gapError!.key, keyOf(`p${i}`));
+  const over = many.process(malformed(5, 'one-more'));
+  assert.deepEqual(over.gapError, { key: STORE_WIDE, cause: 'field requestId has the wrong type', error: 'the history store does not track gaps', held: true });
+  assert.equal(many.gaps().length, MAX_HELD_GAPS + 1);
+  assert.deepEqual(many.gap('never seen'), { key: STORE_WIDE, cause: 'field requestId has the wrong type', count: 1, storeWide: true });
+  const covered = many.process(pay(6, 'someone-else', 1));
+  assert.equal(covered.decision!.code, 'history-gap');
+  assert.match(covered.decision!.errors[0]!, /^the history store has a store-wide gap, which covers this partition key/);
+  assert.equal((await many.processAsync(pay(6, 'one-more', 1))).decision!.code, 'history-gap');
+  assert.equal(many.process(pay(6, 'p0', 1)).decision!.code, 'history-gap');
+  assert.equal(many.acknowledgeGap(STORE_WIDE)!.storeWide, true);
+  assert.equal(many.process(pay(7, 'someone-else', 1)).decision!.allowed, true);
+  assert.equal(many.process(pay(7, 'p0', 1)).decision!.code, 'history-gap', 'its own gap is still there');
+
+  // 'report' is what it was: the refusal is reported, nothing is kept, and later decisions go ahead.
+  const r = new Engine({ ...guarded, store: bare(), onHistoryGap: 'report' });
+  r.process(pay(10, 'a', 1));
+  assert.deepEqual(r.process(approved(9, 'a')), { recorded: false, reason: 'timestamp went backwards' });
+  assert.deepEqual([r.gaps(), r.gap(a), r.acknowledgeGap(a)], [[], null, null]);
+  assert.equal(r.process(pay(11, 'a', 1)).decision!.allowed, true);
+  assert.equal((await r.processAsync(pay(12, 'a', 1))).decision!.allowed, true);
+});
+
+test('G-32: with no partition pins every refused event that is not known to be a decision event opens the gap on the one key', () => {
+  class Shaped { ts = 5; kind = 'response'; }
+  const one = '[]';
+  const cases: [string, () => unknown, string][] = [
+    ['a logged field of the wrong type', () => malformed(5, 'a'), 'field requestId has the wrong type'],
+    ['a caller that is not the principal', () => { const ev = approved(5, 'a'); ev.logged.set('callerPrincipal', { k: 'entity', type: 'Ops::Agent', id: 'b' }); return ev; }, 'field callerPrincipal does not match the request'],
+    ['an action the schema does not declare', () => ({ ...approved(5, 'a'), action: 'Nope' }), 'unknown action Ops::Action::"Nope"'],
+    ['a kind the event schema does not declare', () => ({ ...approved(5, 'a'), kind: 'mystery' }), 'unknown event kind \'mystery\''],
+    ['`logged` that is not a map', () => ({ ...approved(5, 'a'), logged: 'garbage' }), 'logged is not a Map'],
+    ['an `action` that is not a string', () => ({ ...approved(5, 'a'), action: 7 }), 'the event\'s `action` is not a string'],
+    ['a class instance', () => new Shaped(), 'the event is not a plain object'],
+    ['an accessor `ts`', () => Object.defineProperty({ ...approved(5, 'a') }, 'ts', { get: () => 5, enumerable: true }), 'the event: `ts` is an accessor property; an event must be plain data'],
+    ['not an object at all', () => 'event', 'the event is not an object'],
+    ['null', () => null, 'the event is not an object'],
+    ['a timestamp that is not an integer', () => ({ ...approved(5, 'a'), ts: 1.5 }), 'timestamp is not an integer'],
+    ['a timestamp behind the clock', () => approved(1, 'a'), 'timestamp went backwards'],
+  ];
+  for (const [name, make, reason] of cases) {
+    const refusals: string[] = [];
+    const e = new Engine({ ...base, eventSchema: unpinned(), policies: threshold(100), onRefused: (_, why) => refusals.push(why) });
+    assert.equal(e.process(pay(3, 'a', 1)).decision!.allowed, true, name);
+    const o = e.process(make() as Event);
+    assert.deepEqual([o.recorded, o.reason, o.gapError], [false, reason, undefined], name);
+    assert.deepEqual([o.gap!.key, o.gap!.cause, o.gap!.count], [one, reason, 1], name);
+    assert.deepEqual(refusals, [reason], name);
+    // Everyone's history is that key: the fact is missing from all of it.
+    for (const who of ['a', 'z']) assert.equal(e.process(pay(6, who, 1)).decision!.code, 'history-gap', `${name}: ${who}`);
+    assert.equal(e.acknowledgeGap(one)!.count, 1);
+    assert.equal(e.process(pay(7, 'a', 1)).decision!.allowed, true, name);
+    // Under 'report' the same event changes nothing but the report.
+    const r = new Engine({ ...base, eventSchema: unpinned(), policies: threshold(100), onHistoryGap: 'report' });
+    r.process(pay(3, 'a', 1));
+    const reported = r.process(make() as Event);
+    assert.deepEqual([reported.recorded, reported.gap, reported.gapError, r.gaps().length], [false, undefined, undefined, 0], name);
+    assert.equal(r.process(pay(6, 'a', 1)).decision!.allowed, true, name);
+  }
+  // A refused event that is known to be a decision event is its own deny, and leaves no gap: here as with pins.
+  const e = new Engine({ ...base, eventSchema: unpinned(), policies: threshold(100) });
+  const badRequest = pay(5, 'a', 1);
+  badRequest.logged.set('requestId', long(7n));
+  for (const ev of [badRequest, { ...pay(5, 'a', 1), ts: 1.5 }, { ...pay(5, 'a', 1), action: 'Nope' }]) {
+    const o = e.process(ev);
+    assert.deepEqual([o.recorded, o.decision!.allowed, o.gap], [false, false, undefined]);
+  }
+  assert.deepEqual(e.gaps(), []);
+  // With pins, the shapes that name no key open no gap (the G-04 test above), and the ones that name theirs do.
+  const p = new Engine({ ...base, policies: threshold(100) });
+  assert.equal(p.process({ ...approved(5, 'a'), kind: 'mystery' }).gap, undefined);
+  assert.equal(p.process(null as unknown as Event).gap, undefined);
+  assert.equal(p.process(malformed(5, 'a')).gap!.key, keyOf('a'));
+});
+
+// ---------------------------------------------------------------- G-34: what the store and the engine hand out is not what they hold
+
+test('G-34: changing what `events()`, `gaps()` or `plan()` returned changes nothing the engine decides from', () => {
+  const S = `namespace App { entity User; entity Doc;
+   action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { doc: String, n: Long } } };
+   action "Write" appliesTo { principal: [User], resource: [Doc], context: { input: { doc: String, n: Long } } };
+  }`;
+  const P = `permit (principal, action, resource);
+  forbid (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.doc: context.input.doc } };`;
+  const l = (ts: number, action: string, doc: string) => parseTraceLine(`@${ts} scope(principal: App::User::"bob", resource: App::Doc::"d1") request_context(input: { doc: "${doc}", n: 1 }) App::Action::"${action}"::request(input: { doc: "${doc}", n: 1 }, callerPrincipal: App::User::"bob", callerResource: App::Doc::"d1", requestId: "r", sessionId: "s")`);
+  const verdicts: string[] = [];
+  for (const incremental of [true, false]) {
+    const store = new MemoryStore();
+    const e = new Engine({ policies: P, schema: S, store, incremental });
+    const read = l(0, 'Read', 'public');
+    e.process(read);
+    const key = e.keyOf(read);
+    // The reviewer's change: history is made to say the Read was of "secret". It is made to a copy.
+    const stored = store.events(key)[0]!;
+    (stored.logged.get('input') as Extract<Value, { k: 'record' }>).fields.set('doc', 'secret');
+    stored.logged.delete('callerPrincipal');
+    stored.ts = 999;
+    const again = store.events(key)[0]!;
+    assert.notEqual(again, stored);
+    assert.equal((again.logged.get('input') as Extract<Value, { k: 'record' }>).fields.get('doc'), 'public');
+    assert.deepEqual([again.ts, again.logged.has('callerPrincipal')], [0, true]);
+    // So the two evaluators read the same history, and say the same: nothing read "secret".
+    const d = e.process(l(1, 'Write', 'secret')).decision!;
+    verdicts.push(`${d.allowed} ${JSON.stringify(d.rules)}`);
+    assert.deepEqual(e.process(l(2, 'Write', 'public')).decision, { allowed: false, rules: [1], errors: [] });
+
+    // The plan is a copy too: its index specs are not the ones the store's index is built from.
+    const plan = e.plan();
+    for (const spec of plan.indexes) { spec.keys.length = 0; spec.action = 'Nope'; }
+    plan.conditions.length = 0;
+    assert.deepEqual(e.plan().summary, { conditions: 1, indexed: incremental ? 1 : 0, partial: 0, rescan: incremental ? 0 : 1 });
+    if (incremental) assert.deepEqual(e.plan().indexes.map((x) => [x.action, x.keys.length]), [['Read', 2]]);
+    e.process(l(3, 'Read', 'later'));
+    assert.deepEqual(e.process(l(4, 'Write', 'later')).decision, { allowed: false, rules: [1], errors: [] });
+
+    // And a gap as returned is a description, not the gap.
+    const lost = l(5, 'Read', 'x');
+    lost.kind = 'response';
+    lost.logged.set('requestId', long(1n));
+    const gap = e.process(lost).gap!;
+    gap.count = 0;
+    delete gap.at;
+    for (const g of e.gaps()) g.cause = 'nothing';
+    assert.deepEqual(e.gap(key), { key, cause: 'field requestId has the wrong type', count: 1, at: 5 });
+  }
+  assert.deepEqual(verdicts, ['true [0]', 'true [0]']);
 });

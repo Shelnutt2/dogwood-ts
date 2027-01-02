@@ -291,7 +291,7 @@ const timed = (what: string, trace: string[], differsByDesign?: Case['differsByD
 const GAP = 'The reference\'s `replay` takes the out-of-order response into history, and the `forbid` fires. Here the response is refused (a key\'s time does not run backwards) and leaves a gap on its key, and the request is denied for the gap: the same verdict for another reason. With `onHistoryGap: \'report\'` the request would be allowed.';
 const TIME: Case[] = [
   timed('a response stamped one second behind its own key\'s last event', [at(10, 'Read', 'request'), at(9, 'Read', 'response'), at(11, 'Write', 'request')], {
-    output: '@10 (time point 0): ALLOW  [rules: 0]\n@11 (time point 1): DENY\n    error: the history of this partition key has a gap: a history event was refused at 10 (timestamp went backwards); decisions on the key are denied until the gap is acknowledged (acknowledgeGap)',
+    output: '@10 (time point 0): ALLOW  [rules: 0]\n@11 (time point 1): DENY\n    error: the history of this partition key has a gap: a history event was refused at 11 (timestamp went backwards); decisions on the key are denied until the gap is acknowledged (acknowledgeGap)',
     why: GAP,
   }),
   timed('a response stamped behind another key\'s event only', [at(10, 'Read', 'request', 'bob'), at(9, 'Read', 'response'), at(11, 'Write', 'request')]),

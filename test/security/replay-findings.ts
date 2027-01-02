@@ -17,13 +17,14 @@
  * test/postgres/hardening.pgtest.ts; this is the same ground in the shape of
  * the review, for re-testing.
  */
+import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Engine, MemoryStore, long, parseTraceLine, type Event, type Options, type Value } from '../../src/index.ts';
+import { Engine, MemoryStore, STORE_WIDE, estimateBytes, long, parseTraceLine, type Event, type Options, type Value } from '../../src/index.ts';
 import type { PostgresOutcome } from '../../src/postgres.ts';
 import { CASES, compare, recorded } from '../reference-differential.ts';
-import { approve, approved, base, pay, pinned, schema, threshold } from '../store-fixtures.ts';
+import { approve, approved, base, pay, pinned, schema, threshold, unpinned } from '../store-fixtures.ts';
 
 interface Result { ok: boolean; now: string }
 interface Finding { id: string; observed: string; replay: () => Result | Promise<Result>; needs?: 'postgres' | 'build' }
@@ -71,7 +72,8 @@ forbid (principal, action == App::Action::"Write", resource)
 when temporal { exists (d: String). formerly within 1h (App::Action::"Ping"::request{ input.document: d } && formerly within 1h (App::Action::"Ping"::request{ input.document: d } && formerly within 1s App::Action::"Read"::request{ input.document: d })) };`;
         const request = (ts: number, action: string, doc: string) => line(ts, action, `{ document: "${doc}" }`, `{ document: "${doc}" }`);
         for (const incremental of [true, false]) {
-          const e = new Engine({ schema: docs, policies: nested, incremental });
+          // `maxWindowBytes` is raised: since G-28 a key of these events is full, by default, at about 27,000 of them (64 MiB of heap).
+          const e = new Engine({ schema: docs, policies: nested, incremental, maxWindowBytes: Infinity });
           for (let i = 0; i < 98_000; i++) e.process(request(0, 'Ping', 'old'));
           for (let i = 0; i < 1200; i++) e.process(request(10_000 + 2 * i, 'Ping', 'same'));
           const write = clocked(() => e.process(request(12_400, 'Write', 'x')));
@@ -97,13 +99,13 @@ when temporal { exists (d: String). formerly within 1h (App::Action::"Ping"::req
           ok &&= right.out.decision?.rules[0] === 1 && !ALLOWED(right.out) && prompt(right.ms) && charged.decision?.code === 'step-budget' && !refused.out.recorded && !ALLOWED(refused.out) && prompt(refused.ms);
           out.push(`\`${name}\` on two sets of 8,000: ${verdict(right.out)} in ${seconds(right.ms)} (with stepBudget 5000: ${verdict(charged)}); of 32,000: ${verdict(refused.out)} in ${seconds(refused.ms)} (${refused.out.reason})`);
         }
-        // 3. The same comparison once per event in the window, at one step each. 300 events with sets of 3,000 (the
-        // reviewer's 400 of 4,000 no longer fit one key's maxWindowBytes: the key fills first, which is also a deny).
+        // 3. The same comparison once per event in the window, at one step each. 300 events with sets of 3,000, with
+        // `maxWindowBytes` raised (at the default the key fills first, which is also a deny).
         const policies = `permit (principal, action, resource);
 forbid (principal, action == App::Action::"Check", resource) when temporal { formerly within 1h App::Action::"Read"::request{ input.a: context.input.a } };`;
         const a = strings(3000);
         for (const incremental of [true, false]) {
-          const e = new Engine({ schema: sets, policies, incremental });
+          const e = new Engine({ schema: sets, policies, incremental, maxWindowBytes: Infinity });
           let recorded = 0;
           for (let i = 0; i < 300; i++) if (e.process(withSets(i, 'Read', [...a.slice(1), `"x${i}"`], [])).recorded) recorded++;
           const check = clocked(() => e.process(withSets(300, 'Check', [...a].reverse(), [])));
@@ -303,6 +305,138 @@ forbid (principal, action == App::Action::"Check", resource) when temporal { for
   },
 ];
 
+// ---------------------------------------------------------------- the second pass of the review (G-26 to G-34)
+
+/** `node <flags> test/heap-accounting.ts <args>`: the lines of JSON it prints. */
+function heapAccounting(flags: string[], args: string[]): Promise<Record<string, unknown>[]> {
+  return new Promise((done, failed) => {
+    const env = { ...process.env };
+    delete env['DOGWOOD_ASSERT_INCREMENTAL'];
+    execFile(process.execPath, [...flags, join(import.meta.dirname, '../heap-accounting.ts'), ...args], { maxBuffer: 1 << 26, env }, (err, stdout, stderr) => {
+      if (err) failed(new Error(`${err.message}\n${stderr.slice(-600)}`));
+      else done(stdout.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l) as Record<string, unknown>));
+    });
+  });
+}
+
+const secondPass: Finding[] = [
+  {
+    id: 'G-26',
+    observed: 'the trace reader was quadratic in a run of white space: one valid event whose document name holds 10,000 spaces took 1.45 s to read and 20,000 took 5.45 s (the reference: 0.01 s)',
+    replay() {
+      const line = (n: number) => {
+        const doc = `a${' '.repeat(n)}b`;
+        return `@5 scope(principal: Ops::Agent::"m", resource: Ops::Invoice::"d") request_context(input: { invoice: "${doc}", amount: 1 }) Ops::Action::"Pay"::request(input: { invoice: "${doc}", amount: 1 }, callerPrincipal: Ops::Agent::"m", callerResource: Ops::Invoice::"d", requestId: "r", sessionId: "s")`;
+      };
+      parseTraceLine(line(1000));
+      const out: string[] = [];
+      let ok = true;
+      for (const n of [10_000, 20_000, 1_000_000]) {
+        const text = line(n);
+        const { out: ev, ms } = clocked(() => parseTraceLine(text));
+        ok &&= ms < 500 && (record(ev.logged.get('input')).get('invoice') as string).length === n + 2;
+        out.push(`${n.toLocaleString('en-US')} spaces: ${ms.toFixed(1)} ms`);
+      }
+      let refused = '';
+      try { parseTraceLine(`@5 ${' '.repeat(16 * 1024 * 1024)}`); } catch (e) { refused = (e as Error).message; }
+      ok &&= /longer than the limit of 16777216 characters/.test(refused);
+      return { ok, now: `${out.join('; ')}; a line over 16 Mi characters is refused before it is read (${refused})` };
+    },
+  },
+  {
+    id: 'G-28',
+    observed: 'the in-memory limits counted 2 to 14.8 times less than the heap held, so a store within its default limits ran a 1 GiB heap out of memory (FATAL ERROR ... heap out of memory) and lost all history',
+    async replay() {
+      const [events, keys, small] = await Promise.all([
+        heapAccounting(['--expose-gc'], ['events']),
+        heapAccounting(['--expose-gc', '--max-old-space-size=1024'], ['fill', 'keys']),
+        heapAccounting(['--expose-gc', '--max-old-space-size=1024'], ['fill', 'small']),
+      ]);
+      const ratios = events.map((r) => r['ratio'] as number);
+      const least = Math.min(...ratios), most = Math.max(...ratios);
+      const fills = [...keys, ...small];
+      const ok = events.length >= 81 && least >= 1 / 1.05 && fills.length === 2 && fills.every((r) => (r['heapUsed'] as number) <= 600 * 1024 * 1024);
+      return { ok, now: `over ${events.length} measurements of ${events.length / 3} shapes of event, what is counted is ${least.toFixed(3)} to ${most.toFixed(3)} times what the heap holds (never less); a default store filled until it refuses, under --max-old-space-size=1024, ends at ${fills.map((r) => `${((r['heapUsed'] as number) / 1e6).toFixed(0)} MB of heap (${r['shape'] as string}: ${r['recorded'] as number} events on ${r['keys'] as number} keys)`).join(' and ')}, and does not abort` };
+    },
+  },
+  {
+    id: 'G-32',
+    observed: 'gap state was outside every limit (300,000 refused responses left 300,000 gaps, +129 MB, and prune removed none); a gap for a response stamped behind an idle key\'s clock was over before the lost fact left the window, and the Write was ALLOWed; with no pins a malformed history event opened no gap',
+    replay() {
+      // 1. Refused responses, one per principal, into a store with room for a few hundred keys.
+      const store = new MemoryStore({ maxBytes: 256 * 1024 });
+      const e = new Engine({ ...guarded, store });
+      let wide = 0;
+      for (let i = 0; i < 20_000; i++) if (e.process(malformed(10, `p${i}`)).gap?.storeWide === true) wide++;
+      const held = store.keysHeld, bytes = store.byteSize, storeWide = e.gap(STORE_WIDE);
+      // The store is full, so a request on a new key is refused and denied for that alone.
+      const covered = e.process(pay(11, 'someone-new', 1));
+      const pruned = e.prune(10 + 7201, { dropEmptyKeys: true });
+      const bounded = bytes <= 256 * 1024 && held < 1000 && wide === 20_000 - held && storeWide?.count === wide && !ALLOWED(covered) && pruned.keys === held && store.byteSize === 0 && e.gaps().length === 0;
+      // 2. The reviewer's case 5: the key was last written at 100; the response arrives at 4100, stamped 0.
+      const idle = new Engine({ ...guarded, eventSchema: pinned('1h') });
+      idle.process(approve(100, 'a'));
+      const lost = idle.process(approved(0, 'a', 'inv9'));
+      const write = idle.process(pay(4101, 'a', 1, 'inv9'));
+      const dated = lost.gap !== undefined && lost.gap.at === undefined && write.decision?.code === 'history-gap' && idle.gap(keyOf('a'))?.clearsAt === 4101 + 3601;
+      // 3. No pins: all history is one key, and a malformed or unreadable history event opens its gap.
+      const shapes: unknown[] = [malformed(5, 'a'), { ...approved(5, 'a'), action: 'Nope' }, { ...approved(5, 'a'), kind: 'mystery' }, 'not an event', Object.defineProperty({ ...approved(5, 'a') }, 'ts', { get: () => 5, enumerable: true })];
+      const opened = shapes.map((shape) => {
+        const one = new Engine({ ...guarded, eventSchema: unpinned() });
+        const o = one.process(shape as Event);
+        return o.gap?.key === '[]' && one.process(pay(6, 'b', 1)).decision?.code === 'history-gap';
+      });
+      return { ok: bounded && dated && opened.every(Boolean), now: `20,000 refused responses into a store of 256 KiB: ${held} keys hold a gap each in ${bytes} bytes, the other ${wide} are the one store-wide gap (count ${storeWide?.count}; a request on a new key: ${verdict(covered)}), and prune past the horizon removes all ${pruned.keys} keys and every gap; `
+        + `the late response opens a gap with no date, the Write at 4101 is ${verdict(write)} and dates it (clears at ${idle.gap(keyOf('a'))?.clearsAt}); with no pins ${opened.filter(Boolean).length} of ${shapes.length} malformed or unreadable history events open the gap on [] and the next request is denied` };
+    },
+  },
+  {
+    id: 'G-32 (a store without openGap)',
+    observed: 'over a caller\'s store that has `record` and no gap methods, a response refused for its timestamp was reported with `gapError` and the Write after it was `recorded=true ALLOW`, under the default `onHistoryGap: \'deny\'`',
+    async replay() {
+      const bare = () => { const inner = new MemoryStore(); return { record: (r: Parameters<MemoryStore['record']>[0]) => inner.record(r) }; };
+      const e = new Engine({ ...guarded, store: bare() });
+      e.process(pay(10, 'a', 1));
+      const lost = e.process(approved(9, 'a'));
+      const sync = e.process(pay(11, 'a', 1));
+      const later = await e.processAsync(pay(12, 'a', 1));
+      const other = e.process(pay(12, 'b', 1));
+      const held = e.gap(keyOf('a'));
+      const cleared = e.process(pay(11 + 7200 + 1, 'a', 1));
+      const report = new Engine({ ...guarded, store: bare(), onHistoryGap: 'report' });
+      report.process(pay(10, 'a', 1));
+      report.process(approved(9, 'a'));
+      const reported = report.process(pay(11, 'a', 1));
+      const ok = !lost.recorded && lost.gapError?.held === true && sync.recorded && sync.decision?.code === 'history-gap' && later.decision?.code === 'history-gap'
+        && ALLOWED(other) && held?.at === 11 && held.clearsAt === 7212 && ALLOWED(cleared) && e.gaps().length === 0 && ALLOWED(reported) && report.gaps().length === 0;
+      return { ok, now: `the response is refused (${lost.reason}) with gapError.held=${lost.gapError?.held}: the engine keeps the gap itself; the Write after it is ${verdict(sync)} by process and ${verdict(later)} by processAsync, another key is ${verdict(other)}; the gap is dated by the next event on the key (at ${held?.at}, clears at ${held?.clearsAt}) and the Write at ${11 + 7200 + 1} is ${verdict(cleared)}; under onHistoryGap 'report' the Write is ${verdict(reported)}, as before` };
+    },
+  },
+  {
+    id: 'G-34',
+    observed: 'MemoryStore.events(key) returned the stored objects: after changing one, `incremental: true` answered ALLOW [0] and `incremental: false` DENY [1]',
+    replay() {
+      const out: string[] = [];
+      let ok = true;
+      for (const incremental of [true, false]) {
+        const store = new MemoryStore();
+        const e = new Engine({ ...guarded, store, incremental });
+        e.process(approved(0, 'a', 'public'));
+        const stored = store.events(keyOf('a'))[0]!;
+        record(stored.logged.get('input')).set('invoice', 'secret');
+        const again = record(store.events(keyOf('a'))[0]!.logged.get('input')).get('invoice');
+        const o = e.process(pay(1, 'a', 1, 'secret'));
+        const plan = e.plan();
+        plan.conditions.length = 0;
+        ok &&= again === 'public' && ALLOWED(o) && e.plan().conditions.length === 1;
+        out.push(`incremental: ${incremental}: ${verdict(o)}`);
+      }
+      return { ok, now: `the store hands out copies, so the stored response still says "public" and both evaluators agree (${out.join('; ')}); plan() is a copy too` };
+    },
+  },
+];
+const keyOf = (who: string) => `[{"entity":["Ops::Agent","${who}"]}]`;
+
 const dist = join(import.meta.dirname, '../../dist');
 const build: Finding = {
   id: 'G-15',
@@ -374,7 +508,7 @@ async function postgres(): Promise<Finding[]> {
       id: 'G-08 (Postgres)',
       observed: '1 MB events on one key were all loaded by every decision on it, until the heap was exhausted',
       async replay() {
-        const size = encodeEvent(pay(0, 'a', 1)).length;
+        const size = estimateBytes(pay(0, 'a', 1));
         const { engine, prefix } = await fresh({ ...options, maxWindowBytes: 10 * size + 5, onHistoryGap: 'report' });
         const big = await engine.process(pay(0, 'a', 1, 'x'.repeat(2 * 1024 * 1024)));
         for (let i = 0; i < 10; i++) await engine.process(pay(0, 'a', 1));
@@ -479,11 +613,81 @@ async function postgres(): Promise<Finding[]> {
         return { ok, now: `an unprintable thrown value is ${rejected ? 'a rejected promise' : `a refusal (${unprintable?.reason})`}; release() throwing after COMMIT: recorded=${committed.recorded}, ${verdict(committed)}, ${events} event in the store` };
       },
     },
+    {
+      id: 'G-27',
+      observed: 'a response refused while its key was busy (lockTimeoutMs = 200, a provider holding the key for 600 ms) or the pool was exhausted left no gap: `gapError`, `open gaps: []`, and the following Pay was allowed=true, where the in-memory engine denies',
+      async replay() {
+        // A. The key is held for 700 ms by a decision in progress; lockTimeoutMs is 200.
+        const a = await fresh({ ...guarded }, { lockTimeoutMs: 200 });
+        let release!: () => void;
+        const held = new Promise<void>((r) => { release = r; });
+        let first = true;
+        a.hooks.at = async (point) => { if (point === 'stamped' && first) { first = false; await held; } };
+        const busy = a.engine.process(pay(0, 'a', 1, 'inv1'));
+        await sleep(100);
+        const response = a.engine.process(approved(0, 'a', 'inv1'));
+        setTimeout(release, 700);
+        const lostA = await response;
+        await busy;
+        const payA = await a.engine.process(pay(0, 'a', 1, 'inv1'));
+        // B. No connection is to be had when the response arrives.
+        const inner = newPool(4);
+        let down = false;
+        const pool = { connect: () => (down ? Promise.reject(new Error('timeout exceeded when trying to connect')) : inner.connect()) };
+        const b = await fresh({ ...guarded }, { pool });
+        const other = attach({ ...guarded }, b.prefix);
+        down = true;
+        const lostB = await b.engine.process(approved(0, 'a', 'inv1'));
+        const during = await b.engine.process(pay(0, 'a', 1, 'inv1'));
+        down = false;
+        const payB = await b.engine.process(pay(0, 'a', 1, 'inv1'));
+        const elsewhere = await other.process(pay(0, 'a', 1, 'inv1'));
+        const reported = await b.engine.close();
+        const ok = !lostA.recorded && lostA.gap?.count === 1 && payA.decision?.code === 'history-gap'
+          && !lostB.recorded && lostB.gapError?.pending === true && during.decision?.code === 'history-gap' && payB.recorded && payB.decision?.code === 'history-gap'
+          && elsewhere.decision?.code === 'history-gap' && reported.length === 0;
+        return { ok, now: `A: the gap waits ten times lockTimeoutMs for the key and is recorded (gap count ${lostA.gap?.count}); the Pay afterwards: ${verdict(payA)}. `
+          + `B: gapError.pending=${lostB.gapError?.pending}, the engine keeps the gap: a Pay while the pool is still down is ${verdict(during)}, the next one writes the gap in its own transaction and is ${verdict(payB)}, and a second engine then answers ${verdict(elsewhere)}; close() reports ${reported.length} still pending` };
+      },
+    },
+    {
+      id: 'G-31',
+      observed: 'the Postgres byte limits counted encoded text: an event of 49,900 longs (998,357 bytes of text, 1,597,398 by the estimate) was `recorded=false` in Engine and `recorded=true allowed=true` in PostgresEngine',
+      async replay() {
+        // An event whose stored text is under the limit and whose size is over it, and one under both.
+        const big = pay(0, 'a', 1, 'x'.repeat(1000)), small = pay(0, 'a', 1, 'x'.repeat(100));
+        const limits = { ...options, maxEventBytes: 4000, onHistoryGap: 'report' as const };
+        const { engine, prefix } = await fresh(limits);
+        const memory = new Engine(limits);
+        const inMemory = [memory.process(big), memory.process(small)], inPostgres = [await engine.process(big), await engine.process(small)];
+        const sizes = await rows(`SELECT size::text AS size, octet_length(event)::text AS text FROM public."${prefix}events"`);
+        const same = inMemory.every((m, i) => m.recorded === inPostgres[i]!.recorded && m.reason === inPostgres[i]!.reason);
+        const ok = same && !inPostgres[0]!.recorded && inPostgres[1]!.recorded && encodeEvent(big).length < 4000 && estimateBytes(big) > 4000 && sizes.length === 1 && Number(sizes[0]!['size']) === estimateBytes(small);
+        return { ok, now: `an event of ${encodeEvent(big).length} bytes of text and ${estimateBytes(big)} by the estimate, with maxEventBytes 4000: Engine recorded=${inMemory[0]!.recorded}, PostgresEngine recorded=${inPostgres[0]!.recorded} (${inPostgres[0]!.reason}); a smaller one is recorded by both, and its row carries size ${sizes[0]?.['size']} (its text is ${sizes[0]?.['text']} bytes)` };
+      },
+    },
+    {
+      id: 'G-32 (Postgres)',
+      observed: 'the same for the Postgres store: `keys` rows that hold only a gap, and no gap for a malformed history event when all history is one key',
+      async replay() {
+        const { engine, prefix, hooks } = await fresh({ ...guarded, eventSchema: unpinned() });
+        let now = 1000;
+        hooks.now = () => now;
+        const lost = await engine.process({ ...approved(0, 'a'), kind: 'mystery' });
+        const denied = await attach({ ...guarded, eventSchema: unpinned() }, prefix, { now: () => now }).process(pay(0, 'b', 1));
+        const before = await count(`${prefix}keys`);
+        now = 1000 + 7201;
+        const pruned = await engine.prune({ dropEmptyKeys: true });
+        const left = await rows(`SELECT key FROM public."${prefix}keys" WHERE live = 0`);
+        const ok = lost.gap?.key === '[]' && denied.decision?.code === 'history-gap' && before === 1 && left.length === 0 && (await engine.gaps()).length === 0;
+        return { ok, now: `an event of an undeclared kind, with no pins: gap on ${lost.gap?.key}, and another engine answers ${verdict(denied)} to another principal; past the horizon, prune clears the gap and drops ${pruned.keys} key row, leaving ${left.length} rows that hold nothing` };
+      },
+    },
     { id: 'cleanup', observed: '', async replay() { await cleanup(); await admin.end().catch(() => undefined); return { ok: true, now: '' }; } },
   ];
 }
 
-const all: Finding[] = [...memory];
+const all: Finding[] = [...memory, ...secondPass];
 const notRun: string[] = [];
 if (existsSync(join(dist, 'internal/test-hooks.js'))) all.push(build);
 else notRun.push(`${build.id}: NOT RUN (there is no dist/: run \`npm run build\` first). The reviewer observed: ${build.observed}`);
@@ -493,7 +697,7 @@ if (process.env['DOGWOOD_PG_URL']) {
   finish = store.pop();
   all.push(...store);
 } else {
-  for (const id of ['G-02', 'G-06', 'G-08 (Postgres)', 'G-16', 'G-17', 'G-04 (Postgres)', 'G-24/G-25']) notRun.push(`${id}: NOT RUN (DOGWOOD_PG_URL is not set: start a cluster with \`scripts/pg-test-cluster.sh start\`)`);
+  for (const id of ['G-02', 'G-06', 'G-08 (Postgres)', 'G-16', 'G-17', 'G-04 (Postgres)', 'G-24/G-25', 'G-27', 'G-31', 'G-32 (Postgres)']) notRun.push(`${id}: NOT RUN (DOGWOOD_PG_URL is not set: start a cluster with \`scripts/pg-test-cluster.sh start\`)`);
 }
 
 let stillOpen = 0;

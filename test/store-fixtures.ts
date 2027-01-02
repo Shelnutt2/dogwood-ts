@@ -198,3 +198,12 @@ export function gate(held: string[], answer: (invoice: string) => boolean = () =
   };
   return { implementation, calls, release, waiting: (invoice: string) => waiting.get(invoice)?.length ?? 0 };
 }
+
+/**
+ * The own properties of an event as plain objects, for comparing a stored
+ * event (whose object, and whose entities' objects, inherit nothing) with the
+ * event it was made from by `deepStrictEqual`, which compares prototypes.
+ */
+export function plainEvent(ev: Event): Event {
+  return { ...ev, entities: new Map([...ev.entities].map(([id, data]): [string, EntityData] => [id, { ...data }])) };
+}

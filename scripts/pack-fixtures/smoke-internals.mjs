@@ -126,7 +126,10 @@ async function locksAndStamps(label) {
   assert.equal(stamps.length, 2);
   for (const q of stamps) {
     assert.match(q.text, /clock_timestamp\(\)/, `${label}: the stamp is the database clock`);
-    assert.equal(q.values.length, 3, 'and no time is sent from the client');
+    // The key's lock id, the key, the event's size, and the lock id of the store-wide gap's row: no time among them.
+    assert.equal(q.values.length, 4, 'and no time is sent from the client');
+    assert.match(String(q.values[2]), /^[0-9]+$/);
+    assert.match(String(q.values[3]), /^-?[0-9]{6,}$/);
     assert.notEqual(q.values[0], '1');
   }
 }

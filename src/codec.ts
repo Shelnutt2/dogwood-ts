@@ -20,7 +20,7 @@
  * slightly different event.
  */
 import { DogwoodError } from './lexer.ts';
-import { UnreadableValue, asUnreadable } from './snapshot.ts';
+import { UnreadableValue, asUnreadable, storedEntity, storedEvent } from './snapshot.ts';
 import { asciiJson } from './store.ts';
 import type { EntityData, EntityUid, Event } from './trace.ts';
 import type { Value } from './values.ts';
@@ -149,25 +149,18 @@ export function decodeEvent(text: string, ts: number): Event {
   const keys = Object.keys(j).sort().join();
   if (keys !== 'action,context,entities,kind,logged,ns,principal,resource,v') return corrupt('unexpected fields');
   if (j['v'] !== EVENT_FORMAT) return corrupt(`unknown format version ${JSON.stringify(j['v'])}`);
-  // No prototype, as for an event copied at the boundary: an event without a principal has no `principal` at all.
-  const ev: Event = Object.assign(Object.create(null) as Event, {
-    ts,
-    ns: strIn(j['ns'], 'namespace'),
-    action: strIn(j['action'], 'action'),
-    kind: strIn(j['kind'], 'kind'),
-    logged: fieldsIn(j['logged'], 0),
-    context: fieldsIn(j['context'], 0),
-    entities: new Map(),
-  });
-  if (j['principal'] !== null) ev.principal = uidIn(j['principal']);
-  if (j['resource'] !== null) ev.resource = uidIn(j['resource']);
+  // The object an event copied at the boundary is (`storedEvent`): it inherits nothing, and an event without a principal has no `principal` at all.
+  const ev: Event = storedEvent(
+    ts, strIn(j['ns'], 'namespace'), strIn(j['action'], 'action'), strIn(j['kind'], 'kind'), fieldsIn(j['logged'], 0), fieldsIn(j['context'], 0), new Map(),
+    j['principal'] !== null ? uidIn(j['principal']) : undefined, j['resource'] !== null ? uidIn(j['resource']) : undefined,
+  );
   for (const item of arrIn(j['entities'], 'entities')) {
     const e = arrIn(item, 'entity');
     if (e.length !== 3 && e.length !== 4) corrupt('entity is malformed');
     const id = strIn(e[0], 'entity uid');
     if (ev.entities.has(id)) corrupt(`duplicate entity ${JSON.stringify(id)}`);
-    const data: EntityData = { attrs: fieldsIn(e[1], 0), parents: arrIn(e[2], 'entity parents').map(uidIn) };
-    if (e.length === 4) data.tags = fieldsIn(e[3], 0);
+    const attrs = fieldsIn(e[1], 0), parents = arrIn(e[2], 'entity parents').map(uidIn);
+    const data: EntityData = storedEntity(attrs, parents, e.length === 4 ? fieldsIn(e[3], 0) : undefined);
     ev.entities.set(id, data);
   }
   return ev;

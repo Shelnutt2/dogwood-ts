@@ -14,6 +14,26 @@ export function own<T extends object, K extends keyof T>(o: T | null | undefined
 }
 
 /**
+ * Make the objects of class `ctor` inherit nothing: its prototype object is
+ * given no prototype of its own, loses `constructor`, and is frozen. A
+ * property such an object does not have is then undefined whatever
+ * `Object.prototype` holds, as for an object with no prototype at all, and
+ * nothing can be added for it to inherit.
+ *
+ * This is how an object that is read very often gets that safety. An object
+ * made with no prototype (`Object.create(null)`, `{ __proto__: null }`) is a
+ * hash table to V8, and reading a field of one costs many times what it
+ * costs on an object with a fixed layout, which is what a class's are.
+ */
+export function bare<T extends abstract new (...args: never[]) => object>(ctor: T): T {
+  const proto = ctor.prototype as { constructor?: unknown };
+  Object.setPrototypeOf(proto, null);
+  delete proto.constructor;
+  Object.freeze(proto);
+  return ctor;
+}
+
+/**
  * A frozen copy of `o` holding only its own properties named in `keys`, with
  * no prototype. Each property is read exactly once.
  */

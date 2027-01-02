@@ -17,7 +17,7 @@ const admin = newPool(2);
 const rows = async (sql: string, values: unknown[] = []) => (await admin.query(sql, values)).rows as Record<string, string | null>[];
 const verdict = (o: PostgresOutcome) => o.decision?.allowed;
 const on = { cache: {} };
-const WINDOW_READ = /^\s*SELECT ts::text AS ts, (CASE WHEN run|event FROM)/;
+const WINDOW_READ = /^\s*SELECT ts::text AS ts, size::text AS size, (CASE WHEN run|event FROM)/;
 /** What an outcome says, without the store's stamps. */
 const said = (o: PostgresOutcome) => ({ recorded: o.recorded, reason: o.reason, decision: o.decision });
 const ALLOW = { allowed: true, rules: [0], errors: [] };

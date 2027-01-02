@@ -25,6 +25,12 @@ export interface HistoryIndex {
   append(event: Event): void;
   /** `event`, the key's oldest live event, was dropped. */
   evict(event: Event): void;
+  /**
+   * An upper estimate of the heap bytes the index holds, in the measure of
+   * `estimateBytes`. A store counts it against its own limit. An index that
+   * does not say is counted as nothing.
+   */
+  readonly bytes?: number;
 }
 /** Makes the indexes one engine's policies need. Handed to a store with each record request. */
 export interface HistoryIndexer {
@@ -63,6 +69,20 @@ export interface Bucket {
 }
 
 const COMPACT_AT = 64;
+
+// What the index holds, in heap bytes on V8 (the measure of `estimateBytes` in store.ts), each an upper figure.
+/** An index over nothing: the object, its list of descents and its map of specs. */
+const INDEX_BYTES = 400;
+/** A spec's map of buckets, when the first event is filed under it, with its entry in the map of specs. */
+const SPEC_BYTES = 240;
+/** A bucket key: its entry in the spec's map at the table's largest, and its text at two bytes a character. */
+const keyBytes = (key: string): number => 56 + 64 + 2 * key.length;
+/** A bucket's object and its two arrays at their first size, when its second event arrives. */
+const BUCKET_BYTES = 480;
+/** One position in a bucket, at the slack an array grows with, and its running total. */
+const POSTING_BYTES = 12, TOTAL_BYTES = 44;
+/** One entry of the list of descents. */
+const DESCENT_BYTES = 12;
 
 /** The logged value at `path`, as the evaluator's `field` reads it. */
 export function logged(ev: Event, path: readonly string[]): Value | undefined {
@@ -177,6 +197,8 @@ export class KeyIndex implements HistoryIndex {
   private lastTs = -Infinity;
   /** By spec id; a spec has a map only once an event is filed under it, so a key costs nothing for the specs it never meets. */
   private buckets = new Map<number, Map<string, Bucket | number>>();
+  /** What the index holds, as an upper estimate of heap bytes: added to and taken from as the structure grows and shrinks. */
+  bytes = INDEX_BYTES;
 
   constructor(indexer: Indexer) {
     this.indexer = indexer;
@@ -218,7 +240,7 @@ export class KeyIndex implements HistoryIndex {
   append(ev: Event): void {
     const at = this.next++;
     if (this.broken !== undefined) return;
-    if (ev.ts < this.lastTs && at > this.first) this.descents.push(at);
+    if (ev.ts < this.lastTs && at > this.first) { this.descents.push(at); this.bytes += DESCENT_BYTES; }
     this.lastTs = ev.ts;
     const ids = this.indexer.specsFor(ev);
     if (!ids) return;
@@ -228,19 +250,20 @@ export class KeyIndex implements HistoryIndex {
         const key = this.keyOf(spec, ev);
         if (key === undefined) continue;
         let map = this.buckets.get(id);
-        if (!map) this.buckets.set(id, (map = new Map()));
+        if (!map) { this.buckets.set(id, (map = new Map())); this.bytes += SPEC_BYTES; }
         const had = map.get(key);
         if (spec.sum) {
           const v = logged(ev, spec.sum)!;
           const amount = typeof v === 'object' && v.k === 'long' ? v.v : 0n;
           let b = had as Bucket | undefined;
-          if (!b) map.set(key, (b = { pos: [], head: 0, cum: [], base: 0 }));
+          if (!b) { map.set(key, (b = { pos: [], head: 0, cum: [], base: 0 })); this.bytes += keyBytes(key) + BUCKET_BYTES; }
           const before = b.cum!.length ? b.cum![b.cum!.length - 1]! : b.base;
           b.pos.push(at);
           b.cum!.push(add(before, amount));
-        } else if (had === undefined) map.set(key, at); // one entry: no array yet
-        else if (typeof had === 'number') map.set(key, { pos: [had, at], head: 0, base: 0 });
-        else had.pos.push(at);
+          this.bytes += POSTING_BYTES + TOTAL_BYTES;
+        } else if (had === undefined) { map.set(key, at); this.bytes += keyBytes(key); } // one entry: no array yet
+        else if (typeof had === 'number') { map.set(key, { pos: [had, at], head: 0, base: 0 }); this.bytes += BUCKET_BYTES; }
+        else { had.pos.push(at); this.bytes += POSTING_BYTES; }
       }
     } catch (e) {
       this.broken = `an event could not be indexed: ${e instanceof Error ? e.message : String(e)}`;
@@ -252,7 +275,7 @@ export class KeyIndex implements HistoryIndex {
     if (this.broken !== undefined) return;
     if (at >= this.next) { this.broken = 'more events were dropped than were appended'; return; }
     // A step down from the dropped event to the next no longer counts: the pair is gone.
-    while (this.descents.length && this.descents[0]! <= this.first) this.descents.shift();
+    while (this.descents.length && this.descents[0]! <= this.first) { this.descents.shift(); this.bytes -= DESCENT_BYTES; }
     const ids = this.indexer.specsFor(ev);
     if (!ids) return;
     try {
@@ -267,15 +290,21 @@ export class KeyIndex implements HistoryIndex {
         if (typeof b === 'number') {
           if (b !== at) { this.broken = 'the index does not hold the event being dropped'; return; }
           map.delete(key);
+          this.bytes -= keyBytes(key);
           continue;
         }
         if (!b || b.pos[b.head] !== at) { this.broken = 'the index does not hold the event being dropped'; return; }
         if (b.cum) b.base = b.cum[b.head]!;
         b.head++;
-        if (b.head === b.pos.length) map.delete(key);
-        else if (b.head >= COMPACT_AT && b.head * 2 >= b.pos.length) {
+        // A bucket is counted at its key, its object, and each position its array physically holds (but for the two a bucket without totals starts with).
+        const each = b.cum ? POSTING_BYTES + TOTAL_BYTES : POSTING_BYTES;
+        if (b.head === b.pos.length) {
+          map.delete(key);
+          this.bytes -= keyBytes(key) + BUCKET_BYTES + (b.cum ? b.pos.length : b.pos.length - 2) * each;
+        } else if (b.head >= COMPACT_AT && b.head * 2 >= b.pos.length) {
           b.pos.splice(0, b.head);
           b.cum?.splice(0, b.head);
+          this.bytes -= b.head * each;
           b.head = 0;
         }
       }

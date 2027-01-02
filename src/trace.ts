@@ -35,6 +35,21 @@ const fail = (m: string): never => { throw new DogwoodError(m); };
 /** The reference's limit on the nesting of one value. */
 const MAX_VALUE_DEPTH = 128;
 
+/**
+ * Longest line `parseTraceLine` reads, in UTF-16 code units: the reference's
+ * bound on all the strings of one event together (`MAX_EVENT_STRING_LENGTH`
+ * in snapshot.ts). The engine takes no event with more text than that, and
+ * here the line's punctuation, white space and escapes count against the
+ * same number. The reference's reader has no such bound; a longer line is
+ * refused here before any of it is scanned.
+ *
+ * What a line costs is linear in its length: one pass per level of nesting
+ * (at most 129 of them, `MAX_VALUE_DEPTH`), a few nanoseconds a character
+ * each, plus the decoding of its escapes. test/trace-linearity.test.ts holds
+ * that for a run of each kind of character at each place in a line.
+ */
+export const MAX_TRACE_LINE_LENGTH = 16 * 1024 * 1024;
+
 // Rust's `char::is_whitespace` (Unicode White_Space). Not JavaScript's `\s`: that has U+FEFF and lacks U+0085.
 const WS = '\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
 const FIRST_WS = new RegExp(`[${WS}]`);
@@ -52,37 +67,48 @@ function trimEnd(s: string): string {
   return j < s.length ? s.slice(0, j) : s;
 }
 const trim = (s: string): string => trimEnd(trimStart(s));
+/** Index of the first white-space character of `s`; -1 if there is none. One character class, so one pass. */
+const firstSpace = (s: string): number => s.search(FIRST_WS);
 
 /** What a value position holds: a value, `null`, or text that claims an extension type Cedar does not accept. */
 type Read = Value | UnreadableValue | null;
 
+// Character codes the scanners below look for.
+const QUOTE = 34, BACKSLASH = 92, OPEN_PAREN = 40, CLOSE_PAREN = 41, OPEN_BRACKET = 91, CLOSE_BRACKET = 93, OPEN_BRACE = 123, CLOSE_BRACE = 125;
+/** +1 for an opening bracket of any kind, -1 for a closing one, 0 for anything else. The reference counts all three kinds as one. */
+function bracket(c: number): number {
+  return c === OPEN_PAREN || c === OPEN_BRACKET || c === OPEN_BRACE ? 1 : c === CLOSE_PAREN || c === CLOSE_BRACKET || c === CLOSE_BRACE ? -1 : 0;
+}
+
 /** Split on top-level occurrences of `delim`, ignoring those inside `()`, `[]`, `{}` or double quotes. */
 function splitTopLevel(s: string, delim: string): string[] {
   const out: string[] = [];
+  const d = delim.charCodeAt(0);
   let depth = 0, inStr = false, from = 0;
   for (let i = 0; i < s.length; i++) {
-    const c = s[i]!;
-    if (c === '\\' && inStr) i++;
-    else if (c === '"') inStr = !inStr;
-    else if (inStr) continue;
-    else if (c === '(' || c === '[' || c === '{') depth++;
-    else if (c === ')' || c === ']' || c === '}') depth--;
-    else if (c === delim && depth === 0) { out.push(s.slice(from, i)); from = i + 1; }
+    const c = s.charCodeAt(i);
+    if (inStr) {
+      if (c === BACKSLASH) i++;
+      else if (c === QUOTE) inStr = false;
+    } else if (c === QUOTE) inStr = true;
+    else if (c === d && depth === 0) { out.push(s.slice(from, i)); from = i + 1; }
+    else depth += bracket(c);
   }
   out.push(s.slice(from));
   return out;
 }
 /** Split on the first top-level `delim`, or null. */
 function splitTopLevelOnce(s: string, delim: string): [string, string] | null {
+  const d = delim.charCodeAt(0);
   let depth = 0, inStr = false;
   for (let i = 0; i < s.length; i++) {
-    const c = s[i]!;
-    if (c === '\\' && inStr) i++;
-    else if (c === '"') inStr = !inStr;
-    else if (inStr) continue;
-    else if (c === '(' || c === '[' || c === '{') depth++;
-    else if (c === ')' || c === ']' || c === '}') depth--;
-    else if (c === delim && depth === 0) return [s.slice(0, i), s.slice(i + 1)];
+    const c = s.charCodeAt(i);
+    if (inStr) {
+      if (c === BACKSLASH) i++;
+      else if (c === QUOTE) inStr = false;
+    } else if (c === QUOTE) inStr = true;
+    else if (c === d && depth === 0) return [s.slice(0, i), s.slice(i + 1)];
+    else depth += bracket(c);
   }
   return null;
 }
@@ -90,14 +116,15 @@ function splitTopLevelOnce(s: string, delim: string): [string, string] | null {
 function matchingParen(s: string): number {
   let depth = 0, inStr = false;
   for (let i = 0; i < s.length; i++) {
-    const c = s[i]!;
-    if (c === '\\' && inStr) i++;
-    else if (c === '"') inStr = !inStr;
-    else if (inStr) continue;
-    else if (c === '(' || c === '[' || c === '{') depth++;
-    else if (c === ')' || c === ']' || c === '}') {
-      if (depth === 0 && c === ')') return i;
-      depth--;
+    const c = s.charCodeAt(i);
+    if (inStr) {
+      if (c === BACKSLASH) i++;
+      else if (c === QUOTE) inStr = false;
+    } else if (c === QUOTE) inStr = true;
+    else {
+      const b = bracket(c);
+      if (b < 0 && depth === 0 && c === CLOSE_PAREN) return i;
+      depth += b;
     }
   }
   return -1;
@@ -106,52 +133,58 @@ function matchingParen(s: string): number {
 function matchingBrace(s: string): number {
   let depth = 0, inStr = false;
   for (let i = 0; i < s.length; i++) {
-    const c = s[i]!;
-    if (c === '\\' && inStr) i++;
-    else if (c === '"') inStr = !inStr;
-    else if (inStr) continue;
-    else if (c === '{') depth++;
-    else if (c === '}' && --depth === 0) return i;
+    const c = s.charCodeAt(i);
+    if (inStr) {
+      if (c === BACKSLASH) i++;
+      else if (c === QUOTE) inStr = false;
+    } else if (c === QUOTE) inStr = true;
+    else if (c === OPEN_BRACE) depth++;
+    else if (c === CLOSE_BRACE && --depth === 0) return i;
   }
   return -1;
 }
 /** Index of the first top-level `target`; -1 if there is none. */
 function topLevelChar(s: string, target: string): number {
+  const t = target.charCodeAt(0);
   let depth = 0, inStr = false;
   for (let i = 0; i < s.length; i++) {
-    const c = s[i]!;
-    if (c === '\\' && inStr) i++;
-    else if (c === '"') inStr = !inStr;
-    else if (inStr) continue;
-    else if (c === target && depth === 0) return i;
-    else if (c === '(' || c === '[' || c === '{') depth++;
-    else if (c === ')' || c === ']' || c === '}') depth--;
+    const c = s.charCodeAt(i);
+    if (inStr) {
+      if (c === BACKSLASH) i++;
+      else if (c === QUOTE) inStr = false;
+    } else if (c === QUOTE) inStr = true;
+    else if (c === t && depth === 0) return i;
+    else depth += bracket(c);
   }
   return -1;
 }
-/** Index of the first unescaped `"` in `s`; -1 if there is none. */
-function findUnescapedQuote(s: string): number {
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] === '\\') i++;
-    else if (s[i] === '"') return i;
+/** Index of the first unescaped `"` of `s` at or after `from`; -1 if there is none. */
+function findUnescapedQuote(s: string, from = 0): number {
+  for (let i = from; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 92) i++;
+    else if (c === 34) return i;
   }
   return -1;
 }
-/** In `Ns::Type::"id"`, the index of the `::` before the id's opening quote: the one whose string runs to the end of `s`. */
+/**
+ * In `Ns::Type::"id"`, the index of the `::` before the id's opening quote:
+ * the one whose string runs to the end of `s`. One pass in all: the search
+ * from one `::"` stops at the next unescaped quote, which is no later than
+ * the quote of the next `::"` (the character before that quote is a colon,
+ * so it is never the second character of an escape).
+ */
 function findEntityQuoteOpen(s: string): number {
   for (let from = 0; ;) {
     const at = s.indexOf('::"', from);
     if (at < 0) return -1;
-    const close = findUnescapedQuote(s.slice(at + 3));
-    if (close >= 0 && at + 3 + close === s.length - 1) return at;
+    if (findUnescapedQuote(s, at + 3) === s.length - 1) return at;
     from = at + 3;
   }
 }
 /** Is `s` exactly one double-quoted string literal? */
 function isOneStringLiteral(s: string): boolean {
-  if (s[0] !== '"') return false;
-  const close = findUnescapedQuote(s.slice(1));
-  return close >= 0 && close + 2 === s.length;
+  return s.length >= 2 && s.charCodeAt(0) === 34 && findUnescapedQuote(s, 1) === s.length - 1;
 }
 
 const HEX = /^[0-9a-fA-F]$/;
@@ -170,43 +203,52 @@ function scalar(hex: string): string | null {
  * included, as the reference leaves it.
  */
 function unescape(s: string): string {
-  if (!s.includes('\\')) return s;
-  let out = '';
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i]!;
-    if (c !== '\\') { out += c; continue; }
-    const e = s[++i];
-    switch (e) {
-      case undefined: out += '\\'; break;
-      case '"': case '\\': case '\'': out += e; break;
-      case 'n': out += '\n'; break;
-      case 't': out += '\t'; break;
-      case 'r': out += '\r'; break;
-      case '0': out += '\0'; break;
+  let at = s.indexOf('\\');
+  if (at < 0) return s;
+  // Pieces, joined once at the end. Text between escapes is taken whole, and so is an escape that stays as written.
+  const out: string[] = [];
+  let from = 0;
+  while (at >= 0) {
+    /** What the escape at `at` stands for (undefined: itself), and the index of its last character. */
+    let piece: string | undefined, last = at + 1;
+    switch (s[last]) {
+      case undefined: last = at; break;
+      case '"': piece = '"'; break;
+      case '\\': piece = '\\'; break;
+      case '\'': piece = '\''; break;
+      case 'n': piece = '\n'; break;
+      case 't': piece = '\t'; break;
+      case 'r': piece = '\r'; break;
+      case '0': piece = '\0'; break;
       case 'u': {
-        if (s[i + 1] !== '{') { out += '\\u'; break; }
-        const end = s.indexOf('}', i + 2);
-        const hex = s.slice(i + 2, end < 0 ? s.length : end);
-        const decoded = end >= 0 && !hex.startsWith('_') ? scalar(hex.replace(/_/g, '')) : null;
-        out += decoded ?? `\\u{${hex}${end >= 0 ? '}' : ''}`;
-        i = end < 0 ? s.length : end;
+        if (s[last + 1] !== '{') break;
+        const end = s.indexOf('}', last + 2);
+        if (end < 0) { last = s.length - 1; break; }
+        const hex = s.slice(last + 2, end);
+        piece = (hex.startsWith('_') ? null : scalar(hex.replace(/_/g, ''))) ?? undefined;
+        last = end;
         break;
       }
       case 'x': {
         let hex = '';
-        while (hex.length < 2 && i + 1 < s.length && HEX.test(s[i + 1]!)) hex += s[++i];
-        out += (hex ? scalar(hex) : null) ?? `\\x${hex}`;
+        while (hex.length < 2 && last + 1 < s.length && HEX.test(s[last + 1]!)) hex += s[++last];
+        piece = (hex ? scalar(hex) : null) ?? undefined;
         break;
       }
-      default: {
+      default:
         // One character, which may be a surrogate pair.
-        const cp = s.codePointAt(i)!;
-        out += '\\' + String.fromCodePoint(cp);
-        if (cp > 0xffff) i++;
-      }
+        if (s.codePointAt(last)! > 0xffff) last++;
     }
+    if (piece !== undefined) {
+      if (at > from) out.push(s.slice(from, at));
+      out.push(piece);
+      from = last + 1;
+    }
+    at = s.indexOf('\\', last + 1);
   }
-  return out;
+  if (from === 0) return s;
+  if (from < s.length) out.push(s.slice(from));
+  return out.join('');
 }
 function unquote(text: string): string {
   const s = trim(text);
@@ -305,9 +347,10 @@ function args(src: string): Map<string, Value> {
   return out;
 }
 
-function entityRef(text: string, what: string): EntityUid {
+/** `what` names the text in the error, and is only asked when there is one. */
+function entityRef(text: string, what: () => string): EntityUid {
   const v = value(text, 0);
-  if (v === null || typeof v !== 'object' || v.k !== 'entity') return fail(`${what} is not an entity ref \`Ns::Type::"id"\``);
+  if (v === null || typeof v !== 'object' || v.k !== 'entity') return fail(`${what()} is not an entity ref \`Ns::Type::"id"\``);
   return { type: v.type, id: v.id };
 }
 
@@ -332,11 +375,12 @@ function entities(src: string): Map<string, EntityData> {
       if (!rest.startsWith('in')) fail(`entities entry \`${name}\` has trailing text after its record; expected \`in [ ... ]\`, found \`${rest}\``);
       const list = trimStart(rest.slice(2));
       if (list.length < 2 || !list.startsWith('[') || !list.endsWith(']')) fail(`entities entry \`${name}\` parents must be a bracketed list \`in [ ... ]\`, found \`${list}\``);
-      for (const item of splitTopLevel(list.slice(1, -1), ',')) {
-        if (trim(item) !== '') data.parents.push(entityRef(item, `entities entry \`${name}\` parent \`${trim(item)}\``));
+      for (const raw of splitTopLevel(list.slice(1, -1), ',')) {
+        const item = trim(raw);
+        if (item !== '') data.parents.push(entityRef(item, () => `entities entry \`${name}\` parent \`${item}\``));
       }
     }
-    const key = uid(entityRef(name, `entities entry \`${name}\` key`));
+    const key = uid(entityRef(name, () => `entities entry \`${name}\` key`));
     if (out.has(key)) fail(`entities envelope has a duplicate uid \`${name}\``);
     out.set(key, data);
   }
@@ -355,14 +399,16 @@ function entities(src: string): Map<string, EntityData> {
  * the reference) but is not a safe integer, and the engine refuses that too.
  */
 export function parseTraceLine(text: string): Event {
+  if (typeof text !== 'string') return fail('a trace line is text');
+  if (text.length > MAX_TRACE_LINE_LENGTH) return fail(`a trace line longer than the limit of ${MAX_TRACE_LINE_LENGTH} characters`);
   const line = trim(text);
   if (!line.startsWith('@')) fail('timepoint must start with `@`');
-  const gap = FIRST_WS.exec(line);
-  if (!gap) fail('expected whitespace after timestamp');
-  const stamp = trim(line.slice(1, gap!.index));
+  const gap = firstSpace(line);
+  if (gap < 0) fail('expected whitespace after timestamp');
+  const stamp = trim(line.slice(1, gap));
   const ts = i64(stamp);
   if (ts === null) return fail(`bad timestamp \`${stamp}\``);
-  let after = trim(line.slice(gap!.index + 1));
+  let after = trim(line.slice(gap + 1));
 
   const ev: Event = { ts: Number(ts), ns: '', action: '', kind: '', logged: new Map(), context: new Map(), entities: new Map() };
   if (after.startsWith('scope(')) {

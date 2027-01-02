@@ -135,13 +135,26 @@ Nothing has been published to npm yet.
   `openGap`, `acknowledgeGap`, `gaps`, `gap` and `prune` on `HistoryStore`.
 - `Options.onRefused(event, reason, outcome)`: called for every event that
   did not enter history.
-- Limits, each with a default: `Options.maxEventBytes` (1 MiB),
+- Limits, each with a default: `Options.maxEventBytes` (4 MiB),
   `Options.maxWindowBytes` (64 MiB), `Options.maxPendingPerKey` (1,000),
   `Options.maxPending` (10,000), `new MemoryStore({ maxEvents, maxBytes })`
-  (1,000,000 events, 1 GiB), and the reference's bounds on one event (100,000
-  values, 16 Mi string characters, 128 levels of nesting). Exported:
-  `DEFAULT_HISTORY_LIMIT`, `DEFAULT_MAX_EVENT_BYTES`,
-  `DEFAULT_MAX_WINDOW_BYTES`, `estimateBytes`.
+  (1,000,000 events, 512 MiB), and the reference's bounds on one event
+  (100,000 values, 16 Mi string characters, 128 levels of nesting). Sizes are
+  an upper estimate of the heap an event holds (`estimateBytes`), the same in
+  both stores. Exported: `DEFAULT_HISTORY_LIMIT`, `DEFAULT_MAX_EVENT_BYTES`,
+  `DEFAULT_MAX_WINDOW_BYTES`, `DEFAULT_MAX_BYTES`, `DEFAULT_MAX_EVENTS`,
+  `estimateBytes`.
+- The store-wide gap: `STORE_WIDE` (`'*'`), `HistoryGap.storeWide`, and
+  `acknowledgeGap('*')` on both engines; `MAX_GAP_CAUSE_LENGTH` (200);
+  `MemoryStore.keysHeld`; optional `HistoryIndex.bytes`.
+- `MAX_TRACE_LINE_LENGTH` (16 Mi characters): the longest line
+  `parseTrace` and `parseTraceLine` read.
+- Postgres: `PostgresOptions.gapLockTimeoutMs` (default ten times
+  `lockTimeoutMs`) and `maxPendingGaps` (default 10,000);
+  `engine.pendingGaps()` and `engine.close()`; `Outcome.gapError.pending`
+  (and `Outcome.gapError.held`, for a store without `openGap`);
+  the `PendingGap` type, `GapNotRecordedError`, `DEFAULT_MAX_PENDING_GAPS`
+  and `MAX_PENDING_GAP_CHARS`; a `size` column on the events table.
 - `engine.prune(now, { dropEmptyKeys? })` for the in-memory store.
 - `Decision.code`: a machine-readable reason when the engine itself denied:
   `'step-budget'`, `'hierarchy-budget'`, `'history-gap'`, `'queue-full'`,
@@ -187,6 +200,71 @@ Fixes for the engine, store and package findings of the independent security
 review (`docs/security-review.md`). Each changes what is decided for some
 input; none changes a verdict of the reference corpora under the reference's
 own behaviour (`onHistoryGap: 'report'`).
+
+- **The trace reader is linear in the length of a line** (G-26). A run of
+  white space (and a run of backslashes inside a string) made
+  `parseTraceLine` quadratic: 20,000 spaces took seconds. Every scan is now a
+  single pass, a line longer than 16 Mi characters is refused before it is
+  read, and `test/trace-linearity.test.ts` times 550 hostile shapes at two
+  sizes. What a line reads as is unchanged.
+- **A gap that cannot be written is not lost** (G-27). With the Postgres
+  engine, a history event refused while its key was busy or the pool was
+  exhausted could leave no gap, and the next request on the key was allowed.
+  The engine that lost the event now keeps the gap, denies the key
+  (`code: 'history-gap'`), writes the gap first in its next transaction on
+  the key and from a background retry, and waits longer for the key's lock
+  to write a gap than to decide. Requests that were allowed in that
+  situation are now denied. Another engine on the store still does not know
+  of a gap until it is written (docs/stores.md, "A gap that cannot be
+  written").
+- **Sizes are what the heap holds** (G-28, G-31). The limits counted an event
+  at 2 to 14.8 times less than it cost in memory, so a store within its
+  default limits could exhaust a 1 GiB heap and abort, losing the in-memory
+  history; and the Postgres store counted encoded text, so the two stores
+  refused different events. Both now count the same upper estimate of heap,
+  computed once and stored with the event. Events that were accepted are now
+  refused when they are over a limit by that count: with the defaults, an
+  event of more than about 4 MiB of heap (was: 1 MiB of text, which could be
+  7 MiB of heap).
+- **Gaps are inside the limits and are dated safely** (G-32). A key that held
+  only a gap was counted nowhere and never pruned; a gap for an event stamped
+  behind an idle key's clock was dated at that clock and could be over before
+  the lost fact had left the window; and with no partition pins a malformed
+  history event opened no gap although all history is one key. Gaps are now
+  counted and pruned, a gap with no trustworthy time is dated by the next
+  event on the key, a gap there is no room to file becomes the store-wide gap
+  instead of being dropped, and with no pins every refused event that is not
+  a request opens the gap. Requests that were allowed in those three
+  situations are now denied.
+- **A store that tracks no gaps no longer fails open.** Over a caller's
+  store with no `openGap` (or one whose `openGap` threw), a refused history
+  event was reported with `gapError` and the next decision on its key was
+  allowed, under `onHistoryGap: 'deny'`. The engine now keeps such a gap
+  itself and denies on its account (`gapError.held`; `engine.gaps()`,
+  `engine.gap(key)`, `engine.acknowledgeGap(key)` and `engine.prune(now)`
+  include it). It is that engine's alone and does not outlive the process:
+  docs/stores.md has the store author's contract. `engine.acknowledgeGap`
+  no longer throws over such a store. `onHistoryGap: 'report'` is unchanged.
+- **`MemoryStore.events()` returns copies** (G-34), and so does `plan()`.
+  Changing a returned event used to change history, and differently for the
+  indexed and the rescanning evaluator.
+- **A stored event is an object with a fixed layout that inherits nothing.**
+  It was an object with no prototype, which V8 keeps as a hash table: reading
+  a field of one cost several times what it costs on an ordinary object, and
+  a rescanning decision reads three for every event in the window. Now the
+  engine's copy and what the Postgres store decodes are instances of one
+  class whose prototype object is empty, frozen and has no prototype itself,
+  so a field an event lacks (`principal`, `resource`, an entity's `tags`) is
+  still undefined whatever `Object.prototype` holds.
+  `Object.getPrototypeOf(event)` is therefore no longer `null`. Measured on
+  one machine: three field reads of each of 100,000 stored events, 84 to 89 ns
+  an event before and 17 to 20 ns after; a ten-rule decision that rescans a
+  key of 100,000 events (`incremental: false`), 214 ms before and 149 ms
+  after, and 113 ms before and 19.5 ms after when every event is turned away
+  at its action; by `bench/rescan-ab.ts`, the typical ten-rule set over
+  one-minute windows on such a key, 9.0 ms before and 1.0 ms after
+  (docs/performance.md, finding 2). An event also takes about 350 bytes less
+  heap.
 
 - **A refused history-only event now locks its partition key** (G-04). Before,
   it was only `recorded: false` in a return value, and later decisions were
@@ -258,6 +336,20 @@ own behaviour (`onHistoryGap: 'report'`).
   and the request it forbids was allowed. Found by the validator audit.
 
 ### Changed
+
+- `maxEventBytes` defaults to 4 MiB and `MemoryStore`'s `maxBytes` to
+  512 MiB, both in the new unit (an upper estimate of heap); they were 1 MiB
+  and 1 GiB in a unit that undercounted. The refusal for an oversize event
+  reads `(about N bytes; the limit is M)` in both stores.
+- A gap's reason is cut to 200 characters in both stores (Postgres: was 500).
+- A gap's `at` can be absent in the in-memory store (not yet dated), and a
+  gap opened for an event stamped behind its key's clock is dated by the next
+  event on the key, not by the key's clock.
+- The Postgres store's description of itself names its table layout, so a
+  store created by an earlier development build (no `size` column) is refused
+  on first use and by `migrate()`. Nothing was released with the old layout.
+- `PostgresEngine.gap(key)` answers with the store-wide gap when the key has
+  none of its own.
 
 - **A policy set loads exactly when the reference loads it**, on every case
   of the validator audit but the 33 it lists (`by design`). 171 of its rows
