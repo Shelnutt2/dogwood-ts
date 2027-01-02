@@ -33,10 +33,12 @@ const spec: WorkloadSpec = { ...DEFAULT_SPEC, windows };
 const BIG = Number.MAX_SAFE_INTEGER;
 const sets = rescanRuleSets(spec);
 const p50: number[][] = sets.map(() => []);
+const trees: { dir: string; mod: any }[] = [];
+for (const dir of args) trees.push({ dir, mod: await import(pathToFileURL(resolve(dir, 'index.ts')).href) });
 
-for (const dir of args) {
-  const mod = await import(pathToFileURL(resolve(dir, 'index.ts')).href);
-  for (const [k, [name, text]] of sets.entries()) {
+// Rule set by rule set, one tree after the other, so that a change in the machine's load falls on every tree.
+for (const [k, [name, text]] of sets.entries()) {
+  for (const { dir, mod } of trees) {
     const options: Record<string, unknown> = { policies: text, schema: cedarSchema(spec), eventSchema: eventSchema(spec), historyLimit: BIG, maxWindowBytes: BIG, stepBudget: BIG, incremental: false };
     if (typeof mod.MemoryStore === 'function') options['store'] = new mod.MemoryStore({ maxEvents: BIG, maxBytes: BIG });
     const engine = new mod.Engine(options);

@@ -310,13 +310,13 @@ function rescanRead(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void 
  */
 function loadActions(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
   const rules = sc.quick ? 2000 : 10_000;
-  const table: Table = { title: `Policy load time (\`new Engine\`) against the number of actions in the Cedar schema`, columns: ['rules', 'actions declared', 'rules per action', 'policy text KB', 'schema text KB', 'load ms (min of 2)', 'x previous row'], rows: [] };
+  const table: Table = { title: `Policy load time (\`new Engine\`) against the number of actions in the Cedar schema`, columns: ['rules', 'actions declared', 'rules per action', 'policy text KB', 'schema text KB', 'load ms (min of 3)', 'x previous row'], rows: [] };
   res.tables = [table];
   res.metrics = {};
   const load = (spec: WorkloadSpec): { ms: number; policyKB: number; schemaKB: number } => {
     const src = { policies: policies(spec), schema: cedarSchema(spec), eventSchema: eventSchema(spec) };
     let best = Infinity;
-    for (let k = 0; k < 2; k++) {
+    for (let k = 0; k < 3; k++) {
       const t = now();
       buildEngine(src);
       best = Math.min(best, now() - t);
