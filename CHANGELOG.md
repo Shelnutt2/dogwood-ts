@@ -229,6 +229,9 @@ review (`docs/security-review.md`). Each changes what is decided for some
 input; none changes a verdict of the reference corpora under the reference's
 own behaviour (`onHistoryGap: 'report'`).
 
+- **An event schema with many partition pins loads in linear time.** Every
+  pin was compared with every other: 32,768 pins took 16 seconds to load with
+  a temporal rule, and take under one.
 - **Every refused event that may have been a fact leaves its gap** (G-46; a
   wrong allow). With partition pins, a history event whose top level could not
   be read (no `ns`, a resource that is not a plain uid, an accessor, an id
