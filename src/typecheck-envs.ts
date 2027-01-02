@@ -27,12 +27,15 @@
  * answers it got, and a question that is not asked (the context of an action
  * the scope has already excluded) divides nothing.
  *
- * A division is computed from the answers of every environment in the set, by
- * the function that answers the check itself, and is kept for the policies
- * that ask the same question of the same set. Those answers are where the
- * schema's action hierarchy is followed, so its members are found for exactly
- * the nodes they are found for when every environment is checked, and the
- * hierarchy budget (`MAX_HIERARCHY_STEPS`) is spent the same.
+ * A division is the answers of every environment in the set, and is kept for
+ * the policies that ask the same question of the same set. It is worked out
+ * by the function that answers the check itself, except for the two tests of
+ * `action` a scope is made of, `==` and `in` against literals: those are found
+ * from the environments of the actions named and of their members
+ * (`EnvSpace.splitIn`), which are few, and not by asking the many others.
+ * Either way the members of an action group are found exactly when checking
+ * every environment would find them, so the hierarchy budget
+ * (`MAX_HIERARCHY_STEPS`) is spent the same.
  *
  * Two things are not shared. A finding names its action, so the text differs
  * within a class: a policy with any finding, in any class, is checked again
