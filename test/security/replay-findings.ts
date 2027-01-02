@@ -374,8 +374,8 @@ forbid (principal, action == App::Action::"Write", resource) when { context.inpu
       const outcomes = v1.trace.map((line) => engine.process(parseTraceLine(line)));
       const refused = outcomes[2]!.recorded === false && !ALLOWED(outcomes[2]!) && outcomes[2]!.reason === 'timestamp went backwards';
       return {
-        ok: tally.different === 0 && tally['by design'] === 40 && unordered.length === 180 && refused, byDesign: true,
-        now: `not changed, and recorded: ${unordered.length} cases from the reference CLI (previous, since and formerly; six pin layouts; ten orders of one key's and other keys' events), decided by the index and by rescanning alike. ${tally.same} match the reference; ${tally['by design']} differ, each \`previous\` or \`since\` under a pin on every kind with the key's own timestamps going backwards, and in each the reference denies the last Write and this engine allows it. The reference's own documents put such a trace outside its contract, and its two modes disagree on it (its partitioned mode and its specification read by position, as here); under the defaults the backwards event is refused (${verdict(outcomes[2]!)}, "${outcomes[2]!.reason}"). README, "Deliberate differences"`,
+        ok: tally.different === 0 && tally['by design'] === 52 && unordered.length === 180 && refused, byDesign: true,
+        now: `a decision that reaches \`previous\` or \`since\` on such a key is denied with the code unordered-history: of ${unordered.length} recorded cases ${tally.same} match the reference and ${tally['by design']} are denied here instead, by the index and by rescanning alike. Under the defaults the backwards event itself is refused (${verdict(outcomes[2]!)}, "${outcomes[2]!.reason}"). README, "Deliberate differences"`,
       };
     },
   },

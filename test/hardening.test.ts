@@ -1523,3 +1523,37 @@ test('G-44: what waiting decisions hold of history the store has let expire is b
     assert.equal((fickle as unknown as { shared: Map<string, unknown> }).shared.size, 0);
   }
 });
+
+// ---------------------------------------------------------------- a key whose timestamps go backwards
+
+test('previous and since are refused on a key whose timestamps go backwards, and nothing else is', () => {
+  const conditions: [condition: string, positional: boolean][] = [
+    ['previous within 1h Ops::Action::"Approve"::response{ }', true],
+    ['(!Ops::Action::"Pay"::request{ }) since within 1h Ops::Action::"Approve"::response{ }', true],
+    ['formerly within 1h (previous within 1h Ops::Action::"Approve"::response{ })', true],
+    ['count for (t: Timepoint). where (formerly within 1h (tp(t) && previous within 1h Ops::Action::"Approve"::response{ })) > 0', true],
+    ['formerly within 1h Ops::Action::"Approve"::response{ }', false],
+  ];
+  let loaded = 0;
+  for (const [condition, positional] of conditions) for (const incremental of [true, false]) for (const onPolicyError of ['deny', 'skip'] as const) {
+    const policies = `permit (principal, action, resource);\nforbid (principal, action == Ops::Action::"Pay", resource) when temporal { ${condition} };`;
+    let e: Engine, free: Engine;
+    try {
+      e = new Engine({ policies, schema, eventSchema: pinned(), monotonicTime: false, incremental, onPolicyError });
+      free = new Engine({ policies, schema, monotonicTime: false, incremental, onPolicyError, eventSchema: unpinned() });
+    } catch (x) { assert.fail(`${condition}: ${(x as Error).message}`); }
+    loaded++;
+    // In order on key `a`, whatever another key's clock does: decided.
+    e.process(approved(5000, 'b')); e.process(approved(10, 'a'));
+    assert.equal(e.process(pay(11, 'a', 1)).decision!.code, undefined, condition);
+    // Key `a` goes backwards.
+    const d = e.process(pay(9, 'a', 1)).decision!;
+    if (positional) assert.deepEqual([d.allowed, d.rules, d.code], [false, [], 'unordered-history'], condition);
+    else assert.equal(d.code, undefined, condition);
+    assert.equal(e.process(pay(5001, 'b', 1)).decision!.code, undefined, `${condition}: another key`);
+    // One history for every key is read as the reference's replay reads it.
+    free.process(approved(10, 'a')); free.process(pay(11, 'a', 1));
+    assert.equal(free.process(pay(9, 'a', 1)).decision!.code, undefined, `${condition}: no pin`);
+  }
+  assert.equal(loaded, conditions.length * 4);
+});

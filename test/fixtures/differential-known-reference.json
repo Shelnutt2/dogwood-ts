@@ -30,8 +30,8 @@
    "digest": "335a50d8a151c8dfe1eb64d408309e9ad4f2c1c57b879cfde483513dc1cce87a",
    "outcome": "R"
   },
-  "known/non-monotone-positional": {
-   "digest": "d2e084047beb43165a77ded602d3ab68f34508e446c43c964ca6a6cf3542b0b7",
+  "known/unordered-history": {
+   "digest": "00cf43deacc876b3fe489f83e064f7d4c4cf13d5f70901a2a15e772a6b067c61",
    "outcome": "@30+0 @20+0"
   }
  }

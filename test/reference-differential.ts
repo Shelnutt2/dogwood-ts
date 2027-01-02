@@ -346,57 +346,71 @@ const ORDERS: [name: string, trace: string[]][] = [
   ['another principal between, Read @36, alice Pay @0, Write @40', [did(36, 'Read'), did(0, 'Pay', 'alice'), did(40, 'Write')]],
   ['another resource between, Read @36, Pay on d2 @0, Write @40', [did(36, 'Read'), did(0, 'Pay', 'bob', 'd2'), did(40, 'Write')]],
 ];
-const POSITIONAL = 'Outside the contract of both implementations: the reference\'s live authorizer refuses a timestamp that goes backwards, as this engine does by default, and its documents leave such a trace undefined (dogwood-lean/REFERENCE.md: "Key-local semantics with out-of-order timestamps"; dogwood-language/tests/trace_monotonicity.rs). Its `replay` checks no order, and under `monotonicTime: false` neither does this engine; the two then read a pinned history differently. The reference\'s default mode evaluates a formula rewritten over one history for all keys, in which `previous within W` is the key\'s most recent event inside the time window and `since` counts the key\'s events inside it, so an event of the key stamped outside the window is not there at all. This engine takes the key\'s events in the order they arrived, as the reference\'s own partitioned mode and its specification do: `previous` is the event before this one, and `since` looks at every event after the anchor. The two readings are the same whenever a key\'s timestamps never decrease (the reference proves its rewriting for that case only, dogwood-lean/Dogwood/Frontend/LeafPasses/Semantics.lean), and `formerly`, an unpinned schema, and a pin that is not on every kind never differ.';
+const UNORDERED_KEY = 'policy 1: the timestamps of this partition key go backwards, and `previous` and `since` have no defined meaning over such a history';
+const POSITIONAL = 'A trace like this is outside the reference\'s contract: its live authorizer refuses a timestamp that goes backwards, as this engine does by default, and its replay and its partitioned mode read `previous` and `since` over it differently. This engine denies the decision instead of choosing one (README, "Time is per partition key, and never runs backwards on a key").';
 /**
- * The cases of the group where the two readings differ (40 of the 180), with what this engine decides
- * at each decision (`A0`: allowed by rule 0; `D1`: denied by rule 1). In every one the reference denies
- * the last Write by rule 1 and this engine allows it: the key's event just before it, or one since the
- * Read, is stamped outside the window.
+ * The cases of the group that differ (52 of the 180), with what this engine decides at each decision
+ * (`A0`: allowed by rule 0; `D1`: denied by rule 1; `U1`: denied because rule 1 asks for the order of
+ * a key's events and the key's timestamps go backwards).
  */
 const POSITIONAL_VERDICTS: Record<string, string> = {
-'previous, principal pin: Read @36, Pay @41, Write @40': 'A0 A0 A0',
-  'previous, principal pin: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
-  'previous, principal pin: Read @36, Pay @0, Write @40': 'A0 A0 A0',
-  'previous, principal pin: Read @36, Write @40, Write @38': 'A0 D1 A0',
-  'previous, principal pin: another resource between, Read @36, Pay on d2 @0, Write @40': 'A0 A0 A0',
-  'previous, resource pin: Read @36, Pay @41, Write @40': 'A0 A0 A0',
-  'previous, resource pin: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
-  'previous, resource pin: Read @36, Pay @0, Write @40': 'A0 A0 A0',
-  'previous, resource pin: Read @36, Write @40, Write @38': 'A0 D1 A0',
-  'previous, resource pin: another principal between, Read @36, alice Pay @41, Write @40': 'A0 A0 A0',
-  'previous, resource pin: another principal between, Read @36, alice Pay @0, Write @40': 'A0 A0 A0',
-  'previous, principal and resource pins: Read @36, Pay @41, Write @40': 'A0 A0 A0',
-  'previous, principal and resource pins: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
-  'previous, principal and resource pins: Read @36, Pay @0, Write @40': 'A0 A0 A0',
-  'previous, principal and resource pins: Read @36, Write @40, Write @38': 'A0 D1 A0',
-  'previous, context pin: Read @36, Pay @41, Write @40': 'A0 A0 A0',
-  'previous, context pin: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
-  'previous, context pin: Read @36, Pay @0, Write @40': 'A0 A0 A0',
-  'previous, context pin: Read @36, Write @40, Write @38': 'A0 D1 A0',
-  'previous, context pin: another principal between, Read @36, alice Pay @41, Write @40': 'A0 A0 A0',
-  'previous, context pin: another principal between, Read @36, alice Pay @0, Write @40': 'A0 A0 A0',
-  'previous, context pin: another resource between, Read @36, Pay on d2 @0, Write @40': 'A0 A0 A0',
-  'since, principal pin: Read @36, Pay @41, Write @40': 'A0 A0 A0',
-  'since, principal pin: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
-  'since, principal pin: Read @36, Pay @0, Write @40': 'A0 A0 A0',
-  'since, principal pin: another resource between, Read @36, Pay on d2 @0, Write @40': 'A0 A0 A0',
-  'since, resource pin: Read @36, Pay @41, Write @40': 'A0 A0 A0',
-  'since, resource pin: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
-  'since, resource pin: Read @36, Pay @0, Write @40': 'A0 A0 A0',
-  'since, resource pin: another principal between, Read @36, alice Pay @41, Write @40': 'A0 A0 A0',
-  'since, resource pin: another principal between, Read @36, alice Pay @0, Write @40': 'A0 A0 A0',
-  'since, principal and resource pins: Read @36, Pay @41, Write @40': 'A0 A0 A0',
-  'since, principal and resource pins: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
-  'since, principal and resource pins: Read @36, Pay @0, Write @40': 'A0 A0 A0',
-  'since, context pin: Read @36, Pay @41, Write @40': 'A0 A0 A0',
-  'since, context pin: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
-  'since, context pin: Read @36, Pay @0, Write @40': 'A0 A0 A0',
-  'since, context pin: another principal between, Read @36, alice Pay @41, Write @40': 'A0 A0 A0',
-  'since, context pin: another principal between, Read @36, alice Pay @0, Write @40': 'A0 A0 A0',
-  'since, context pin: another resource between, Read @36, Pay on d2 @0, Write @40': 'A0 A0 A0',
+  'previous, principal pin: Read @36, Pay @41, Write @40': 'A0 A0 U1',
+  'previous, principal pin: Read @36, Pay @1000, Write @40': 'A0 A0 U1',
+  'previous, principal pin: Read @36, Pay @0, Write @40': 'A0 A0 U1',
+  'previous, principal pin: Read @36, Write @40, Write @38': 'A0 D1 U1',
+  'previous, principal pin: Read @50, Write @40': 'A0 U1',
+  'previous, principal pin: another resource between, Read @36, Pay on d2 @0, Write @40': 'A0 A0 U1',
+  'previous, resource pin: Read @36, Pay @41, Write @40': 'A0 A0 U1',
+  'previous, resource pin: Read @36, Pay @1000, Write @40': 'A0 A0 U1',
+  'previous, resource pin: Read @36, Pay @0, Write @40': 'A0 A0 U1',
+  'previous, resource pin: Read @36, Write @40, Write @38': 'A0 D1 U1',
+  'previous, resource pin: Read @50, Write @40': 'A0 U1',
+  'previous, resource pin: another principal between, Read @36, alice Pay @41, Write @40': 'A0 A0 U1',
+  'previous, resource pin: another principal between, Read @36, alice Pay @0, Write @40': 'A0 A0 U1',
+  'previous, principal and resource pins: Read @36, Pay @41, Write @40': 'A0 A0 U1',
+  'previous, principal and resource pins: Read @36, Pay @1000, Write @40': 'A0 A0 U1',
+  'previous, principal and resource pins: Read @36, Pay @0, Write @40': 'A0 A0 U1',
+  'previous, principal and resource pins: Read @36, Write @40, Write @38': 'A0 D1 U1',
+  'previous, principal and resource pins: Read @50, Write @40': 'A0 U1',
+  'previous, context pin: Read @36, Pay @41, Write @40': 'A0 A0 U1',
+  'previous, context pin: Read @36, Pay @1000, Write @40': 'A0 A0 U1',
+  'previous, context pin: Read @36, Pay @0, Write @40': 'A0 A0 U1',
+  'previous, context pin: Read @36, Write @40, Write @38': 'A0 D1 U1',
+  'previous, context pin: Read @50, Write @40': 'A0 U1',
+  'previous, context pin: another principal between, Read @36, alice Pay @41, Write @40': 'A0 A0 U1',
+  'previous, context pin: another principal between, Read @36, alice Pay @0, Write @40': 'A0 A0 U1',
+  'previous, context pin: another resource between, Read @36, Pay on d2 @0, Write @40': 'A0 A0 U1',
+  'since, principal pin: Read @36, Pay @41, Write @40': 'A0 A0 U1',
+  'since, principal pin: Read @36, Pay @1000, Write @40': 'A0 A0 U1',
+  'since, principal pin: Read @36, Pay @0, Write @40': 'A0 A0 U1',
+  'since, principal pin: Read @36, Write @40, Write @38': 'A0 D1+2 U1',
+  'since, principal pin: Read @50, Write @40': 'A0 U1',
+  'since, principal pin: another resource between, Read @36, Pay on d2 @0, Write @40': 'A0 A0 U1',
+  'since, resource pin: Read @36, Pay @41, Write @40': 'A0 A0 U1',
+  'since, resource pin: Read @36, Pay @1000, Write @40': 'A0 A0 U1',
+  'since, resource pin: Read @36, Pay @0, Write @40': 'A0 A0 U1',
+  'since, resource pin: Read @36, Write @40, Write @38': 'A0 D1+2 U1',
+  'since, resource pin: Read @50, Write @40': 'A0 U1',
+  'since, resource pin: another principal between, Read @36, alice Pay @41, Write @40': 'A0 A0 U1',
+  'since, resource pin: another principal between, Read @36, alice Pay @0, Write @40': 'A0 A0 U1',
+  'since, principal and resource pins: Read @36, Pay @41, Write @40': 'A0 A0 U1',
+  'since, principal and resource pins: Read @36, Pay @1000, Write @40': 'A0 A0 U1',
+  'since, principal and resource pins: Read @36, Pay @0, Write @40': 'A0 A0 U1',
+  'since, principal and resource pins: Read @36, Write @40, Write @38': 'A0 D1+2 U1',
+  'since, principal and resource pins: Read @50, Write @40': 'A0 U1',
+  'since, context pin: Read @36, Pay @41, Write @40': 'A0 A0 U1',
+  'since, context pin: Read @36, Pay @1000, Write @40': 'A0 A0 U1',
+  'since, context pin: Read @36, Pay @0, Write @40': 'A0 A0 U1',
+  'since, context pin: Read @36, Write @40, Write @38': 'A0 D1+2 U1',
+  'since, context pin: Read @50, Write @40': 'A0 U1',
+  'since, context pin: another principal between, Read @36, alice Pay @41, Write @40': 'A0 A0 U1',
+  'since, context pin: another principal between, Read @36, alice Pay @0, Write @40': 'A0 A0 U1',
+  'since, context pin: another resource between, Read @36, Pay on d2 @0, Write @40': 'A0 A0 U1',
 };
-const verdictLines = (trace: string[], verdicts: string): string =>
-  verdicts.split(' ').map((v, i) => `${trace[i]!.split(' ')[0]} (time point ${i}): ${v[0] === 'A' ? 'ALLOW' : 'DENY'}  [rules: ${v.slice(1).split('+').join(', ')}]`).join('\n');
+const verdictLines = (trace: string[], verdicts: string): string => verdicts.split(' ').map((v, i) => {
+  const at = `${trace[i]!.split(' ')[0]} (time point ${i})`;
+  return v[0] === 'U' ? `${at}: DENY\n    error: ${UNORDERED_KEY}` : `${at}: ${v[0] === 'A' ? 'ALLOW' : 'DENY'}  [rules: ${v.slice(1).split('+').join(', ')}]`;
+}).join('\n');
 const UNORDERED: Case[] = OVER_HISTORY.flatMap(([operator, policies]) => PIN_LAYOUTS.flatMap(([layout, eventSchema]) => ORDERS.map(([order, trace]): Case => {
   const name = `${operator}, ${layout}: ${order}`;
   const verdicts = POSITIONAL_VERDICTS[name];

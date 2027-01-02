@@ -24,7 +24,7 @@
 // 4. Install the tarball into an empty project with `--ignore-scripts
 //    --offline` (a package with a dependency cannot install offline), then
 //    (a) import it and make decisions from the compiled JavaScript,
-//    (b) import `dogwood-ts/postgres` there too, where `pg` is not installed,
+//    (b) import its `/postgres` entry there too, where `pg` is not installed,
 //        run a whole transaction against a stand-in pool, and confirm that
 //        the package's internals cannot be imported through `exports`,
 //    (c) import every shipped file by its path (which `exports` does not
@@ -32,7 +32,7 @@
 //        validation and no test hooks,
 //    (d) type-check consumer files for both entry points against the shipped
 //        declarations with `tsc --strict`, and
-//    (e) confirm `dogwood-ts` is the only package that was installed.
+//    (e) confirm it is the only package that was installed.
 //
 // With `--out <dir>` the verified tarball is copied to <dir>; the release
 // workflow publishes exactly that file.

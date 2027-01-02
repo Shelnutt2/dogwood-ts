@@ -1,5 +1,5 @@
 {
-  "name": "dogwood-ts",
+  "name": "@shelnutt2/dogwood-ts",
   "version": "0.1.0",
   "description": "TypeScript implementation of the Dogwood policy language (Cedar plus conditions over event history)",
   "keywords": [

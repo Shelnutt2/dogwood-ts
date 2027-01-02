@@ -83,7 +83,7 @@ export class Monitor {
   }
 
   /** Whether timestamps never go backwards. Finding out reads every event once, a step each. */
-  private ordered(): boolean {
+  ordered(): boolean {
     if (this.sorted === undefined) {
       const h = this.history;
       this.budget.charge(this.last + 1 - this.start);

@@ -19,13 +19,14 @@ import { DogwoodError } from './lexer.ts';
  * - `hierarchy-budget`: following a hierarchy took more than `MAX_HIERARCHY_STEPS`: at load, the entity
  *   types and action groups the policies name; in a decision made without a step budget, the entities above one.
  * - `history-gap`: the key has an open gap in its history (`onHistoryGap: 'deny'`).
+ * - `unordered-history`: a `previous` or `since` was reached on a key whose timestamps go backwards (`monotonicTime: false`, partition pins).
  * - `queue-full`: too many decisions are waiting (`maxPendingPerKey`, `maxPending`), or they hold too much history (`maxPendingBytes`).
  * - `stale-replay`: an idempotency-key replay found a stored allow it may not
  *   return (made under other policies, too old, or on a key with a gap).
  */
-export type LimitCode = 'step-budget' | 'hierarchy-budget' | 'history-gap' | 'queue-full' | 'stale-replay';
+export type LimitCode = 'step-budget' | 'hierarchy-budget' | 'history-gap' | 'unordered-history' | 'queue-full' | 'stale-replay';
 /** Every `LimitCode`. */
-export const LIMIT_CODES: readonly LimitCode[] = ['step-budget', 'hierarchy-budget', 'history-gap', 'queue-full', 'stale-replay'];
+export const LIMIT_CODES: readonly LimitCode[] = ['step-budget', 'hierarchy-budget', 'history-gap', 'unordered-history', 'queue-full', 'stale-replay'];
 
 /**
  * Most steps along a hierarchy before the engine gives up, with `hierarchy-budget`.

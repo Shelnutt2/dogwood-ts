@@ -86,7 +86,7 @@ async function referenceOutcome(group: 'known' | 'closed', label: string, c: Cas
 }
 
 test('every documented difference has a reproducer', () => {
-  assert.deepEqual(labels, ['non-monotone-positional']);
+  assert.deepEqual(labels, ['unordered-history']);
 });
 
 // Differences that were closed: each of these once differed from the reference, and must now agree with it.

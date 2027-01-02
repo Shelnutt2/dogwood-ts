@@ -1,5 +1,5 @@
 /**
- * `dogwood-ts/postgres`: an engine whose history lives in PostgreSQL, shared
+ * `@shelnutt2/dogwood-ts/postgres`: an engine whose history lives in PostgreSQL, shared
  * by every process that points at the same tables.
  *
  * Import this entry point only where you use it. The main entry point never
@@ -7,7 +7,7 @@
  *
  * ```ts
  * import pg from 'pg';
- * import { PostgresEngine } from 'dogwood-ts/postgres';
+ * import { PostgresEngine } from '@shelnutt2/dogwood-ts/postgres';
  *
  * const engine = new PostgresEngine({ policies, schema, eventSchema }, { pool: new pg.Pool({ ... }) });
  * await engine.migrate();                       // once per deploy; idempotent
