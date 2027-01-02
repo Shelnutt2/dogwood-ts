@@ -956,27 +956,27 @@ export class MemoryStore implements HistoryStore {
    */
   prune(now: number, retention: Retention, options: MemoryPruneOptions = {}): PruneResult {
     if (typeof now !== 'number' || !Number.isSafeInteger(now)) throw new DogwoodError('prune needs the current time as an integer number of seconds');
-    const result: PruneResult = { events: 0, keys: 0, gaps: 0, gapOnlyKeys: 0 };
-    const left = (): PruneResult => {
+    let events = 0, keys = 0;
+    const result = (): PruneResult => {
+      let gaps = this.wide ? 1 : 0, gapOnlyKeys = 0;
       for (const log of this.logs.values()) {
         if (!log.gap) continue;
-        result.gaps!++;
-        if (log.events.length === log.head) result.gapOnlyKeys!++;
+        gaps++;
+        if (log.events.length === log.head) gapOnlyKeys++;
       }
-      if (this.wide) result.gaps!++;
-      return result;
+      return { events, keys, gaps, gapOnlyKeys };
     };
     const maxHorizon = own(retention, 'maxHorizon');
-    if (!maxHorizon || !retention.monotonicTime) return left();
+    if (!maxHorizon || !retention.monotonicTime) return result();
     const drop = own(options, 'dropEmptyKeys') === true;
     for (const [key, log] of this.logs) {
       // Also a key that never recorded an event: once its gap has aged out, nothing old may be decided on it as if nothing had been lost.
       if (log.last === undefined || log.last < now) log.last = now;
-      result.events += this.evict(log, log.last - maxHorizon);
+      events += this.evict(log, log.last - maxHorizon);
       this.settleGap(log, log.last, retention);
       if (drop && log.events.length === log.head && !log.gap) {
         this.dropKey(key);
-        result.keys++;
+        keys++;
       }
     }
     const wide = this.wide;
@@ -987,7 +987,7 @@ export class MemoryStore implements HistoryStore {
       }
       if (wide.clearsAt !== undefined && now >= wide.clearsAt) this.wide = undefined;
     }
-    return left();
+    return result();
   }
 }
 

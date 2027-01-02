@@ -4,8 +4,8 @@
 // not import anything except `dogwood-ts` and `dogwood-ts/postgres`.
 import { parseTraceLine } from 'dogwood-ts';
 import type { Decision, Event, Options } from 'dogwood-ts';
-import { CommitOutcomeUnknownError, DEFAULT_MAX_PENDING_GAPS, DEFAULT_MAX_REPLAY_AGE_SECONDS, GapNotRecordedError, KeyedQueue, MAX_PENDING_GAP_CHARS, MIN_SERVER_VERSION, PostgresEngine, PostgresStore, SCHEMA_VERSION, STORE_WIDE } from 'dogwood-ts/postgres';
-import type { ClockSkew, HistoryGap, KeyedQueueLimits, MigrateOptions, PendingGap, PgClient, PgPool, PgResult, PostgresEngineOptions, PostgresOptions, PostgresOutcome, ProcessOptions, PruneResult, StoredEvent } from 'dogwood-ts/postgres';
+import { CommitOutcomeUnknownError, DEFAULT_MAX_PENDING_GAPS, DEFAULT_MAX_REPLAY_AGE_SECONDS, GapNotRecordedError, KeyedQueue, MAX_KEY_LENGTH, MIN_SERVER_VERSION, PostgresEngine, PostgresStore, SCHEMA_VERSION, STORE_WIDE } from 'dogwood-ts/postgres';
+import type { ClockSkew, GapFilter, HistoryGap, KeyedQueueLimits, MigrateOptions, PendingGap, PgClient, PgPool, PgResult, PostgresEngineOptions, PostgresOptions, PostgresOutcome, ProcessOptions, PruneResult, StoredEvent } from 'dogwood-ts/postgres';
 
 // A pool described structurally: what a caller without the driver's types would write.
 const client: PgClient = {
@@ -56,8 +56,10 @@ const cleared: HistoryGap | null = await guarded.acknowledgeGap(guarded.keyOf(ev
 // A gap that could not be written: kept by the engine, listed, and reported when the engine stops.
 const keptPending: boolean = unrecorded?.pending === true;
 const notWritten: PendingGap[] = guarded.pendingGaps();
-const everyKey: boolean = notWritten.some((g: PendingGap): boolean => g.key === STORE_WIDE && g.storeWide === true && g.count > 0 && g.error.length + g.cause.length < MAX_PENDING_GAP_CHARS);
+const everyKey: boolean = notWritten.some((g: PendingGap): boolean => g.key === STORE_WIDE && g.storeWide === true && g.count > 0 && g.key.length <= MAX_KEY_LENGTH);
 const wide: HistoryGap | null = await guarded.acknowledgeGap(STORE_WIDE);
+const causes: GapFilter = { cause: 'field ' };
+const several: number = await guarded.acknowledgeGaps(causes) + await guarded.acknowledgeGaps();
 const failed = (e: unknown): boolean => e instanceof GapNotRecordedError && e.pending && e.key === STORE_WIDE;
 const forgotten: PendingGap[] = await guarded.close();
 const limits: KeyedQueueLimits = { maxPerKey: 10, maxTotal: 100 };
@@ -82,6 +84,6 @@ const unchecked: PostgresEngineOptions = { policies: '', schema: '', unsafeSkipV
 // @ts-expect-error -- nor does a symbol of the consumer's own making.
 const lookAlike = (pool: PostgresOptions['pool']) => new PostgresEngine({ policies: '', schema: '' }, { pool }, Symbol('dogwood-ts unvalidated load'));
 
-export { UNVALIDATED, act, ahead, cleared, everyKey, failed, fingerprint, forgotten, gap, keptPending, wide, history, lookAlike, migrated, noPool, open, opened, pruned, queued, replayed, stale, stamp, unchecked, unknown, unrecorded, versions, waiting, withClock, withStore };
+export { UNVALIDATED, act, ahead, cleared, everyKey, failed, fingerprint, forgotten, gap, keptPending, wide, history, lookAlike, migrated, noPool, open, opened, pruned, queued, replayed, several, stale, stamp, unchecked, unknown, unrecorded, versions, waiting, withClock, withStore };
 export type { EngineCore, TestHooks };
 export { unsafeSetTestHooks };
