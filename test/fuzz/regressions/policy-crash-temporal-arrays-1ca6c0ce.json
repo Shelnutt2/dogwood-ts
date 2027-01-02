@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in Cursor.eat@lexer.ts,term@parser.ts] (family temporal-arrays, count 100000)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when temporal { formerly within 1h (Fz::Action::\"Login\"::request{ input.doc: context.input.doc } && ",
+    "open": "[",
+    "middle": "1",
+    "close": "]",
+    "suffix": " == context.input.tags) };",
+    "count": 100000
+  },
+  "family": "temporal-arrays",
+  "key": "family|temporal-arrays|crash"
+}

@@ -1,0 +1,15 @@
+{
+  "target": "event-schema",
+  "kind": "superlinear",
+  "note": "super-linear: 1.79 ms at n=512, 5.84 ms at 2n, 26.2 ms at 4n: ratio 14.7 [n/2n/4n timing] (family event-pin-nest; also found by mutation as a 5,287-character input over the time bound)",
+  "recipe": {
+    "prefix": "decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), ",
+    "open": "pin f: { ",
+    "middle": "x: String",
+    "close": " }",
+    "suffix": " }",
+    "count": 512
+  },
+  "family": "event-pin-nest",
+  "key": "family|event-pin-nest|superlinear"
+}

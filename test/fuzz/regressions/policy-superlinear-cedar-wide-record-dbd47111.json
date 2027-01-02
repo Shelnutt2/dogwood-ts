@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "superlinear",
+  "note": "super-linear: 31.75 ms at n=1024, 90.56 ms at 2n, 321.22 ms at 4n: ratio 10.1 [n/2n/4n timing] (family cedar-wide-record, count 1024) (replayed at n=4096, where the growth is unmistakable)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when { {",
+    "open": "a%i%: 1, ",
+    "middle": "z: 1",
+    "close": "",
+    "suffix": "} has z };",
+    "count": 4096
+  },
+  "family": "cedar-wide-record",
+  "key": "family|cedar-wide-record|superlinear"
+}

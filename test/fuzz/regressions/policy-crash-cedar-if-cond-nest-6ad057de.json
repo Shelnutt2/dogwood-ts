@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in expr@parser.ts] (family cedar-if-cond-nest, count 33333)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when { ",
+    "open": "if ",
+    "middle": "true",
+    "close": " then true else false",
+    "suffix": " };",
+    "count": 33333
+  },
+  "family": "cedar-if-cond-nest",
+  "key": "family|cedar-if-cond-nest|crash"
+}

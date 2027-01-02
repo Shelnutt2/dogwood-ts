@@ -1,0 +1,7 @@
+{
+  "target": "event-schema",
+  "kind": "sanity",
+  "note": "SanityError: parseEventSchema accepted max_horizon = NaN [parseEventSchema accepted max_horizon = NaN] (seed 1, iteration 20845)",
+  "input": "max_window=3d\nmax_horizon=6toString event<A>::t{P:p,c:S}event<A>::e{...inputs(A),...outputs(A),r:resourceType(A),d:g}",
+  "key": "event-schema|sanity|SanityError|parseEventSchema accepted max_horizon = NaN"
+}

@@ -1,0 +1,7 @@
+{
+  "target": "event-schema",
+  "kind": "sanity",
+  "note": "SanityError: parseEventSchema accepted max_window = Infinity [parseEventSchema accepted max_window = Infinity] (seed 1, iteration 10678)",
+  "input": "max_window=99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999h\ndecision event<A>::r{...inputs(A),l:principalType(A),z:g}",
+  "key": "event-schema|sanity|SanityError|parseEventSchema accepted max_window = Infinity"
+}

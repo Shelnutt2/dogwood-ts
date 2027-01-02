@@ -1,0 +1,7 @@
+{
+  "target": "event-schema",
+  "kind": "sanity",
+  "note": "SanityError: parseEventSchema accepted max_window = 359999999999996400 [parseEventSchema accepted max_window = N] (seed 1, iteration 3990)",
+  "input": "max_window=9999999999999h\ndecision event<A>::r{...inputs(A),l:principalType(A),z:g}",
+  "key": "event-schema|sanity|SanityError|parseEventSchema accepted max_window = N"
+}

@@ -1,0 +1,15 @@
+{
+  "target": "trace",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in Cursor.eat@lexer.ts,value@trace.ts] (family trace-set-nest, count 100000)",
+  "recipe": {
+    "prefix": "@1 scope(principal: Fz::User::\"u1\", resource: Fz::Box::\"b1\") Fz::Action::\"Login\"::response(input: { doc: \"d\" }, callerPrincipal: Fz::User::\"u1\", callerResource: Fz::Box::\"b1\", requestId: \"r\", sessionId: \"s\", extra: ",
+    "open": "[",
+    "middle": "1",
+    "close": "]",
+    "suffix": ")",
+    "count": 100000
+  },
+  "family": "trace-set-nest",
+  "key": "family|trace-set-nest|crash"
+}

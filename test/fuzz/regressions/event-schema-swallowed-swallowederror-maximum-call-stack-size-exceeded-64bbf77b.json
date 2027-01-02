@@ -1,0 +1,14 @@
+{
+  "target": "event-schema",
+  "kind": "swallowed",
+  "note": "SwallowedError: Maximum call stack size exceeded [Maximum call stack size exceeded] (seed 1, iteration 4927)",
+  "recipe": {
+    "prefix": "decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A),",
+    "open": " f: {",
+    "count": 4257,
+    "middle": " x: String",
+    "close": " }",
+    "suffix": " }"
+  },
+  "key": "event-schema|swallowed|SwallowedError|Maximum call stack size exceeded"
+}

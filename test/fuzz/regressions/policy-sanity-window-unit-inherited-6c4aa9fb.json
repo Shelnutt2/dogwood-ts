@@ -1,0 +1,7 @@
+{
+ "target": "policy",
+ "kind": "sanity",
+ "note": "SanityError: the parser returned a window of NaN seconds (a unit named `constructor` or `valueOf` was found on Object.prototype once the parser stopped refusing long windows; written by hand after test/depth-limits.test.ts caught it, and checked against a copy of the parser with the fault)",
+ "input": "def temporal unused() { formerly within 5 valueOf Fz::Action::\"Read\"::request{} };\npermit (principal, action, resource) when { temporal { formerly within 5constructor Fz::Action::\"Read\"::request{} } };",
+ "key": "policy|sanity|SanityError|the parser returned a window of NaN seconds"
+}

@@ -1,0 +1,7 @@
+{
+  "target": "event-schema",
+  "kind": "sanity",
+  "note": "SanityError: parseEventSchema accepted max_window = NaN [parseEventSchema accepted max_window = NaN] (seed 1, iteration 8067)",
+  "input": "//\nmax_window=3__proto__\ndecision event<A>::r{...inputs(A),l:principalType(A),d:g}event<A>::e{...inputs(A),...outputs(A),l:p,d:g}",
+  "key": "event-schema|sanity|SanityError|parseEventSchema accepted max_window = NaN"
+}

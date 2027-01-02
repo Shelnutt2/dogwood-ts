@@ -1,0 +1,15 @@
+{
+  "target": "policy-eval",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in expr@macros.ts,go@macros.ts] (family eval-and-chain, count 34782)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when { ",
+    "open": "context.input.n > 0 && ",
+    "middle": "true",
+    "close": "",
+    "suffix": " };",
+    "count": 34782
+  },
+  "family": "eval-and-chain",
+  "key": "family|eval-and-chain|crash"
+}

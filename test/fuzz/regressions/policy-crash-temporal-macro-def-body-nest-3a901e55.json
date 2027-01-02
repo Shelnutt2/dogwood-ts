@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in arith@parser.ts,arithMul@parser.ts,term@parser.ts] (family temporal-macro-def-body-nest, count 100000)",
+  "recipe": {
+    "prefix": "def temporal d(?x) { ",
+    "open": "(",
+    "middle": "?x",
+    "close": ")",
+    "suffix": " };\npermit (principal, action == Fz::Action::\"Read\", resource) when temporal { formerly within 1h d(Fz::Action::\"Login\"::request{ input.doc: context.input.doc }) };",
+    "count": 100000
+  },
+  "family": "temporal-macro-def-body-nest",
+  "key": "family|temporal-macro-def-body-nest|crash"
+}

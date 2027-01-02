@@ -1,0 +1,14 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in checkCond@validate.ts,rec@validate.ts] (seed 1, iteration 3223)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when temporal {",
+    "open": " previous within 1s",
+    "count": 2274,
+    "middle": "",
+    "close": "",
+    "suffix": " Fz::Action::\"Login\"::request{ input.doc: context.input.doc } };"
+  },
+  "key": "policy|crash|policy-crash-rangeerror-recursion-in-checkcond-validate-ts-re"
+}

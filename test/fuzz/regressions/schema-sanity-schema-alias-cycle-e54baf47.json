@@ -1,0 +1,15 @@
+{
+  "target": "schema",
+  "kind": "sanity",
+  "note": "SanityError: parseSchema accepted a common type that never resolves (an alias cycle, or a chain longer than resolve follows); it is treated as an entity type [parseSchema accepted a common type that never resolves (an alias cycle, or a cha] (family schema-alias-cycle, count 8)",
+  "recipe": {
+    "prefix": "entity E;\ntype T0 = T%n%;\n",
+    "open": "type T%j% = T%i%;\n",
+    "middle": "action \"f\" appliesTo { principal: [E], resource: [E], context: { input: { a: T0 } } };",
+    "close": "",
+    "suffix": "",
+    "count": 8
+  },
+  "family": "schema-alias-cycle",
+  "key": "family|schema-alias-cycle|sanity"
+}

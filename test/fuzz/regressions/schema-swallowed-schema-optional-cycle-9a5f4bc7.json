@@ -1,0 +1,15 @@
+{
+  "target": "schema",
+  "kind": "swallowed",
+  "note": "SwallowedError: Maximum call stack size exceeded [Maximum call stack size exceeded] (family schema-optional-cycle, count 8)",
+  "recipe": {
+    "prefix": "entity E;\ntype T0 = { v: Long, next?: T%n% };\n",
+    "open": "type T%j% = { v: Long, next?: T%i% };\n",
+    "middle": "action \"f\" appliesTo { principal: [E], resource: [E], context: { input: T0 } };",
+    "close": "",
+    "suffix": "",
+    "count": 8
+  },
+  "family": "schema-optional-cycle",
+  "key": "family|schema-optional-cycle|swallowed"
+}

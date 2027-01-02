@@ -1,0 +1,14 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in expr@macros.ts,go@macros.ts] (seed 1, iteration 6396)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when { [1]",
+    "open": ".contains(1)",
+    "count": 3534,
+    "middle": "",
+    "close": "",
+    "suffix": " };"
+  },
+  "key": "policy|crash|RangeError|recursion in expr@macros.ts,go@macros.ts"
+}

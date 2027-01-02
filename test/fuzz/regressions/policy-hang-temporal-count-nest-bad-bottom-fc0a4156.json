@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "hang",
+  "note": "slow: 1645 ms for 815 characters at count 14 (bound 116 ms) [over the time bound] (family temporal-count-nest-bad-bottom, count 14)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when temporal { ",
+    "open": "(count for (t%i%: Timepoint). where (tp(t%i%) && ",
+    "middle": ";",
+    "close": ")) >= 0",
+    "suffix": " };",
+    "count": 14
+  },
+  "family": "temporal-count-nest-bad-bottom",
+  "key": "family|temporal-count-nest-bad-bottom|hang"
+}

@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "hang",
+  "note": "slow: 164 ms for 149 characters at count 8 (bound 103 ms) [over the time bound] (family temporal-macro-call-nest-bad-bottom, count 8)",
+  "recipe": {
+    "prefix": "def temporal f(?x) { ?x };\npermit (principal, action == Fz::Action::\"Read\", resource) when temporal { formerly within 1h ",
+    "open": "f(",
+    "middle": ";",
+    "close": ")",
+    "suffix": " };",
+    "count": 8
+  },
+  "family": "temporal-macro-call-nest-bad-bottom",
+  "key": "family|temporal-macro-call-nest-bad-bottom|hang"
+}

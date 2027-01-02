@@ -1,0 +1,15 @@
+{
+  "target": "schema",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in Cursor.eat@lexer.ts,decls@schema.ts] (family schema-namespace-nest, count 42105)",
+  "recipe": {
+    "prefix": "",
+    "open": "namespace N%i% { ",
+    "middle": "entity E;",
+    "close": " }",
+    "suffix": "",
+    "count": 42105
+  },
+  "family": "schema-namespace-nest",
+  "key": "family|schema-namespace-nest|crash"
+}

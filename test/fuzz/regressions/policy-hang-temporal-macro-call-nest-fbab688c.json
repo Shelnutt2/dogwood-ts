@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "hang",
+  "note": "slow: 284 ms for 226 characters at count 14 (bound 102 ms) [over the time bound] (family temporal-macro-call-nest, count 14)",
+  "recipe": {
+    "prefix": "def temporal f(?x) { ?x };\npermit (principal, action == Fz::Action::\"Read\", resource) when temporal { formerly within 1h ",
+    "open": "f(",
+    "middle": "Fz::Action::\"Login\"::request{ input.doc: context.input.doc }",
+    "close": ")",
+    "suffix": " };",
+    "count": 14
+  },
+  "family": "temporal-macro-call-nest",
+  "key": "family|temporal-macro-call-nest|hang"
+}

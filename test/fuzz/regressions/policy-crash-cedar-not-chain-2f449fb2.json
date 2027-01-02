@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in Cursor.eat@lexer.ts,unary@parser.ts] (family cedar-not-chain, count 100000)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when { ",
+    "open": "!",
+    "middle": "true",
+    "close": "",
+    "suffix": " };",
+    "count": 100000
+  },
+  "family": "cedar-not-chain",
+  "key": "family|cedar-not-chain|crash"
+}

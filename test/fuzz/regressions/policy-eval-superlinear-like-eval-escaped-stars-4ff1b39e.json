@@ -1,0 +1,15 @@
+{
+  "target": "policy-eval",
+  "kind": "superlinear",
+  "note": "super-linear: 26.63 ms at n=8192, 104.17 ms at 2n, 440.12 ms at 4n: ratio 16.5 [n/2n/4n timing] (family like-eval-escaped-stars, count 8192)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when { context.input.t like \"",
+    "open": "\\*",
+    "middle": "",
+    "close": "",
+    "suffix": "\" };",
+    "count": 8192
+  },
+  "family": "like-eval-escaped-stars",
+  "key": "family|like-eval-escaped-stars|superlinear"
+}

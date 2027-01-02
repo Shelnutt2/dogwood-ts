@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in expr@macros.ts,go@macros.ts] (family cedar-and-chain, count 9375)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when { ",
+    "open": "true && ",
+    "middle": "true",
+    "close": "",
+    "suffix": " };",
+    "count": 9375
+  },
+  "family": "cedar-and-chain",
+  "key": "family|cedar-and-chain|crash"
+}

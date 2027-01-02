@@ -1,0 +1,14 @@
+{
+  "target": "policy",
+  "kind": "hang",
+  "note": "hang: no progress for 2000 ms on an input of 1841 characters [repeats \"( count\"] (seed 1, iteration 466)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when temporal { (count for (t0: Timepoint). where (tp(t0) && (count for (t1: Timepoint). where (tp(t1) && (count for (t2: Timepoint). where (tp(t2) && (count for (t3: Timepoint). where (tp(t3) && (count for (t4: Timepoint). where (tp(t4) && (count for (t5: Timepoint). where (tp(t5) && (count for (t6: Timepoint). where (tp(t6) && (count for (t7: Timepoint). where (tp(t7) && (count for (t8: Timepoint). where (tp(t8) && (count for (t9: Timepoint). where (tp(t9) && (count for (t10: Timepoint). where (tp(t10) && (count for (t11: Timepoint). where (tp(t11) && (count for (t12: Timepoint). where (tp(t12) && (count for (t13: Timepoint). where (tp(t13) && (count for (t14: Timepoint). where (tp(t14) && (count for (t15: Timepoint). where (tp(t15) && (count for (t16: Timepoint). where (tp(t16) && (count for (t17: Timepoint). where (tp(t17) && (count for (t18: Timepoint). where (tp(t18) && (count for (t19: Timepoint). where (tp(t19) && (count for (t20: Timepoint). where (tp(t20) && (count for (t21: Timepoint). where (tp(t21) && (count for (t22: Timepoint). where (tp(t22) && (count for (t23: Timepoint). where (tp(t23) && (count for (t24: Timepoint). where (tp(t24) && (count for (t25: Timepoint). where (tp(t25) && (count for (t26: Timepoint). where (tp(t26) && (count for (t27: Timepoint). where (tp(t27) && (count for (t28: Timepoint). where (tp(t28) && (count for (t29: Timepoint). where (tp(t29) && (count for (t30: Timepoint). where (tp(t30) && (count for (t31: Timepoint). where (tp(t31) && (count for (t32: Timepoint). where (tp(t32) && ;",
+    "open": ")) >= 0",
+    "count": 33,
+    "middle": "",
+    "close": "",
+    "suffix": " };"
+  },
+  "key": "policy|hang|repeats \"( count\""
+}

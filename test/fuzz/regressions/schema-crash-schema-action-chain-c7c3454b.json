@@ -1,0 +1,15 @@
+{
+  "target": "schema",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in reach@validate.ts] (family schema-action-chain, count 10344)",
+  "recipe": {
+    "prefix": "entity U;\naction a0;\n",
+    "open": "action a%j% in [a%i%];\n",
+    "middle": "action leaf in [",
+    "close": "a%j%, ",
+    "suffix": "a0] appliesTo { principal: U, resource: U, context: { input: { n: Long } } };",
+    "count": 10344
+  },
+  "family": "schema-action-chain",
+  "key": "family|schema-action-chain|crash"
+}

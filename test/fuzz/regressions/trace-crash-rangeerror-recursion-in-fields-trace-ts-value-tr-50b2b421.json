@@ -1,0 +1,14 @@
+{
+  "target": "trace",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in fields@trace.ts,value@trace.ts] (seed 1, iteration 23307)",
+  "recipe": {
+    "prefix": "@31 scope(principal: Drupe::OAuthUser::\"alice\", resource: Drupe::Gateway::\"gw1\") Drupe::Action::\"Transfer\"::response(input: { user: \"alice\" }, output: { amount: 600 }, callerPrincipal: Drupe::OAuthUser::\"alice\", callerResource: Drupe::Gateway::\"gw1\", requestId: \"u4\")\n@40 scope(principal: Drupe::OAuthUser::\"alice\", resource: Drupe::Gateway::\"gw1\") request_context(input: { document: \"doc1\", user: \"alice\" }, system: { now: datetime(\"1970-01-01T00:00:40Z\") }) Drupe::Action::\"Read\"::request(input: { document: \"doc1\", user: \"alice\" }, callerPrincipal: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: {",
+    "open": "a: { ",
+    "count": 3832,
+    "middle": "",
+    "close": "",
+    "suffix": "a:"
+  },
+  "key": "trace|crash|RangeError|recursion in fields@trace.ts,value@trace.ts"
+}

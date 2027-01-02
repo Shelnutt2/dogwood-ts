@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "superlinear",
+  "note": "super-linear: 8.89 ms at n=128, 31.96 ms at 2n, 119.03 ms at 4n: ratio 13.4 [n/2n/4n timing] (family temporal-parens-bad-bottom, count 128) (replayed at n=256, where the growth is unmistakable)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when temporal { formerly within 1h ",
+    "open": "(",
+    "middle": ";",
+    "close": ")",
+    "suffix": " };",
+    "count": 256
+  },
+  "family": "temporal-parens-bad-bottom",
+  "key": "family|temporal-parens-bad-bottom|superlinear"
+}

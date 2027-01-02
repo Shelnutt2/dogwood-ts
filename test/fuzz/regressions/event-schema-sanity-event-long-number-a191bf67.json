@@ -1,0 +1,15 @@
+{
+  "target": "event-schema",
+  "kind": "sanity",
+  "note": "SanityError: parseEventSchema accepted max_window = 36000000000000000000 [parseEventSchema accepted max_window = N] (family event-long-number, count 16)",
+  "recipe": {
+    "prefix": "max_window = ",
+    "open": "9",
+    "middle": "",
+    "close": "",
+    "suffix": "h\ndecision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), z: String }",
+    "count": 16
+  },
+  "family": "event-long-number",
+  "key": "family|event-long-number|sanity"
+}

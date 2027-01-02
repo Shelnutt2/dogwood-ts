@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "swallowed",
+  "note": "SwallowedError: policy 0: Maximum call stack size exceeded [policy N: Maximum call stack size exceeded] (family cedar-and-chain, count 4096)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when { ",
+    "open": "true && ",
+    "middle": "true",
+    "close": "",
+    "suffix": " };",
+    "count": 4096
+  },
+  "family": "cedar-and-chain",
+  "key": "family|cedar-and-chain|swallowed"
+}

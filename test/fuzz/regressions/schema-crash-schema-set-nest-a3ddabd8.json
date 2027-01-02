@@ -1,0 +1,15 @@
+{
+  "target": "schema",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in path@schema.ts,type@schema.ts] (family schema-set-nest, count 100000)",
+  "recipe": {
+    "prefix": "type T = ",
+    "open": "Set<",
+    "middle": "Long",
+    "close": ">",
+    "suffix": ";",
+    "count": 100000
+  },
+  "family": "schema-set-nest",
+  "key": "family|schema-set-nest|crash"
+}
