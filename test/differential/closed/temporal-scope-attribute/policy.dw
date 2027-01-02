@@ -1,0 +1,1 @@
+permit (principal, action == Ops::Action::"Pay", resource) when temporal { exists (n: Long). (Ops::Action::"Pay"::request{ input.amount: n } && n > principal.level) };

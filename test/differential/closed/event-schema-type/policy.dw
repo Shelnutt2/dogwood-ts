@@ -1,0 +1,1 @@
+permit (principal, action == Ops::Action::"Pay", resource) when { context.input.amount < 100 };

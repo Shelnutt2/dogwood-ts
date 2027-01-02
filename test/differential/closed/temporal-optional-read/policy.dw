@@ -1,0 +1,1 @@
+permit (principal, action == Ops::Action::"Pay", resource) when temporal { formerly within 1h Ops::Action::"Pay"::request{ input.invoice: context.input.note } };
