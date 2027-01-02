@@ -204,28 +204,42 @@ function rules(): void {
       default: return `forbid (principal, action == ${a}, resource) when temporal { ${a}::request{ input.doc: "x${i}" } since within 30m ${a}::request{ input.doc: "y${i}" } };`;
     }
   };
-  for (const n of [10, 100, 1000, 10_000]) {
+  // The reference charges the key-local form of every temporal condition under a universal pin
+  // (the default event schema has one) to one budget of 1,000,000 nodes for the whole policy
+  // text, and so does this engine (src/relativize-budget.ts). These rules cost about 200 nodes
+  // each, so 5,000 of them is the most that loads under the default event schema; the set of
+  // 10,000 is measured under the same event schema without its pin, where nothing is rewritten,
+  // and its refusal under the default one is shown.
+  const unpinned = DEFAULT_EVENT_SCHEMA.replaceAll('pin callerPrincipal', 'callerPrincipal').replaceAll(' = principal,', ',');
+  for (const [n, eventSchema] of [[10], [100], [1000], [5000], [10_000], [10_000, unpinned]] as [number, string?][]) {
     const policies = Array.from({ length: n }, (_, i) => rule(i)).join('\n');
+    const options: Options = { schema: cedar, policies, ...(eventSchema === undefined ? {} : { eventSchema }) };
+    const name = `${n.toLocaleString('en-US')} rules${eventSchema === undefined ? '' : ', no pin'}`;
     const loads: number[] = [];
     let engine!: Engine;
     const store = new MemoryStore();
-    for (let k = 0; k < RUNS; k++) { const t0 = performance.now(); engine = new Engine({ schema: cedar, policies, ...(k === RUNS - 1 ? { store } : {}) }); loads.push(performance.now() - t0); }
+    try {
+      for (let k = 0; k < RUNS; k++) { const t0 = performance.now(); engine = new Engine({ ...options, ...(k === RUNS - 1 ? { store } : {}) }); loads.push(performance.now() - t0); }
+    } catch (e) {
+      line(name, `not loaded: ${(e as Error).message} (the reference validator refuses this set with the same message)`);
+      continue;
+    }
     loads.sort((a, b) => a - b);
-    const full = new Engine({ schema: cedar, policies, store, incremental: false, stepBudget: ROOMY });
+    const full = new Engine({ ...options, store, incremental: false, stepBudget: ROOMY });
     const r = rand(n);
     const make = (i: number): Event => ({ ...event(Math.floor(i / 10), 'Pay', `doc${Math.floor(r() * 100)}`, 1), action: `A${Math.floor(r() * 50)}` });
     for (let i = 0; i < 2000; i++) engine.process(make(i));
     let i = 2000;
     const plan = engine.plan();
-    line(`${n.toLocaleString('en-US')} rules`, `load ${f(loads[Math.floor(RUNS / 2)]!)} ms (${f(loads[0]!)}-${f(loads.at(-1)!)}); ${plan.summary.indexed}/${plan.summary.conditions} conditions indexed, ${plan.indexes.length} indexes, ${plan.policies.byAction} policies filed by action`);
+    line(name, `load ${f(loads[Math.floor(RUNS / 2)]!)} ms (${f(loads[0]!)}-${f(loads.at(-1)!)}); ${plan.summary.indexed}/${plan.summary.conditions} conditions indexed, ${plan.indexes.length} indexes, ${plan.policies.byAction} policies filed by action`);
     const timed = (e: Engine, count: number, runs = RUNS) => Array.from({ length: runs }, () => {
       const ms: number[] = [];
       for (let k = 0; k < count; k++) { const ev = make(i++); const t0 = performance.now(); e.process(ev); ms.push(performance.now() - t0); }
       return stats(ms);
     });
     line('', `indexed   ${show(timed(engine, 2000))}`);
-    const few = n >= 10_000 ? (quick ? 30 : 100) : n >= 1000 ? 200 : 500;
-    line('', `rescan    ${show(timed(full, few, n >= 10_000 ? 1 : RUNS))}   (every policy considered, windows rescanned)`);
+    const few = n >= 5000 ? (quick ? 30 : 100) : n >= 1000 ? 200 : 500;
+    line('', `rescan    ${show(timed(full, few, n >= 5000 ? 1 : RUNS))}   (every policy considered, windows rescanned)`);
   }
 }
 

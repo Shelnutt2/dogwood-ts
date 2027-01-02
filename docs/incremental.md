@@ -618,6 +618,30 @@ Five rule shapes over 50 actions; 2,000 events on the key. "Rescanning" is
 About 200 of the 10,000 rules name a given request's action, and those are
 the ones a decision considers.
 
+**Since the validator audit that 10,000-rule set no longer loads under the
+default event schema, and the reference refuses it too.** The reference
+rewrites every temporal condition to a key-local form when the event schema
+has a universal pin (the default one pins `callerPrincipal`), and charges the
+nodes that rewrite creates to one budget of 1,000,000 for the whole policy
+text; the validator now counts the same charges (`src/relativize-budget.ts`).
+These rules cost about 200 nodes each (250 for each temporal condition), so
+about 5,000 of them fit: the reference's `dogwood validate` accepts the first
+5,000 and refuses the 10,000 with `lowering exceeds the node budget of
+1000000`, at rule 5,012. Under an event schema with no pin nothing is
+rewritten and both accept all 10,000. Measured again on that footing (one
+quick run, load average 7):
+
+| Rules | Event schema | Load | Indexed p50 | Indexed p99 | Rescanning p50 | Rescanning p99 |
+|---:|---|---:|---:|---:|---:|---:|
+| 1,000 | default | 191 ms | 0.053 | 0.17 | 10.5 | 45 |
+| 5,000 | default | 695 ms (618 to 815) | 0.21 | 0.61 | 66 | 103 |
+| 10,000 | default | refused at load, as by the reference | | | | |
+| 10,000 | default without its pin | 1.15 s (1.15 to 1.23) | 0.40 | 1.1 | 99 | 268 |
+
+So the number of temporal rules one policy set can hold under a pinned event
+schema is bounded by the reference's lowering budget, not by this engine:
+how many depends on the size of the conditions.
+
 ### Many keys
 
 20,000 partition keys with 10 events each: p50 0.033 ms, p99 0.14 ms indexed;
