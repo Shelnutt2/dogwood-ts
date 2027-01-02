@@ -21,7 +21,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Engine, MemoryStore, STORE_WIDE, estimateBytes, long, parseTraceLine, type Event, type Options, type Value } from '../../src/index.ts';
+import { Engine, MAX_KEY_LENGTH, MemoryStore, STORE_WIDE, estimateBytes, long, parseTraceLine, type Event, type Options, type Value } from '../../src/index.ts';
 import { assertsIncremental } from '../../src/internal/assert-incremental.ts';
 import type { PostgresOutcome } from '../../src/postgres.ts';
 import { CASES, compare, recorded } from '../reference-differential.ts';
@@ -474,6 +474,8 @@ const secondPass: Finding[] = [
       const held = store.keysHeld, bytes = store.byteSize, storeWide = e.gap(STORE_WIDE);
       // The store is full, so a request on a new key is refused and denied for that alone.
       const covered = e.process(pay(11, 'someone-new', 1));
+      // These keys never recorded an event, so nothing vouches for the lost events' own times: the first prune dates the gaps, one a horizon later clears them.
+      e.prune(10);
       const pruned = e.prune(10 + 7201, { dropEmptyKeys: true });
       const bounded = bytes <= 256 * 1024 && held < 1000 && wide === 20_000 - held && storeWide?.count === wide && !ALLOWED(covered) && pruned.keys === held && store.byteSize === 0 && e.gaps().length === 0;
       // 2. The reviewer's case 5: the key was last written at 100; the response arrives at 4100, stamped 0.
@@ -489,7 +491,7 @@ const secondPass: Finding[] = [
         const o = one.process(shape as Event);
         return o.gap?.key === '[]' && one.process(pay(6, 'b', 1)).decision?.code === 'history-gap';
       });
-      return { ok: bounded && dated && opened.every(Boolean), now: `20,000 refused responses into a store of 256 KiB: ${held} keys hold a gap each in ${bytes} bytes, the other ${wide} are the one store-wide gap (count ${storeWide?.count}; a request on a new key: ${verdict(covered)}), and prune past the horizon removes all ${pruned.keys} keys and every gap; `
+      return { ok: bounded && dated && opened.every(Boolean), now: `20,000 refused responses into a store of 256 KiB: ${held} keys hold a gap each in ${bytes} bytes, the other ${wide} are the one store-wide gap (count ${storeWide?.count}; a request on a new key: ${verdict(covered)}), and prune, called again a horizon after it first saw them, removes all ${pruned.keys} keys and every gap; `
         + `the late response opens a gap with no date, the Write at 4101 is ${verdict(write)} and dates it (clears at ${idle.gap(keyOf('a'))?.clearsAt}); with no pins ${opened.filter(Boolean).length} of ${shapes.length} malformed or unreadable history events open the gap on [] and the next request is denied` };
     },
   },
@@ -535,6 +537,83 @@ const secondPass: Finding[] = [
         out.push(`incremental: ${incremental}: ${verdict(o)}`);
       }
       return { ok, now: `the store hands out copies, so the stored response still says "public" and both evaluators agree (${out.join('; ')}); plan() is a copy too` };
+    },
+  },
+  {
+    id: 'G-40',
+    observed: 'the gaps an engine holds itself were bounded at 8 Mi characters of key text as well as 10,000 keys, so one refused event with a principal id of 1,400,000 non-Latin characters used up the room and became a store-wide gap: every key denied',
+    replay() {
+      const inner = new MemoryStore();
+      const out: string[] = [];
+      let ok = true;
+      for (const [what, store] of [['the default store', undefined], ['a store without openGap', { record: (q: Parameters<MemoryStore['record']>[0]) => inner.record(q) }]] as const) {
+        const e = new Engine({ ...base, policies: threshold(10), ...(store ? { store } : {}) });
+        const giant = e.process(approved(5, '\u4e2d'.repeat(1_400_000)));
+        const bob = e.process(pay(6, 'bob', 1));
+        const own = e.process(pay(6, 'x'.repeat(MAX_KEY_LENGTH), 1));
+        ok &&= !giant.recorded && !giant.storeWideGap && e.gaps().length === 0 && ALLOWED(bob) && !own.recorded && !ALLOWED(own);
+        out.push(`${what}: the event is refused (${giant.reason}), ${e.gaps().length} gaps are open, bob is ${verdict(bob)}`);
+      }
+      return { ok, now: `${out.join('; ')}. A request on a key that long is refused by the same rule, so nothing lost there can be missed` };
+    },
+  },
+  {
+    id: 'G-42',
+    observed: 'a default store filled with keys that hold only a gap refused everything, `acknowledgeGap("*")` did not help, and the way back was one call a key or a restart; a lost event stamped 2^52 denied its key for good; nothing in the outcome said that more than one key was affected',
+    replay() {
+      const store = new MemoryStore({ maxBytes: 100_000 });
+      const e = new Engine({ ...base, policies: threshold(100), eventSchema: pinned(''), store });
+      e.process(pay(5, 'bob', 1));
+      let n = 0;
+      let last = e.process(malformed(5, 'm0'));
+      while (!last.storeWideGap && n < 10_000) last = e.process(malformed(5, `m${++n}`));
+      const full = e.process(pay(6, 'new', 1));
+      const counted = e.prune(6);
+      const cleared = e.acknowledgeGaps();
+      const after = [e.process(pay(7, 'bob', 1)), e.process(pay(7, 'new', 1))];
+      const dated = new Engine({ ...base, policies: threshold(100), eventSchema: pinned('1h') });
+      dated.process(pay(100, 'a', 1));
+      dated.process({ ...malformed(5, 'a'), ts: 2 ** 52 });
+      const soon = dated.process(pay(101, 'a', 1)), later = dated.process(pay(100 + 2 * 3600 + 2, 'a', 1));
+      const ok = last.storeWideGap === true && full.storeFull === true && !ALLOWED(full) && cleared === counted.gaps && (counted.gapOnlyKeys ?? 0) > 0 && after.every(ALLOWED) && e.gaps().length === 0
+        && soon.decision?.code === 'history-gap' && ALLOWED(later);
+      return { ok, now: `a store full of gaps still denies, and says so: storeWideGap=${last.storeWideGap} on the event that opened it, storeFull=${full.storeFull} on a request; prune counts ${counted.gaps} gaps and ${counted.gapOnlyKeys} keys with nothing else; `
+        + `one acknowledgeGaps() clears ${cleared}, and a known and a new principal are then ${after.map(verdict).join(' and ')}. A lost event stamped 2^52 denies its key (${verdict(soon)}) until two horizons later (${verdict(later)})` };
+    },
+  },
+  {
+    id: 'G-43',
+    observed: 'an array\'s `length` was read more than once and never checked to be a length, so a proxy could put a value of the caller\'s own in the stored event',
+    replay() {
+      const live = { valueOf: () => 0, mine: true };
+      const got = [null, live, 'x', -1, 1.5].map((length) => {
+        const ev = pay(1, 'a', 1);
+        ev.context.set('tags', { k: 'set', items: new Proxy([], { get: (t, k, q) => (k === 'length' ? length : Reflect.get(t, k, q)) }) } as Value);
+        return new Engine(base).process(ev);
+      });
+      return { ok: got.every((o) => !o.recorded && !ALLOWED(o)), now: `${got.filter((o) => !o.recorded).length} of ${got.length} such events are refused (${got[0]!.reason})` };
+    },
+  },
+  {
+    id: 'G-44',
+    observed: 'events that decisions in `processAsync` wait on were in no limit once the store had let them expire: memory grew by a window a round while `byteSize` stayed level',
+    async replay() {
+      let release!: () => void;
+      const gate = new Promise<void>((res) => { release = res; });
+      const declarations = { availableProviders: { 'Risk::Check': { argumentTypes: [{ paramType: 'string' }], outputType: { paramType: 'record', fields: { ok: { paramType: 'bool' } }, required: ['ok'] } } } };
+      const e = new Engine({
+        policies: 'permit (principal, action == Ops::Action::"Pay", resource) when { Risk::Check(context.input.invoice).ok };', schema, eventSchema: pinned('1m'), maxPendingBytes: 2_500_000,
+        providers: { declarations, implementations: { 'Risk::Check': () => gate.then(() => ({ ok: true })) } },
+      });
+      const waiting = [];
+      for (let round = 0; round < 6; round++) {
+        for (let i = 0; i < 5; i++) e.process(approved(round * 1000, 'a', 'x'.repeat(100_000)));
+        waiting.push(e.processAsync(pay(round * 1000, 'a', 1)));
+      }
+      release();
+      const done = await Promise.all(waiting);
+      const allowed = done.filter(ALLOWED).length, full = done.filter((o) => o.recorded && o.decision?.code === 'queue-full').length;
+      return { ok: allowed >= 1 && full >= 1 && allowed + full === done.length, now: `with maxPendingBytes 2,500,000, of 6 decisions each waiting on about a million bytes that then expire, ${allowed} wait and are decided and ${full} are recorded and denied at once (queue-full)` };
     },
   },
 ];
@@ -826,6 +905,49 @@ async function postgres(): Promise<Finding[]> {
         return { ok, now: `maxReplayAgeSeconds ${refusedValues.map(String).join(', ')} are refused when the engine is built (a positive, finite number of seconds). The hash now covers the names of the providers implemented, their evaluation mode and \`providers.version\`: the same version replays the allow (${verdict(same)}); another version, or none, is ${verdict(changed)} / ${verdict(unversioned)}. The code behind a provider name is the caller's to version (docs/providers.md)` };
       },
     },
+    {
+      id: 'G-40 (Postgres)',
+      observed: 'one refused response with a principal id of 1,400,000 non-Latin characters, on a healthy database with traffic on the engine, left the store-wide gap in the database in 5 of 5 trials: every key on every engine denied',
+      async replay() {
+        const limited = { ...base, policies: threshold(1000) };
+        const { engine, prefix } = await fresh(limited);
+        const other = attach(limited, prefix);
+        let stop = false;
+        const traffic = ['p1', 'p2', 'p3', 'p4'].map(async (who) => { while (!stop) await engine.process(pay(0, who, 1)); });
+        const giants = [];
+        for (let i = 0; i < 5; i++) giants.push(await engine.process(approved(0, '\u4e2d'.repeat(1_400_000))));
+        stop = true;
+        await Promise.all(traffic);
+        const bob = await other.process(pay(0, 'bob', 1));
+        const left = (await other.gaps()).length + engine.pendingGaps().length;
+        const ok = giants.every((o) => !o.recorded && !o.storeWideGap && !o.gapError) && left === 0 && ALLOWED(bob);
+        return { ok, now: `all 5 are refused (${giants[0]!.reason}), ${left} gaps are open or pending, and bob on another engine is ${verdict(bob)}` };
+      },
+    },
+    {
+      id: 'G-42 (Postgres)',
+      observed: 'many gaps, the store-wide one among them, were cleared one key a call',
+      async replay() {
+        const inner = newPool(4);
+        let down = false;
+        const pool = { connect: () => (down ? Promise.reject(new Error('unreachable')) : inner.connect()) };
+        const limited = { ...base, policies: threshold(1000), eventSchema: pinned('') };
+        const { engine, prefix } = await fresh(limited, { pool, maxPendingGaps: 20 });
+        const other = attach(limited, prefix);
+        for (let i = 0; i < 30; i++) await engine.process(malformed(0, `m${i}`));
+        const own = await other.process(pay(0, 'bob', 1));
+        down = true;
+        let last, n = 0;
+        do { last = await engine.process(malformed(0, `d${n++}`)); } while (!last.storeWideGap && n < 100);
+        down = false;
+        const denied = await engine.process(pay(0, 'bob', 1));
+        const cleared = await engine.acknowledgeGaps();
+        const after = await other.process(pay(0, 'bob', 1));
+        const left = (await other.gaps()).length + engine.pendingGaps().length;
+        const ok = ALLOWED(own) && n === 21 && denied.storeWideGap === true && denied.decision?.code === 'history-gap' && cleared >= 51 && left === 0 && ALLOWED(after);
+        return { ok, now: `30 keys with a gap leave bob ${verdict(own)}; with the database unreachable and maxPendingGaps 20, event ${n} is the first marked storeWideGap, and bob is then ${verdict(denied)}, marked too; one acknowledgeGaps() clears ${cleared}, leaves ${left}, and bob on another engine is ${verdict(after)}` };
+      },
+    },
     { id: 'cleanup', observed: '', async replay() { await cleanup(); await admin.end().catch(() => undefined); return { ok: true, now: '' }; } },
   ];
 }
@@ -840,7 +962,7 @@ if (process.env['DOGWOOD_PG_URL']) {
   finish = store.pop();
   all.push(...store);
 } else {
-  for (const id of ['G-02', 'G-06', 'G-08 (Postgres)', 'G-16', 'G-17', 'G-04 (Postgres)', 'G-24/G-25', 'G-27', 'G-31', 'G-32 (Postgres)', 'G-30 (Postgres)', 'G-39 (Postgres)']) notRun.push(`${id}: NOT RUN (DOGWOOD_PG_URL is not set: start a cluster with \`scripts/pg-test-cluster.sh start\`)`);
+  for (const id of ['G-02', 'G-06', 'G-08 (Postgres)', 'G-16', 'G-17', 'G-04 (Postgres)', 'G-24/G-25', 'G-27', 'G-31', 'G-32 (Postgres)', 'G-30 (Postgres)', 'G-39 (Postgres)', 'G-40 (Postgres)', 'G-42 (Postgres)']) notRun.push(`${id}: NOT RUN (DOGWOOD_PG_URL is not set: start a cluster with \`scripts/pg-test-cluster.sh start\`)`);
 }
 
 let stillOpen = 0, byDesign = 0;

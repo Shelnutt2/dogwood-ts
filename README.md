@@ -94,7 +94,8 @@ one. What that means depends on the kind of event:
 
 An event is refused when it is not well-formed data, does not conform to the
 event schema, is stamped earlier than the last event of its partition key, or
-would exceed a limit (below), and when the store fails.
+would exceed a limit (below), when its partition key would be longer than
+4,096 characters, and when the store fails.
 
 ### History gaps
 
@@ -132,16 +133,27 @@ itself. The other way out is yours:
 engine.gaps();                            // every open gap: { key, cause, at?, clearsAt?, count, storeWide? }
 engine.gap(engine.keyOf(event));          // the gap that bears on one key, or null
 engine.acknowledgeGap(key);               // clears it and returns what was cleared, or null
+engine.acknowledgeGaps();                 // clears every gap there is, and returns how many
+engine.acknowledgeGaps({ cause: 'field input.' });   // only those whose cause begins with this
 ```
+
+`acknowledgeGaps` is for an operator who has looked at what was lost, or has
+decided that serving matters more: every decision afterwards is made on
+history that lacks those events. It is also the way back from a store that is
+full of gaps ([docs/stores.md](docs/stores.md#what-refused-events-can-cost)).
 
 Several refusals on one key are one gap, with the latest cause and a count. A
 gap's time (`gap.at`) is never earlier than the event it stands for could
 have been recorded at. In memory that is the lost event's own timestamp when
-it is an integer and not behind the key's clock. When it is not (a response
-stamped behind the key's clock, or with no usable timestamp), the gap has no
-time yet: it is dated by the next event recorded on the key, or by
-`prune(now)`, and does not clear before that. It is never dated by the clock
-of a key that may have been idle since. In Postgres a gap is dated by the
+it is an integer, not behind the key's clock and not more than `max_horizon`
+ahead of it. When it is not (a response stamped behind the key's clock or far
+in the future, or with no usable timestamp; any response on a key that has no
+clock yet), the gap has no time yet: it is dated when the next event is
+recorded on the key, or by `prune(now)`, and does not clear before that. The
+time is then that one, or the time the lost event claimed if that is later,
+up to `max_horizon` later: so nobody can lock a key for good by stamping one
+lost event in the far future. It is never dated by the clock of a key that
+may have been idle since. In Postgres a gap is dated by the
 database clock when it is written, or the key's clock if that is later. A
 date only ever moves later.
 
@@ -154,7 +166,16 @@ dropped: it becomes the **store-wide gap** (`key: '*'`, `storeWide: true`;
 `STORE_WIDE` is the name). In memory it denies every key the store did not
 hold when it opened, since a key it did hold has its own gap. In Postgres it
 denies every key, on every engine. It clears like any gap: `prune` once it
-has aged out, or `acknowledgeGap('*')`.
+has aged out, or `acknowledgeGap('*')`. No single event can open it: it takes
+as many distinct keys as there is room for.
+
+**Alert on two fields of the outcome.** `outcome.storeWideGap` is set on the
+refused event that opens the store-wide gap (or adds to it) and on every
+decision denied because of it; `outcome.storeFull` on every event refused
+because the in-memory store as a whole is full. Either means that keys which
+lost nothing are being denied. `prune` returns the number of open gaps
+(`gaps`) and of keys that hold nothing else (`gapOnlyKeys`): a number that
+grows is refused history events piling up.
 
 With the Postgres engine a gap is a row, written in a transaction of its own.
 If it cannot be written (no connection, the key's lock not had within
@@ -181,7 +202,9 @@ field that is missing, of the wrong type, or different from the request side.
 Such an event does not say whose history it belongs to, and believing what it
 claims would let anyone lock anyone else's key. It is reported, and only
 reported. A refused request never opens a gap, with pins or without: it is
-already denied.
+already denied. A history event whose partition key would be too long opens
+none either, because nothing can depend on it: every request on that key is
+refused by the same rule.
 
 ### Limits
 
@@ -197,9 +220,11 @@ none of them drops history to make room.
 | `stepBudget` | 500,000 | All the work of evaluating one decision, in steps ([docs/incremental.md](docs/incremental.md#the-step-budget)). Exhausted: a deny with `code: 'step-budget'`. |
 | `cache: { maxEvents, maxBytes, maxKeys }` (Postgres engine) | 200,000 events, 128 MiB, 5,000 keys | The decoded events each process caches, over all keys, by their size (the indexes over them are not counted); the least recently used go first, and the key used last always stays. |
 | `maxPendingGaps` (Postgres engine) | 10,000 keys | Gaps an engine holds that it could not write to the database yet. One more becomes the store-wide gap. |
-| Gaps held for a store without `openGap` (not an option) | 10,000 keys, 8 Mi characters of key text | Gaps an engine keeps itself because its store tracks none. One more becomes a store-wide gap. |
+| Gaps held for a store without `openGap` (not an option) | 10,000 keys | Gaps an engine keeps itself because its store tracks none. One more becomes a store-wide gap. |
+| `MAX_KEY_LENGTH` | 4,096 characters, fixed | The text of a partition key (`engine.keyOf`), in which a character outside printable ASCII takes six. An event over it is refused and leaves no gap. |
 | `MAX_TRACE_LINE_LENGTH` (`parseTrace`, `parseTraceLine`) | 16 Mi characters, fixed | One line of a trace. A longer one is refused before it is read. |
 | `maxPendingPerKey`, `maxPending` | 1,000 and 10,000 | `processAsync` decisions waiting for a provider, per key and in all. Over: recorded and denied at once, `code: 'queue-full'`. |
+| `maxPendingBytes` | 256 MiB | The events those waiting decisions hold, over all keys, by their size. They keep them after the store has let them expire, so this is beside `maxBytes`. Over: the same denial. One window may always wait. |
 
 **Sizes are heap, not text.** Every size above is the engine's own upper
 estimate of what the event holds in the JavaScript heap once it is stored
@@ -221,7 +246,9 @@ are raised.
 
 **The defaults fit a 1 GiB heap.** An in-memory store filled to its default
 limits holds at most 512 MiB by that count, and measured 348 to 544 MB of
-heap in five ways of filling it, under `node --max-old-space-size=1024`. Node's
+heap in five ways of filling it, under `node --max-old-space-size=1024`. With
+a further 250 MiB of expired events held by waiting decisions
+(`maxPendingBytes`), it was 402 to 787 MiB in five more. Node's
 own default heap is smaller than that on a small machine: give the process
 the heap you size the store for. To hold more, raise both together, keeping
 `maxBytes` at no more than half of `--max-old-space-size`:
@@ -382,6 +409,20 @@ reference keeps is not in history here, and what follows from that.
   which the reference's bounds allow, is over the default `maxEventBytes`
   here (4 MiB, which is about 2 Mi characters of text in an event that logs
   it once); raise the limit, and the heap, to take one.
+- **A partition key is at most 4,096 characters** (`MAX_KEY_LENGTH`). The
+  reference has no such bound. The key is the JSON text of the pinned values
+  (`[{"entity":["Ops::Agent","alice"]}]`), with every character outside
+  printable ASCII written as `\uXXXX`. So with the default pins, a principal
+  whose type and id are together more than about 4,070 ASCII characters, or
+  about 680 characters of any other script (340 emoji), cannot be authorized:
+  its requests are denied and its history events refused, each with the
+  reason. Gaps are kept under this text, and without a bound one refused
+  event with an enormous id could use up the room for all of them, which
+  denies every key (security review G-40). Such a history event leaves no gap,
+  and that is not failing open: a decision on its key would have to come from
+  a request with the same pinned values, and that request is refused. No case
+  of the reference's corpora, of the recorded cases or of the differential
+  comes near the bound: the longest key in any of them is 85 characters.
 - **A trace line is at most 16 Mi characters** (`MAX_TRACE_LINE_LENGTH`,
   16,777,216 UTF-16 code units). The reference's reader has no bound on a
   line. A longer line is refused (`a trace line longer than the limit of

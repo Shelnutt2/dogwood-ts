@@ -8,6 +8,7 @@ that ship, what each one guarantees, and how to run the Postgres one.
 - [The interface](#the-interface)
 - [What the engine does before a store sees an event](#what-the-engine-does-before-a-store-sees-an-event)
 - [History gaps](#history-gaps)
+  - [What refused events can cost](#what-refused-events-can-cost)
 - [The in-memory store](#the-in-memory-store)
   - [`processAsync`: order and waiting](#processasync-order-and-waiting)
 - [The Postgres store](#the-postgres-store)
@@ -42,6 +43,23 @@ the engine's value equality holds for every pinned value (sets ignore order and
 duplicates, records ignore field order). The key is printable ASCII JSON, for
 example `[{"entity":["Ops::Agent","alice"]}]`, or `[]` for the global history.
 
+It is at most 4,096 characters (`MAX_KEY_LENGTH`). An event whose pinned values
+would make a longer one is refused before any store sees it: a request is
+denied, a history event is reported (`onRefused`, `outcome.reason`) and leaves
+no gap. The bound is on this text, which is what stores and gap lists keep, and
+a character outside printable ASCII takes six of it (an emoji twelve): about
+677 such characters fit in an id where 4,066 ASCII ones do (with the pin `Ops::Agent`). Counting the
+values' own characters instead would treat scripts alike and would let a key be
+24 KB of stored text, six times what the lists of gaps are sized for; an id of
+more than 600 characters is not one we have seen a use for, so the simpler
+bound stands.
+
+Why a refused history event without a gap is not failing open: a gap exists to
+deny later decisions on the key that lost the event, and there are none. A
+decision is on that key only if its request carries the same pinned values,
+the key is computed from those alone, and the same bound refuses the request.
+Nothing else can see the loss, since a decision reads its own key's history.
+
 A store indexes events by that key, so a decision reads its own key's events
 and nothing else.
 
@@ -55,6 +73,7 @@ interface HistoryStore {
   // Optional: how a store takes part in gap tracking and in pruning quiet keys.
   openGap?(key: string, cause: string, at: number | undefined, retention: Retention): HistoryGap;
   acknowledgeGap?(key: string): HistoryGap | null;
+  acknowledgeGaps?(filter?: { cause: string }): number;      // without it, the engine acknowledges what gaps() lists, one by one
   gaps?(): HistoryGap[];
   gap?(key: string): HistoryGap | null;
   prune?(now: number, retention: Retention, options?: { dropEmptyKeys?: boolean }): PruneResult;
@@ -73,12 +92,12 @@ interface RecordRequest<D = DecideFn> {
   indexer?: HistoryIndexer; // makes the index the engine's policies can be evaluated from
 }
 type DecideFn = (window: HistoryWindow, event: Event, gap?: HistoryGap) => Decision;
-interface HistoryWindow { events: readonly Event[]; start: number; index?: HistoryIndex }
+interface HistoryWindow { events: readonly Event[]; start: number; index?: HistoryIndex; sizes?: readonly number[] }
 interface HistoryGap { key: string; cause: string; at?: number; clearsAt?: number; count: number }
 
 type RecordResult =
   | { recorded: true; decision?: Decision; ts?: number; seq?: number }
-  | { recorded: false; reason: string; nonconforming?: true };
+  | { recorded: false; reason: string; nonconforming?: true; storeFull?: true };
 ```
 
 A store owns the whole "record, then decide" step, because that step has to be
@@ -97,7 +116,9 @@ atomic and only the store knows how to make it so. The contract of `record`:
    the store, and the engine words the deny as it words any decision event
    that does not conform (`nonconforming decision event: timestamp went
    backwards`). A refusal without the mark (a full key, a failure) is
-   reported with its reason as it is. A refused `record` changes nothing: not
+   reported with its reason as it is, and with `storeFull: true` when it is
+   the store as a whole that is full, which the engine passes on in the
+   outcome. A refused `record` changes nothing: not
    the key's clock, not its counters, and no event is expired by it.
 3. Throwing (or rejecting) is a refusal. The engine turns it into
    `recorded: false` and, for a decision kind, a deny with the reason.
@@ -172,8 +193,8 @@ its key, whatever the store is.
   dated by that event, or by `engine.prune(now)`; from its date it clears as
   any gap does. It is that engine's alone: another engine on the same store
   is not denying on its account, and it is gone when the process ends. And
-  the engine remembers at most 10,000 keys (8 Mi characters of key text)
-  this way: a loss beyond that becomes a store-wide gap, which denies every
+  the engine remembers at most 10,000 keys this way: a loss beyond that
+  becomes a store-wide gap, which denies every
   key until `engine.prune(now)` has dated it and it has aged out, or
   `acknowledgeGap('*')`.
 
@@ -301,17 +322,28 @@ at. `clearsAt = at + max_horizon + 1`, when the event schema declares
 early clears while the fact it stands for could still be inside a window.
 In memory:
 
-- a lost event whose own timestamp is a safe integer and not behind the key's
-  clock dates the gap at that timestamp (had it been recorded, that is where
-  it would be);
-- any other lost event (stamped behind the key's clock, or with no usable
-  timestamp) says nothing reliable about when it happened, and the key's
-  clock is only the time of the key's last event, which may be long ago. The
-  gap then has **no time** (`at` and `clearsAt` are absent) and does not
-  clear by itself. The next event recorded on the key dates it at that
-  event's timestamp, and so does `prune(now)`, at `now`;
+- a lost event whose own timestamp is a safe integer, not behind the key's
+  clock and not more than `max_horizon` ahead of it, dates the gap at that
+  timestamp (had it been recorded, that is where it would be);
+- any other lost event (stamped behind the key's clock, further ahead, or with
+  no usable timestamp; any at all on a key with no clock) says nothing reliable
+  about when it happened, and the key's clock is only the time of the key's
+  last event, which may be long ago. The gap then has **no time** (`at` and
+  `clearsAt` are absent) and does not clear by itself. The next event recorded
+  on the key gives it one, and so does `prune(now)`: that time, or the latest
+  time a lost event claimed if that is later, but at most `max_horizon` later;
 - a gap's time only ever moves later: a further loss can move it forward or
-  take it away, never back.
+  take it away, never back;
+- the store-wide gap has no time until `prune(now)`: there is no one clock to
+  hold a timestamp against.
+
+So a gap is over at the latest two horizons after the clock that dated it,
+whatever the lost event was stamped. (A lost event stamped 2^52 used to date
+its gap there, which no clock reaches.) A *recorded* event stamped far ahead is
+another matter: it is accepted, the key's clock goes there, and every earlier
+event on the key is refused from then on. That needs an event that conforms, on
+the writer's own key, and the reference's live authorizer does the same to all
+keys at once. Whoever stamps events must be trusted to stamp them.
 
 In Postgres the database clock is always there: a gap is dated, when it is
 written, at the later of the database clock and the key's clock. A gap that
@@ -344,6 +376,11 @@ the gaps of keys nothing is written to: it dates the undated ones at `now`,
 clears the ones `now` is past, and with `dropEmptyKeys` forgets the keys that
 held nothing else, giving their bytes back. The store-wide gap clears the
 same two ways: `prune` once it has aged out, or `acknowledgeGap('*')`.
+`acknowledgeGaps()` clears every gap at once, the store-wide one included. A
+key that never recorded an event and whose gap is acknowledged, by either
+call, is forgotten with it. (One whose gap ages out keeps its clock until
+`dropEmptyKeys`, as a key whose events expire does: an event from before that
+time must not be decided as if nothing had been lost.)
 
 **When the store cannot record the gap.** The outcome carries
 `gapError: { key, cause, error }` instead of `gap`, and `onRefused` is told
@@ -377,11 +414,52 @@ in memory and denies on its account, and no other engine on the store does.
    the first (security review G-39).
 4. Or wait: with `max_horizon` the key unlocks by itself once the lost event
    would have expired.
+5. When there are too many to look at one by one, `engine.acknowledgeGaps()`
+   clears them all and returns how many, and `engine.acknowledgeGaps({ cause })`
+   those whose latest cause begins with a text (the misconfigured tool whose
+   output was refused, say). All that was said of `acknowledgeGap` holds for
+   every gap it clears. A filter without a string `cause` is an error, so that
+   a slip does not read as "every gap".
+6. Alert on the first outcome with `storeWideGap` or `storeFull`, and on
+   `gapOnlyKeys` in what `prune` returns. They say that keys which lost
+   nothing are being denied, or soon will be.
 
 The cost is availability: whatever gets a history event refused for a key
 (tool output that does not match the schema is the common one) locks that key
 until then. `onHistoryGap: 'report'` turns all of this off: no gap is opened
 and an existing one is not honoured by that engine.
+
+### What refused events can cost
+
+Denying on a gap means that someone who can get history events refused can get
+decisions denied. How many events that takes, and who is then denied, depends
+on the setup. Measured on Node 22.19 with the defaults (times are this
+machine's, for one process doing nothing else):
+
+| Setup | Refused history events it takes | Who is denied | How it is recovered |
+|---|---|---|---|
+| Pins, any store | 1 | Decisions on that one key | `acknowledgeGap(key)`; or by itself, at most two `max_horizon`s after the gap is dated |
+| No pins | 1, of any kind that is not known to be a request (`process(null)` too) | Everyone: there is one key | The same, for the key `[]` |
+| Pins, `MemoryStore` | 699,151 on distinct keys with short ids (8 s); 60,513 with ids of the greatest length (3 s) | Everyone: the store is full of keys that hold a gap (`storeFull`), and the last of those events opened the store-wide gap | `acknowledgeGaps()` (0.4 s); or, with `max_horizon`, `prune(now, { dropEmptyKeys: true })` (0.6 s) a horizon after a first `prune`: these keys have no clock, so that first call is what dates their gaps. `acknowledgeGap('*')` alone does not help |
+| Pins, a store without gap methods | 10,001 on distinct keys (0.3 s) | Every key on that engine (`storeWideGap`) | `acknowledgeGaps()` or `acknowledgeGap('*')`; or, with `max_horizon`, `prune(now)` twice, a horizon apart |
+| Pins, Postgres, reachable | No number: 20,000 left 20,000 rows and no store-wide gap | Decisions on those keys | `acknowledgeGaps()`: about 13 s for 715,000 gaps; `prune()` with `max_horizon` |
+| Pins, Postgres, unreachable | 10,001 on distinct keys through one engine (0.5 s) | While it is unreachable, everyone anyway. Afterwards every key on every engine (`storeWideGap`) | `acknowledgeGaps()` on that engine, which clears what it still holds too; or as above |
+
+To use many keys someone has to get history events refused *as* many
+principals: with pins, an event is attributed only when it names the principal
+of its own request. Who can do that is a matter of the host, which builds the
+events; an agent that only chooses a tool's output can lock its own key.
+
+The bounds are where they are for memory. 10,000 held or pending keys are at
+most 40 MB of key text, and the byte budget for gaps is the store's own. A
+larger bound costs memory and makes the last step rarer; past any bound the
+choice is to deny everyone or to forget a loss, and the engine denies.
+
+`process(null)` opens the gap when there are no pins, like any other event that
+cannot be read. The engine cannot tell a host's bug on the way to recording a
+response from a call that meant nothing, the caller is the host and not the
+party being authorized, and any malformed response does the same already, so
+an exception for it would protect nobody.
 
 ## The in-memory store
 
@@ -540,7 +618,13 @@ denied at once, with `code: 'queue-full'`, instead of joining the queue. The
 decisions waiting on a key hold one shared copy of its events (references,
 not copies of the events), released when the last of them is decided, so
 memory grows with the key's history plus the number waiting, not with their
-product.
+product. The store goes on without them: an event that has expired is no longer
+in the store or in its `maxBytes`, and stays in memory while a decision waits
+on it. So the events waiting decisions hold have a bound of their own,
+`maxPendingBytes` (default 256 MiB, by the same measure, over all keys; an
+event the store still has counts in both). A request past it is recorded and
+denied like one past the other two. One window may always wait, when nothing
+else does, whatever its size.
 
 A decision that waits for a provider is decided on history as of its own
 event. An event recorded on the key while it waits (a revocation, say) does
@@ -812,7 +896,7 @@ looks further back than `H`):
   if you need stamps to be monotonic per key for all time (for an audit trail
   kept elsewhere, say), leave it off. It is off by default.
 
-Without `max_horizon` nothing is ever deleted, `prune()` does nothing, and
+Without `max_horizon` nothing is ever deleted, `prune()` only counts gaps, and
 `historyLimit` is what stops a key growing for ever.
 
 **`historyLimit` is per key** (default 100,000), as in the in-memory store.
@@ -1005,11 +1089,26 @@ every engine on the store sees it.
   `await engine.acknowledgeGap(key)`: one transaction under the key's lock
   that returns the gap it cleared, or null. `prune({ dropEmptyKeys: true })`
   never drops a key whose gap is open.
+- **Clearing all of them.** `await engine.acknowledgeGaps(filter?)` clears the
+  gaps of every key no transaction is writing to with one statement, which
+  waits for nobody, and then each of the few it passed over under its key's
+  lock; the gaps this engine has pending are cleared with them. It resolves
+  with the number cleared. What happens meanwhile: a history event lost after
+  the call stays pending or opens its gap again, and denies; a pending gap
+  that another transaction was writing at that moment commits afterwards and
+  stands; another engine's pending gaps are its own, and are written when it
+  can. So look at `gaps()` afterwards, and call it again if it lists something
+  you meant to clear. 715,000 gaps took about 13 s: a `statement_timeout` or
+  `query_timeout` on the pool must allow for that (when one strikes, nothing
+  is cleared), or use an engine on a pool without them for this one call.
 - **Listing.** `await engine.gaps({ limit? })` (default 1,000; a partial
   index covers it) and `await engine.gap(key)`, which answers with the key's
   own gap or else the store-wide one. A gap whose `clearsAt` the database
   clock has passed is not listed, whether or not it has been cleared from the
-  row yet. `engine.pendingGaps()` lists what this engine has not been able to
+  row yet. `prune()` resolves with the number of rows that still have a gap
+  (`gaps`) and of keys among them that hold no event (`gapOnlyKeys`), also
+  when there is no `max_horizon` and it deletes nothing.
+  `engine.pendingGaps()` lists what this engine has not been able to
   write.
 - **Room.** A gap is the key's row: a key that has only ever lost events has
   a row with `live = 0`, a date, a count and a reason of at most 200
@@ -1044,13 +1143,15 @@ does not let go of it.
   their keys: one attempt at each, then a wait that doubles from 200 ms to 30
   seconds, for as long as any is pending. Its timer does not keep the process
   alive.
-- **It is bounded.** At most `maxPendingGaps` keys (default 10,000) and 8 Mi
-  characters of keys are pending at once. A gap there is no room for is not
+- **It is bounded.** At most `maxPendingGaps` keys (default 10,000) are
+  pending at once; a key is at most 4,096 characters, so no one event can use
+  up the room. A gap there is no room for is not
   dropped: it becomes the pending store-wide gap, this engine denies every
   key, and when the database is reachable the store-wide gap is written to
   the row `*`, dated at the latest clock of any key, where every engine on
   the store honours it for every key until it is acknowledged
-  (`acknowledgeGap('*')`) or has aged out.
+  (`acknowledgeGap('*')`) or has aged out. `outcome.storeWideGap` marks the
+  event that did it and every decision it denies.
 - **`await engine.close()`** stops the retry, makes one more attempt, and
   resolves with the gaps that are still pending: the ones the process is
   about to forget. After it the engine refuses every call.
@@ -1180,12 +1281,12 @@ something that is not an event (`null`, a number), and a failure that throws
 a value which cannot be turned into text. (Both used to escape: `process(null)`
 threw a `TypeError`, and a thrown object without a prototype rejected the
 promise.) What `onRefused` and `onClockSkew` throw is ignored. The operator
-calls do reject when they fail: `migrate`, `prune`, `history`, `gaps`, `gap`
-and `acknowledgeGap`.
+calls do reject when they fail: `migrate`, `prune`, `history`, `gaps`, `gap`,
+`acknowledgeGap` and `acknowledgeGaps`.
 
 For a history-only event, every refusal in this table also opens a gap on the
 event's key under the default `onHistoryGap: 'deny'`, unless the event could
-not be attributed to a key. If the gap cannot be written either, the outcome
+not be attributed to a key or its key would be too long. If the gap cannot be written either, the outcome
 reports `gapError` with `pending: true` and the engine keeps it
 ([A gap that cannot be written](#a-gap-that-cannot-be-written)).
 
@@ -1194,6 +1295,7 @@ reports `gapError` with `pending: true` and the engine keeps it
 | Not an event, or not plain well-formed data | refusal, no transaction opened | nothing |
 | Event does not conform, unknown kind or action | refusal, no transaction opened | nothing |
 | Event larger than `maxEventBytes`, or over the bounds on one event | refusal, no transaction opened | nothing |
+| Partition key longer than 4,096 characters | refusal, no transaction opened, no gap | nothing |
 | No connection, pool exhausted, query timeout | refusal | nothing (rolled back, or never started) |
 | Waited longer than `lockTimeoutMs` (or the connection's `lock_timeout`) for the key | refusal | nothing |
 | Store not migrated, newer schema version, other fingerprint | refusal | nothing |

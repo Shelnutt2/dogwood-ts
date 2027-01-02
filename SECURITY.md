@@ -128,7 +128,21 @@ The engine fails closed on what it is given. Three things are the caller's:
   reported: alert on it. (With no pins there is one key, and every refused
   event that is not a request opens the gap on it.) When there is no room to
   record which key lost an event, the gap is store-wide (`key: '*'`) and
-  denies more than one key until it is acknowledged or ages out.
+  denies more than one key until it is acknowledged or ages out. Alert on the
+  first outcome with `storeWideGap` or `storeFull`: keys that lost nothing are
+  then being denied. `engine.acknowledgeGaps()` clears every gap in one call,
+  and recovers a store that is full of them without a restart.
+- **Know what someone who can get history events refused can do.** One such
+  event denies its own key. With no partition pins that is everyone, and one
+  malformed event, or one `process(null)`, is enough: declare pins. With pins,
+  denying everyone takes refused events on many distinct keys: about 699,000
+  with the default in-memory store (60,500 if every id is as long as an id may
+  be), 10,001 with a store of your own that tracks no gaps, and with Postgres
+  10,001 through one engine while the database is unreachable (reachable, no
+  number does it). Each took under nine seconds to send. An event is
+  attributed only to the principal of its own request, so this takes a host
+  that lets one party send events as many. docs/stores.md ("What refused
+  events can cost") has the measurements and how each is recovered.
 - **With a history store of your own, have it track gaps** (`openGap`,
   `acknowledgeGap`, `gaps`, `gap`; docs/stores.md, "The interface"). For a
   store that does not, the engine keeps each gap itself and denies on its
@@ -151,7 +165,8 @@ The engine fails closed on what it is given. Three things are the caller's:
   as an incident; route a key's traffic through one engine if that window is
   not acceptable.
 - **Give the process the heap its limits assume.** Sizes are estimates of
-  heap, and the defaults (an in-memory store of at most 512 MiB; with
+  heap, and the defaults (an in-memory store of at most 512 MiB, and 256 MiB
+  that waiting `processAsync` decisions may hold beside it; with
   Postgres, 128 MiB of cached events and 64 MiB for a window) fit a 1 GiB
   heap (`node --max-old-space-size=1024`). A process that runs out of heap
   aborts, and an in-memory history is gone with it. Raise the limits and the

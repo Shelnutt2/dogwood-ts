@@ -627,7 +627,7 @@ test('G-40: the longest keys there are can all be pending: it takes more than ma
 
 // ---------------------------------------------------------------- G-42: recovering from many gaps at once
 
-test('G-42: acknowledgeGaps clears every gap in the store with one statement, the store-wide one and what is pending included', async () => {
+test('G-42: acknowledgeGaps clears every gap in the store in one call, the store-wide one and what is pending included', async () => {
   const { pool, state } = switchable();
   const spied = wrapPool(pool);
   const { engine, prefix } = await fresh({ ...options, eventSchema: pinned('') }, { pool: spied.pool as never, maxPendingGaps: 2 });

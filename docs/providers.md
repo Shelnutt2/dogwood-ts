@@ -234,8 +234,9 @@ one at a time, in call order: while one waits for a provider, later
 not asked until their turn. Different partition keys do not wait for each
 other; with no pin shared by every event kind there is one key and so one
 queue. The queue is bounded: at most `maxPendingPerKey` decisions (default
-1,000) wait on one key and `maxPending` (default 10,000) in all, and a call
-beyond either is recorded and denied at once with `code: 'queue-full'`. The
+1,000) wait on one key and `maxPending` (default 10,000) in all, holding at
+most `maxPendingBytes` of history (default 256 MiB), and a call beyond any of
+these is recorded and denied at once with `code: 'queue-full'`. The
 decisions waiting on a key share one copy of its window. A key with an open
 history gap is denied before any provider is asked (README.md, "History
 gaps").

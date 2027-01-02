@@ -155,15 +155,22 @@ Nothing has been published to npm yet.
   `estimateBytes`.
 - The store-wide gap: `STORE_WIDE` (`'*'`), `HistoryGap.storeWide`, and
   `acknowledgeGap('*')` on both engines; `MAX_GAP_CAUSE_LENGTH` (200);
+  `engine.acknowledgeGaps(filter?)` on both engines and, optionally, on
+  `HistoryStore`, with the `GapFilter` type: every gap, or those with a given
+  cause, in one call; `Outcome.storeWideGap` and `Outcome.storeFull`;
+  `PruneResult.gaps` and `PruneResult.gapOnlyKeys`;
   `MemoryStore.keysHeld`; optional `HistoryIndex.bytes`.
+- `MAX_KEY_LENGTH` (4,096): the longest partition key, in characters of its
+  text. `Options.maxPendingBytes` (256 MiB, `DEFAULT_MAX_PENDING_BYTES`) and
+  optional `HistoryWindow.sizes`.
 - `MAX_TRACE_LINE_LENGTH` (16 Mi characters): the longest line
   `parseTrace` and `parseTraceLine` read.
 - Postgres: `PostgresOptions.gapLockTimeoutMs` (default ten times
   `lockTimeoutMs`) and `maxPendingGaps` (default 10,000);
   `engine.pendingGaps()` and `engine.close()`; `Outcome.gapError.pending`
   (and `Outcome.gapError.held`, for a store without `openGap`);
-  the `PendingGap` type, `GapNotRecordedError`, `DEFAULT_MAX_PENDING_GAPS`
-  and `MAX_PENDING_GAP_CHARS`; a `size` column on the events table.
+  the `PendingGap` type, `GapNotRecordedError` and
+  `DEFAULT_MAX_PENDING_GAPS`; a `size` column on the events table.
 - `engine.prune(now, { dropEmptyKeys? })` for the in-memory store.
 - `Decision.code`: a machine-readable reason when the engine itself denied:
   `'step-budget'`, `'hierarchy-budget'`, `'history-gap'`, `'queue-full'`,
@@ -210,6 +217,32 @@ review (`docs/security-review.md`). Each changes what is decided for some
 input; none changes a verdict of the reference corpora under the reference's
 own behaviour (`onHistoryGap: 'report'`).
 
+- **One refused event costs at most its own key** (G-40). A refused response
+  whose principal id was very long filled the room for gaps by itself, and the
+  store-wide gap then denied every key on every engine of a Postgres store. A
+  partition key is now at most 4,096 characters, an event past that is
+  refused (a request: denied), and gaps are bounded by the number of keys
+  alone. Requests from principals with longer ids, which were decided before,
+  are now denied (README, "Deliberate differences").
+- **Recovering from many gaps is one call, and the state is loud** (G-42).
+  `acknowledgeGaps()` clears them all, also in a store so full of gaps that
+  it refused everything, which used to take one call a key or a restart. The
+  first outcome that is, or is denied by, a store-wide gap carries
+  `storeWideGap`, and one refused by a full store `storeFull`. A lost event
+  stamped in the far future no longer dates its gap there: a gap is dated at
+  most `max_horizon` past the clock that dates it. And a gap whose date was
+  taken away by a later loss is not dated earlier than it was.
+- **A gap kept store-wide for want of room is not let go for another's sake.**
+  In the Postgres engine, when a loss that was pending under `*` was filed
+  under its own key after all, it could take a later loss off the pending list
+  with it, if the list had been written or cleared in between.
+- **An array is as long as it says once** (G-43). A proxy array whose `length`
+  was an object got that object, the caller's own, into the stored event. A
+  length that is not one refuses the event.
+- **What waiting decisions hold is bounded** (G-44). Events that
+  `processAsync` decisions wait on were in no limit once the store had let
+  them expire. `maxPendingBytes` bounds them; a request past it is recorded
+  and denied (`code: 'queue-full'`).
 - **The trace reader is linear in the length of a line** (G-26). A run of
   white space (and a run of backslashes inside a string) made
   `parseTraceLine` quadratic: 20,000 spaces took seconds. Every scan is now a
