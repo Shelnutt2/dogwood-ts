@@ -26,9 +26,9 @@ test('the reference and this implementation decide the recorded fail-closed and 
     'unreadable: a response that logs unreadable text is refused',
   ]);
   // There the two differ only for `previous` and `since`, only where every kind is pinned (so the pin is
-  // the partition key), and never on a trace in time order: 40 of the group's 180 cases.
+  // the partition key), and never on a trace in time order: 52 of the group's 180 cases.
   assert.equal(CASES.filter((c) => c.name.startsWith('unordered: ')).length, 180);
-  assert.equal(unordered.length, 40);
+  assert.equal(unordered.length, 52);
   for (const name of unordered) {
     assert.match(name, /^unordered: (previous|since), (principal pin|resource pin|principal and resource pins|context pin): /, name);
     assert.doesNotMatch(name, /in order/, name);
