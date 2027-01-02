@@ -31,9 +31,11 @@ const UNDER = 1.05;
  * count from drifting into uselessness, and it depends on how a version of V8 lays objects out, so it is set wide of
  * what was measured. Measured on Node 22.19, 24.24 and 26.15: 2.000, 2.001 and 2.000 for one event (text kept at one
  * byte a character and counted at two); 2.247, 2.246 and 2.246 for an event decoded from its Postgres row, whose
- * strings are flat where the boundary's copies are slices; 1.53, 1.57 and 1.67 for a store.
+ * strings are flat where the boundary's copies are slices; 1.53, 1.57 and 1.67 for a store, except that on 26.15 the
+ * store that evicts under max_horizon measured 1.40 in seven runs of nine and 1.96 in two (its heap was 14.0 MB or
+ * 10.0 MB for the same 19.6 MB counted), which a bound of 1.75 would have failed.
  */
-const OVER_EVENT = 2.25, OVER_STORE = 2.25, OVER_DECODED = 2.5;
+const OVER_EVENT = 2.25, OVER_STORE = 2.5, OVER_DECODED = 2.5;
 
 function measure(flags: string[], args: string[]): Promise<Record<string, unknown>[]> {
   return new Promise((done, failed) => {

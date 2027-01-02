@@ -430,12 +430,13 @@ records) to 2.00 (long ASCII text), and a small request of a few fields is
 counted at 1.4 times its heap. Over 19 shapes of store (many keys, indexes,
 gaps, eviction) a store's count runs from 1.00 to 1.53 times its heap on
 Node 22.19 (to 1.57 on 24.24 and 1.67 on 26.15, whose V8 holds the same
-store in less). No shape is counted at less than it holds, on any of the
-three. `test/heap-accounting.test.ts` makes those measurements on every run
-and fails if any shape is counted at less than its heap (beyond 5% for the
-noise of measuring) or at more than 2.25 times it (2.5 for an event read
-back from Postgres, whose strings V8 holds more compactly than the
-boundary's copies).
+store in less; on 26.15 one store, the one that evicts under `max_horizon`,
+measured 1.96 in two runs of nine and 1.40 in the rest). No shape is counted
+at less than it holds, on any of the three. `test/heap-accounting.test.ts`
+makes those measurements on every run and fails if any shape is counted at
+less than its heap (beyond 5% for the noise of measuring) or at more than
+2.25 times it (2.5 for a store, and for an event read back from Postgres,
+whose strings V8 holds more compactly than the boundary's copies).
 
 **What the defaults fit in.** A store filled to its default limits (`maxBytes`
 512 MiB) was measured under `node --max-old-space-size=1024`, filled five ways
