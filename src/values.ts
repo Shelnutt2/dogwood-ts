@@ -129,7 +129,8 @@ export function sameText(a: string, b: string, budget: Budget | undefined): bool
 /**
  * Cedar equality. With a `budget`, what the comparison costs beyond a
  * constant is charged to it: one step for every set member and record field
- * looked at, and for every 256 characters of long strings.
+ * looked at, for every 256 characters of long strings compared, and for
+ * every 64 of those made into keys (sets of more than 8).
  */
 export function equals(a: Value, b: Value, budget?: Budget): boolean {
   if (typeof a !== 'object' || typeof b !== 'object') return typeof a === 'string' && typeof b === 'string' ? sameText(a, b, budget) : a === b;

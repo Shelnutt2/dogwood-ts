@@ -39,8 +39,8 @@ function steps(f: () => void): number {
 /**
  * What a decision may take: what is done once for each value the event holds,
  * and a time for each step it is charged. Both are generous. Measured
- * (docs/incremental.md), the first is at most 30 ms and the second at most
- * 0.35 microseconds; a read that costs its value's length unaccounted takes
+ * (docs/incremental.md), the first is at most 26 ms and the second at most
+ * 0.25 microseconds for these cases; a read that costs its value's length unaccounted takes
  * hundreds of milliseconds here.
  */
 const ONCE_MS = 100;
