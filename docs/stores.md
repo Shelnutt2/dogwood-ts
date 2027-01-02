@@ -174,9 +174,16 @@ rejects for it: anything that is not an event is a refusal with a reason.
   to every Long without a word.
 - **The reference's bounds on one event**: at most 100,000 values, 16 Mi
   string characters in all, and 128 levels of nesting (a value that contains
-  itself ends there). Then `maxEventBytes` (default 1 MiB): in memory an
-  estimate of one byte per string character and 16 per value
-  (`estimateBytes`), in Postgres the exact encoded size as well.
+  itself ends there). Then `maxEventBytes` (default 4 MiB), which compares
+  the event's size ([What an event is counted at](#what-an-event-is-counted-at)).
+  The size is computed here, once, while the copy is made, and handed to the
+  store with the event (`RecordRequest.bytes`): both stores compare that
+  number, so they refuse the same events.
+- **No string of the copy is a slice of the caller's text.** V8 cuts a field
+  out of a long string (a parsed trace line, say) as a reference into it,
+  which keeps the whole line in memory for as long as the field lives. Every
+  string of 13 characters or more is therefore copied out when the event is
+  copied, so that what the store holds is what was counted.
 - **Options are read once**, as own properties, into an object without a
   prototype, when the engine is constructed. Nothing put on
   `Object.prototype`, before or after, is taken for an option, and changing
@@ -200,22 +207,66 @@ the store's side of it.
 **What opens one.** A refused history-only event, whatever the reason
 (nonconforming, stamped behind the key's clock, key or store full, too
 large, a store that threw, a commit whose outcome is unknown), provided the
-event can be attributed: its action is declared and every partition pin is
-logged, of the pinned type and equal to the request side. The key is derived
-from those values alone, read from the caller's object one path at a time, so
-an event that is malformed or oversized elsewhere is still attributed. An
-event that cannot be attributed opens nothing, under either setting. A
-refused decision event opens nothing: it is already denied.
+event can be attributed. There are two cases.
+
+- *The event schema has partition pins.* The event is attributed when its
+  action is declared, its kind is a history-only kind, and every partition
+  pin is logged, of the pinned type and equal to the request side. The key is
+  derived from those values alone, read from the caller's object one path at
+  a time, so an event that is malformed or oversized elsewhere is still
+  attributed. An event that cannot be attributed (it cannot be read, its kind
+  or action is not declared, a pin is missing or does not mirror the request)
+  opens nothing, under either setting: it does not say whose history it
+  belongs to, and believing it would let anyone lock anyone's key.
+- *The event schema has no partition pins.* All history is the one key `[]`,
+  and nothing needs attributing. Every refused event opens the gap on `[]`,
+  unless it is known to be a decision event: an event that cannot be read at
+  all, one of an undeclared kind or action, a malformed history event.
+
+A refused decision event opens nothing in either case: it is already denied.
 
 **Where it lives.** With the key, in the store: the in-memory store's per-key
 state, or the key's row in Postgres. It has the history's lifetime and every
 engine on the store sees it.
 
-**What it holds.** `at`: a timestamp no earlier than the lost event, namely
-the latest of the event's own timestamp (when usable), the key's clock, and
-an earlier gap's `at`. `cause`: why the latest event was refused. `count`:
-how many since the gap opened. `clearsAt = at + max_horizon + 1`, when the
-event schema declares `max_horizon`.
+**What it holds.** `cause`: why the latest event was refused, cut to 200
+characters (`MAX_GAP_CAUSE_LENGTH`). `count`: how many since the gap opened.
+`at`: a time no earlier than any of the lost events could have been recorded
+at. `clearsAt = at + max_horizon + 1`, when the event schema declares
+`max_horizon` and the gap has a time.
+
+**How it is dated.** The safe direction is late: a gap that is dated too
+early clears while the fact it stands for could still be inside a window.
+In memory:
+
+- a lost event whose own timestamp is a safe integer and not behind the key's
+  clock dates the gap at that timestamp (had it been recorded, that is where
+  it would be);
+- any other lost event (stamped behind the key's clock, or with no usable
+  timestamp) says nothing reliable about when it happened, and the key's
+  clock is only the time of the key's last event, which may be long ago. The
+  gap then has **no time** (`at` and `clearsAt` are absent) and does not
+  clear by itself. The next event recorded on the key dates it at that
+  event's timestamp, and so does `prune(now)`, at `now`;
+- a gap's time only ever moves later: a further loss can move it forward or
+  take it away, never back.
+
+In Postgres the database clock is always there: a gap is dated, when it is
+written, at the later of the database clock and the key's clock. A gap that
+is written late (see below) is dated late.
+
+**It takes room, and the room is bounded.** In memory a gap is charged
+against the store's `maxBytes` like an event: the key it is on (520 bytes and
+the key's text) and the reason. When a gap is for a key the store does not
+hold and there is no room for another key, the gap is not dropped: the store
+opens its one **store-wide gap** (`key: '*'`, `storeWide: true`,
+`STORE_WIDE`), which costs nothing more however many events it stands for. It
+bears on every key the store did not hold when it opened, and on every key
+created since (a key the store held then would have got the gap itself).
+In Postgres a gap is a row of the `keys` table and the database is the bound;
+the store-wide gap there is the row with the key `*`, it bears on every key,
+and it is how a gap that no engine could file under its key is kept
+([A gap that cannot be written](#a-gap-that-cannot-be-written)).
 
 **What it does.** The store passes the key's open gap to `decide`, and the
 engine returns the gap denial (`code: 'history-gap'`) without evaluating a
@@ -226,15 +277,24 @@ or past `clearsAt` (that event is decided without the gap), when `prune`
 finds the key's clock at or past it, or when `acknowledgeGap(key)` is called.
 The boundary is eviction's: an event stamped `at` is still inside a window at
 `at + max_horizon` and is gone one second later, and so is the gap. Without
-`max_horizon` only `acknowledgeGap` clears it.
+`max_horizon` only `acknowledgeGap` clears it. `prune(now)` is what removes
+the gaps of keys nothing is written to: it dates the undated ones at `now`,
+clears the ones `now` is past, and with `dropEmptyKeys` forgets the keys that
+held nothing else, giving their bytes back. The store-wide gap clears the
+same two ways: `prune` once it has aged out, or `acknowledgeGap('*')`.
 
 **When the gap itself cannot be recorded.** The outcome carries
-`gapError: { key, cause, error }` instead of `gap`, and `onRefused` is told in
-words that the gap could NOT be recorded and that decisions on the key are
-not being denied. That happens with a store that has no `openGap`, and with
-the Postgres store when the database cannot be reached or the gap's own
-transaction fails: the refusal of the event and the failure to record its gap
-usually have the same cause. This residual case is report-only. Alert on it.
+`gapError: { key, cause, error }` instead of `gap`, and `onRefused` is told
+so in words. There are two cases, and they are not alike.
+
+- A store that has no `openGap` (a custom store that tracks no gaps): the
+  gap is nowhere, nothing is denying on its account, and `onRefused` says
+  that decisions on the key are not being denied. Report-only. Alert on it.
+- The Postgres store, when the gap's transaction fails (no connection, the
+  key's lock not had in time): `gapError.pending` is `true`. The engine keeps
+  the gap and denies the key itself until it has written it
+  ([A gap that cannot be written](#a-gap-that-cannot-be-written)). Alert on
+  it all the same: other engines on the store do not know yet.
 
 **Operating it.**
 
@@ -285,17 +345,76 @@ is shared with another process and nothing survives a restart.
   are refused ("history is full") and its requests denied; other keys are not
   affected. One principal cannot fill the store for the others.
 - **The store as a whole is capped too**: `new MemoryStore({ maxEvents,
-  maxBytes })`, defaults 1,000,000 events and 1 GiB (estimated). These are a
-  guard on the process's memory, and they are shared: many keys together can
-  reach them, and then every key's new events are refused until something
-  expires or is pruned. Size them for your traffic, declare `max_horizon`,
-  and run `prune`.
+  maxBytes })`, defaults 1,000,000 events and 512 MiB. `maxBytes` counts
+  everything the store holds: each event at its size, 48 bytes for the slot
+  it sits in, each key (520 bytes and its text), each gap's reason, and each
+  index at what the index says it holds (`HistoryIndex.bytes`; an index that
+  does not fit is built for the decision that needs it and not kept).
+  `store.byteSize` is that count and `store.keysHeld` the number of keys.
+  These are a guard on the process's memory, and they are shared: many keys
+  together can reach them, and then every key's new events are refused until
+  something expires or is pruned. Size them for your traffic, declare
+  `max_horizon`, and run `prune`.
 - **Nothing is forgotten to make room**, and a refused event changes nothing:
   expiry is applied only when the event that triggers it is accepted.
-- **Gaps** are per-key state ([History gaps](#history-gaps)). They are gone
-  after a restart, like everything else here.
+- **Gaps** are per-key state, counted like the rest
+  ([History gaps](#history-gaps)). They are gone after a restart, like
+  everything else here.
 - **The store keeps the engine's copy** of each event (see above); handed an
   event directly, without `owned`, it makes its own deep copy.
+- **What it hands out is a copy.** `store.events(key)` returns deep copies of
+  the key's live events, so changing one changes nothing in the store or in
+  its indexes. (Freezing the stored events would not do: a frozen `Map` can
+  still be written to.) `engine.plan()` and `engine.gaps()` return fresh
+  objects too. The window a store passes to `decide` is the store's own, in
+  place, and is the engine's to read, not a caller's.
+
+### What an event is counted at
+
+One number, used by both stores for `maxEventBytes` and `maxWindowBytes`, by
+the in-memory store for `maxBytes`, and by the Postgres window cache:
+`estimateBytes(event)`, an upper estimate of what the stored copy of the
+event holds in V8's heap.
+
+| What | Counted at |
+|---|---|
+| The event itself | 488 bytes |
+| A principal or resource | 40 bytes and its two strings |
+| A string | under 13 characters: 16 bytes and two a character, rounded up to 8; longer: 48 bytes and two a character |
+| A `Long`, decimal, datetime or duration | 64 bytes |
+| An entity reference | 48 bytes and its two strings |
+| An IP address | 88 bytes |
+| A set | 40 bytes, 48 for its array (32 when it is empty) and 8 a member, and the members |
+| A record, and each map of fields | 40 bytes, 72 for the map and 28 for each slot of its table (a power of two, at least 4), and the fields |
+| An entity's data | 184 bytes, and its attributes, parents and tags |
+
+Text is counted at two bytes a character because JavaScript cannot see
+whether V8 holds a string at one byte a character or two. That is the whole
+of the overestimate: measured with `--expose-gc` over 27 shapes of event,
+counted bytes over heap bytes run from 1.00 (non-Latin text, numbers, empty
+records) to 2.00 (long ASCII text), and a small request of a few fields is
+counted at 1.3 times its heap. Over 19 shapes of store (many keys, indexes,
+gaps, eviction) a store's count runs from 1.00 to 1.55 times its heap. No
+shape is counted at less than it holds. `test/heap-accounting.test.ts` makes
+those measurements on every run and fails if any shape is counted at less
+than its heap (beyond 5% for the noise of measuring) or at more than 2.1
+times it.
+
+**What the defaults fit in.** A store filled to its default limits
+(`maxBytes` 512 MiB) was measured under `node --max-old-space-size=1024`,
+filled five ways until it refused: large records, small requests over 5,000
+keys, the same with an index per key, one event per key, and keys that hold
+only a gap. The heap in use at the end was between 348 and 544 MB, so the
+defaults fit a 1 GiB heap with room for the decision in progress (a window is
+read in place, not copied). They are sized for that, not for Node's default
+heap, which depends on the machine and can be smaller. To hold more, raise
+`maxBytes` and the heap together and keep `maxBytes` at half the heap or
+less: `node --max-old-space-size=4096` with
+`new MemoryStore({ maxBytes: 2 * 2 ** 30, maxEvents: 4_000_000 })`. The
+stored text of an event in Postgres is a different quantity and is not what
+any limit compares; for ASCII text it is about half the size, and it is never
+more than about three times it (a character that needs a `\uXXXX` escape is
+six bytes of stored text and two of size).
 
 `Engine.process` stays synchronous with this store, so in one process
 decisions and appends cannot interleave.
@@ -454,11 +573,15 @@ Each of these has a test in `test/postgres/` that fails if it is broken
     returns what the first call committed, except that a stored allow is
     repeated only under the same policies, within the replay age, and on a key
     with no open gap. The same key with a different event is refused.
-11. **A key's history and one event are bounded in bytes**, and the bound on
-    what a decision loads is enforced by the window query, in the database.
+11. **A key's history and one event are bounded in bytes**, in the unit the
+    in-memory store uses (an event's size, computed once and stored with its
+    row), and the bound on what a decision loads is enforced by the window
+    query, in the database.
 12. **A gap is recorded even though the event is not**, in a transaction of
     its own under the key's lock, and every engine on the store denies the
-    key while it is open.
+    key while it is open. A gap that cannot be written is kept by the engine
+    that lost the event, which denies the key and writes the gap ahead of
+    anything else it does on the key.
 
 ### The transaction
 
@@ -466,17 +589,18 @@ Each of these has a test in `test/postgres/` that fails if it is broken
 
 | Step | Statement | Notes |
 |---|---|---|
-| 0 | none | Encode the event. One that cannot be stored exactly, or whose encoding is larger than `maxEventBytes`, is refused before any connection is used. |
+| 0 | none | Compare the event's size (`RecordRequest.bytes`, the engine's count; computed here if the store is called directly) with `maxEventBytes`, then encode the event. One that is too large, or cannot be stored exactly, is refused before any connection is used. |
 | 1 | `BEGIN ISOLATION LEVEL READ COMMITTED` | |
 | 2 | `SELECT set_config('lock_timeout', $1, true)` | Only with `lockTimeoutMs`. |
 | 3 | `SELECT pg_advisory_xact_lock($1)` | The key lock, held to the end of the transaction. It reads nothing else: a statement sees the database as it was when the statement started, which is before it waited. |
-| 3a | `SELECT <binding>, <db clock>, k.last_ts, k.gap_at, e.seq, e.ts, e.event, e.decision, e.policy FROM keys k LEFT JOIN events e ... WHERE k.key_hash = $1 AND k.key = $2 AND e.idem = $3` | Only with an idempotency key. If the row exists the transaction ends here: its contents are the answer, or a refusal if the stored event is another one, or a deny if it is an allow that may not be repeated. |
-| 4 | `UPDATE keys SET last_ts = GREATEST(last_ts, <db clock>), last_seq = last_seq + 1, live = live + 1, bytes = bytes + $3, gen = gen_random_uuid() WHERE key_hash = $1 AND key = $2 RETURNING ..., gap_at, gap_count, gap_cause, <db clock>, <binding>, gen, <the gen it had>, <epoch>` and, for a key seen for the first time, `INSERT INTO keys ... RETURNING ...` | The stamp. `<db clock>` is `floor(extract(epoch FROM clock_timestamp()))::bigint`. `<binding>` is the store's fingerprint and schema version, read here, under the lock, and checked before anything else happens. The key's counters, clock and gap are read here by every call and never taken from the cache; the key's events get a new generation, and the one they had is what a cached copy of them is checked against. |
-| 5 | `WITH gone AS (DELETE FROM events WHERE key_id = $1 AND seq < (first seq with ts >= cutoff) RETURNING octet_length(event)) UPDATE keys SET live = live - count, bytes = bytes - sum ...` | Only with `max_horizon`. Walks the key's primary key from its oldest event and stops at the first live one: O(deleted). |
+| 3p | `UPDATE keys SET gap_at = GREATEST(gap_at, last_ts, <db clock>), gap_count = gap_count + $n, gap_cause = $c WHERE key_hash = $1 AND key = $2` (or the `INSERT` for a key with no row) | Only when this process holds a pending gap for the key, which is rare ([A gap that cannot be written](#a-gap-that-cannot-be-written)): the gap is written before anything is read or decided, and commits with this transaction. The pending store-wide gap is written the same way, to the row `*`, under that row's own advisory lock. |
+| 3a | `SELECT <binding>, <db clock>, k.last_ts, k.gap_at, <store-wide gap>, e.seq, e.ts, e.event, e.decision, e.policy FROM keys k LEFT JOIN events e ... WHERE k.key_hash = $1 AND k.key = $2 AND e.idem = $3` | Only with an idempotency key. If the row exists the transaction ends here: its contents are the answer, or a refusal if the stored event is another one, or a deny if it is an allow that may not be repeated. |
+| 4 | `UPDATE keys SET last_ts = GREATEST(last_ts, <db clock>), last_seq = last_seq + 1, live = live + 1, bytes = bytes + $3, gen = gen_random_uuid() WHERE key_hash = $1 AND key = $2 RETURNING ..., gap_at, gap_count, gap_cause, <db clock>, <binding>, <store-wide gap>, gen, <the gen it had>, <epoch>` and, for a key seen for the first time, `INSERT INTO keys ... RETURNING ...` | The stamp. `$3` is the event's size. `<store-wide gap>` is a subquery for the gap columns of the row with the key `*` (one index probe; there is usually no such row). `<db clock>` is `floor(extract(epoch FROM clock_timestamp()))::bigint`. `<binding>` is the store's fingerprint and schema version, read here, under the lock, and checked before anything else happens. The key's counters, clock and gap are read here by every call and never taken from the cache; the key's events get a new generation, and the one they had is what a cached copy of them is checked against. |
+| 5 | `WITH gone AS (DELETE FROM events WHERE key_id = $1 AND seq < (first seq with ts >= cutoff) RETURNING size) UPDATE keys SET live = live - count, bytes = bytes - sum ...` | Only with `max_horizon`. Walks the key's primary key from its oldest event and stops at the first live one: O(deleted). |
 | 5a | `UPDATE keys SET gap_at = NULL, gap_count = 0, gap_cause = NULL WHERE key_id = $1` | Only when the key has a gap and the stamp is at or past its `clearsAt`. |
-| 6 | `SELECT ts, CASE WHEN run <= $b THEN event END FROM (SELECT ..., sum(octet_length(event)) OVER (ORDER BY seq) AS run FROM events WHERE key_id = $1 [AND ts >= cutoff] ORDER BY seq LIMIT historyLimit) w WHERE run - size <= $b ORDER BY seq` | Decision kinds only. The window, bounded in rows and in bytes by the query: the first row that takes the running total past the bound comes back without its event, as the sign that there is more, and nothing after it comes back at all. Not sent when this process holds a copy of the key's events that step 4 showed to be current ([docs/incremental.md](incremental.md#the-postgres-window-cache)): such a copy has exactly the number and bytes of events the key's counters say, which step 4 has already checked against the limits. |
+| 6 | `SELECT ts, size, CASE WHEN run <= $b THEN event END FROM (SELECT ..., sum(size) OVER (ORDER BY seq) AS run FROM events WHERE key_id = $1 [AND ts >= cutoff] ORDER BY seq LIMIT historyLimit) w WHERE run - size <= $b ORDER BY seq` | Decision kinds only. The window, bounded in rows and in bytes by the query: the first row that takes the running total past the bound comes back without its event, as the sign that there is more, and nothing after it comes back at all. Not sent when this process holds a copy of the key's events that step 4 showed to be current ([docs/incremental.md](incremental.md#the-postgres-window-cache)): such a copy has exactly the number and bytes of events the key's counters say, which step 4 has already checked against the limits. |
 | 7 | none | `decide(window + this event, gap)`: the engine's decision step, in this process. With an open gap it is the gap denial, and no provider is asked. Otherwise information providers are asked and awaited here, with the key locked and the transaction open. |
-| 8 | `INSERT INTO events (key_id, seq, ts, event, decision, idem, policy) VALUES (...)` | The event and the decision made about it, together, with the idempotency key if there is one and, for a decision, the fingerprint of what decided it. |
+| 8 | `INSERT INTO events (key_id, seq, ts, event, size, decision, idem, policy) VALUES (...)` | The event, its size and the decision made about it, together, with the idempotency key if there is one and, for a decision, the fingerprint of what decided it. |
 | 9 | `COMMIT` | The result is returned only if the server answers with the `COMMIT` tag. |
 
 Six or seven round trips for a decision, five or six for a history-only event;
@@ -619,16 +743,28 @@ the refusal changes nothing. The window query carries the same limit, so a
 decision never reads more than `historyLimit` rows even if the counter has
 been tampered with.
 
-**Bytes are bounded too.** `maxEventBytes` (default 1 MiB) is checked against
-the encoded event before a connection is used. `maxWindowBytes` (default
-64 MiB) bounds the encoded bytes of one key's live events: the key's row
-keeps the total (`bytes`) under the lock and a write that would pass the
-bound is refused; and the window query stops at the bound by itself (step 6),
-so the rows beyond it never leave the database, whatever the counter says.
-Without these, one principal logging 1 MB events could make every decision
-on its key load gigabytes. A decoded window takes several times its encoded
-size in the Node heap; size `maxWindowBytes` and the process's memory
-together.
+**Bytes are bounded too, and they are the same bytes as in memory.**
+`maxEventBytes` (default 4 MiB) is checked against the event's size before a
+connection is used, and the size is stored with the row (`events.size`).
+`maxWindowBytes` (default 64 MiB) bounds the sizes of one key's live events
+together: the key's row keeps the total (`bytes`) under the lock and a write
+that would pass the bound is refused; and the window query stops at the bound
+by itself (step 6), summing the stored sizes, so the rows beyond it never
+leave the database, whatever the counter says. The size is the engine's
+estimate of the heap the decoded event holds
+([What an event is counted at](#what-an-event-is-counted-at)), not the length
+of the stored text. So the two stores refuse the same events for the same
+reasons (`test/postgres/hardening.pgtest.ts` runs generated events near each
+limit through both), and a window a decision loads is bounded in the heap it
+takes, not in the text it was read from: a decoded window of 64 MiB by this
+count was measured at no more than 64 MiB of heap (an event decoded from its
+row is counted at 1.00 to 2.25 times what it holds). The text of one event
+can be up to about three times its size (text that is all `\uXXXX` escapes),
+so one row is at most about 12 MiB of text under the default.
+
+An event recorded before this (by a development build that counted encoded
+text) has no size; see
+[Schema, versions and the definition fingerprint](#schema-versions-and-the-definition-fingerprint).
 
 There is no bound on the store as a whole: a global count would need a lock
 that every key shares. Total size is yours to manage: declare `max_horizon`
@@ -769,12 +905,14 @@ every engine on the store sees it.
   `gap_count = gap_count + 1`, `gap_cause` on the key's row, creating the row
   if the key has never recorded anything. The event is absent and the gap is
   present.
-- **If that transaction fails** (the database is unreachable, the lock wait
-  times out, its commit is not confirmed), the outcome has `gapError` and
-  `onRefused` says the gap could not be recorded. Nothing is denying the key
-  on account of the lost event. There is no local fallback on purpose: a gap
-  remembered by one process would be honoured by one replica and not the
-  others, and be lost at its restart.
+- **Waiting for the key.** The gap's transaction waits for the key's lock
+  with a timeout of its own, `gapLockTimeoutMs`: by default ten times
+  `lockTimeoutMs`, or the connection's own `lock_timeout` when
+  `lockTimeoutMs` is not set. A response that arrives while a slow decision
+  holds its key gives up on being recorded after `lockTimeoutMs`; the record
+  that it was lost waits longer, because losing that is worse than waiting.
+- **If that transaction fails**, the gap is pending: see
+  [A gap that cannot be written](#a-gap-that-cannot-be-written).
 - **Honouring.** The stamp statement (step 4) returns the key's gap; while it
   is open the engine's gap denial is what is stored and returned. An engine
   with `onHistoryGap: 'report'` ignores a gap it finds and opens none.
@@ -784,13 +922,79 @@ every engine on the store sees it.
   that returns the gap it cleared, or null. `prune({ dropEmptyKeys: true })`
   never drops a key whose gap is open.
 - **Listing.** `await engine.gaps({ limit? })` (default 1,000; a partial
-  index covers it) and `await engine.gap(key)`. A gap whose `clearsAt` the
-  database clock has passed is not listed, whether or not it has been cleared
-  from the row yet.
+  index covers it) and `await engine.gap(key)`, which answers with the key's
+  own gap or else the store-wide one. A gap whose `clearsAt` the database
+  clock has passed is not listed, whether or not it has been cleared from the
+  row yet. `engine.pendingGaps()` lists what this engine has not been able to
+  write.
+- **Room.** A gap is the key's row: a key that has only ever lost events has
+  a row with `live = 0`, a date, a count and a reason of at most 200
+  characters. `prune()` clears the gaps the database clock has passed and,
+  with `dropEmptyKeys`, deletes the rows that held nothing else. The store
+  has no bound on its number of rows, for gaps as for events: the database
+  is the bound.
 - **Replays.** A retry with an idempotency key does not return a stored allow
   for a key with an open gap.
 - **`commitUnknown` on a history-only event opens a gap.** The event may in
   fact be there; the gap says it may not be.
+
+#### A gap that cannot be written
+
+The gap is written by a transaction that needs what the lost event's
+transaction just failed to get: a connection, and the key's lock. When the
+pool is exhausted or the database unreachable, it fails too. The engine then
+does not let go of it.
+
+- **Before the database is asked**, the loss is put on a list in the engine's
+  memory, by key. It comes off that list only when a transaction that wrote
+  it is confirmed committed.
+- **The engine denies the key.** Every later call for the key writes the
+  pending gap first, inside its own transaction and under the key's lock,
+  before it reads or decides anything (step 3p). So a decision that commits
+  was decided with the gap in the key's row, and is denied by it
+  (`code: 'history-gap'`); the gap commits with it or not at all. A decision
+  whose transaction fails, or that is refused, is a deny that says the gap is
+  still pending. An idempotency-key replay is not answered with a stored
+  allow either.
+- **A background retry** writes pending gaps without waiting for traffic on
+  their keys: one attempt at each, then a wait that doubles from 200 ms to 30
+  seconds, for as long as any is pending. Its timer does not keep the process
+  alive.
+- **It is bounded.** At most `maxPendingGaps` keys (default 10,000) and 8 Mi
+  characters of keys are pending at once. A gap there is no room for is not
+  dropped: it becomes the pending store-wide gap, this engine denies every
+  key, and when the database is reachable the store-wide gap is written to
+  the row `*`, dated at the latest clock of any key, where every engine on
+  the store honours it for every key until it is acknowledged
+  (`acknowledgeGap('*')`) or has aged out.
+- **`await engine.close()`** stops the retry, makes one more attempt, and
+  resolves with the gaps that are still pending: the ones the process is
+  about to forget. After it the engine refuses every call.
+- **The outcome says so.** `outcome.gapError` is
+  `{ key, cause, error, pending: true }`, and `onRefused` is told that the
+  gap could not be recorded yet, that this engine is denying on its account,
+  and that no other engine is.
+
+**What this leaves open.** Until a pending gap is written, it exists in one
+process:
+
+> Another engine on the same store does not know of a pending gap. Between
+> the moment an engine fails to record a history event and the moment that
+> engine writes the gap (its next call on the key, or its background retry,
+> whichever first reaches the database), a decision on that key made by a
+> different engine is made over history that lacks the event and is not
+> denied on its account. If the engine holding the pending gap stops before
+> writing it, the gap is lost: `close()` returns it, and a process that is
+> killed reports nothing. The outcome of the refused event (`gapError`,
+> `onRefused`) is the only durable trace, and only if the caller keeps it.
+
+A deployment that cannot accept that window sends a key's events and
+decisions through one engine (route by partition key), so that the engine
+that loses an event is the one that decides next.
+
+The count of a gap written this way can be too high, never too low: two calls
+can each write the same pending loss when the second gets the key's lock
+before this process has heard that the first committed.
 
 ### Schema, versions and the definition fingerprint
 
@@ -804,7 +1008,7 @@ dogwood_keys   (key_id identity primary key, key_hash bigint, key text collate "
                 gap_at bigint, gap_count bigint, gap_cause text, gen uuid)
                 index dogwood_keys_hash_idx (key_hash)
                 index dogwood_keys_gap_idx (key_id) where gap_at is not null
-dogwood_events (key_id references dogwood_keys, seq bigint, ts bigint, event text, decision text,
+dogwood_events (key_id references dogwood_keys, seq bigint, ts bigint, event text, size bigint, decision text,
                 idem text collate "C", policy text collate "C", primary key (key_id, seq))
                 unique index dogwood_events_idem_idx (key_id, idem) where idem is not null
 ```
@@ -819,9 +1023,13 @@ for a limit or a gap) for decision kinds and NULL otherwise.
 `idem` is the caller's idempotency key, or NULL. `policy` is the SHA-256 of
 the policies, schemas and verdict-changing options the decision was made
 under, which is what a replay compares.
-`live` and `bytes` are the number and encoded size of the events the key
-currently holds, kept under the key lock so that the limit checks do not
-count rows. `gap_at`, `gap_count` and `gap_cause` are the key's open gap.
+`size` is the event's size as the engine counted it when it was recorded
+([What an event is counted at](#what-an-event-is-counted-at)): what the limits
+compare, in both stores. `live` and `bytes` are the number and the sizes
+together of the events the key currently holds, kept under the key lock so
+that the limit checks do not count rows. `gap_at`, `gap_count` and
+`gap_cause` are the key's open gap. The row with the key `*`, which is not a
+partition key, holds the store-wide gap when there is one.
 `gen` is a random value replaced by every committed write to the key's events
 (an event recorded, events pruned), and `meta.epoch` one for the whole store,
 replaced by `invalidateCaches()` and by a change of definition: together they
@@ -829,12 +1037,19 @@ are how an engine knows whether the copy of a key's events it holds in memory
 is still what the database holds
 ([docs/incremental.md](incremental.md#the-postgres-window-cache)).
 
-Nothing has been released, so these columns (`gen` and `epoch` included) are
-part of schema version 1. `migrate()` creates them; it does not alter a
-version 1 store created by an earlier development build (one without them
-fails on its first statement with the database's "column does not exist",
-and the request is refused and denied). Start such a store again under
-another `prefix`.
+Nothing has been released, so these columns (`gen`, `epoch` and `size`
+included) are part of schema version 1. `migrate()` creates them; it does not
+alter a version 1 store created by an earlier development build, and there is
+no upgrade: the sizes of its events were never computed. Such a store fails
+closed. The description the fingerprint is taken from names the table layout
+(`layout: 2`), so a store made before `size` has another fingerprint: every
+transaction on it is refused on its first read ("written under a different
+event schema or partition definition, or by an earlier build"), a request is
+denied, and nothing is written. `migrate()` refuses it by name ("made by an
+earlier development build ... it cannot be upgraded"), with or without
+`allowDefinitionChange`. And if its fingerprint were forced, the database
+itself refuses the first statement that names the missing column. Start such
+a store again under another `prefix`.
 
 `migrate()` is idempotent and safe to run from several processes at once (it
 takes an advisory lock of its own). It is versioned: `schema_version` is 1; a
@@ -849,7 +1064,8 @@ canonical description (`storeDefinition`) of:
 - every event kind: whether it decides, its fields and their types, its pins;
 - `max_horizon` (it decides what gets deleted);
 - the partition pins, in key order;
-- the versions of the key encoding and the event encoding.
+- the versions of the key encoding and the event encoding, and of the table
+  layout.
 
 Every transaction compares it, in its first statement after the one that
 takes the key lock, and a mismatch is a refusal: an engine with different pins would file
@@ -884,8 +1100,10 @@ calls do reject when they fail: `migrate`, `prune`, `history`, `gaps`, `gap`
 and `acknowledgeGap`.
 
 For a history-only event, every refusal in this table also opens a gap on the
-event's key (or reports `gapError`) under the default `onHistoryGap: 'deny'`,
-unless the event could not be attributed to a key.
+event's key under the default `onHistoryGap: 'deny'`, unless the event could
+not be attributed to a key. If the gap cannot be written either, the outcome
+reports `gapError` with `pending: true` and the engine keeps it
+([A gap that cannot be written](#a-gap-that-cannot-be-written)).
 
 | What happened | Caller is told | In the database |
 |---|---|---|
@@ -897,7 +1115,9 @@ unless the event could not be attributed to a key.
 | Store not migrated, newer schema version, other fingerprint | refusal | nothing |
 | Key is full (`historyLimit` events or `maxWindowBytes` bytes) | refusal ("history is full") | nothing (rolled back) |
 | More calls waiting on the key, or in all, than `maxPendingPerKey` / `maxPending` | refusal, `code: 'queue-full'`, no transaction opened | nothing |
-| The key has an open gap | deny, `code: 'history-gap'`, `recorded: true` | the event, with the deny |
+| The key has an open gap, or the store has a store-wide one | deny, `code: 'history-gap'`, `recorded: true` | the event, with the deny |
+| This engine has a pending gap for the key | deny, `code: 'history-gap'`; `recorded: true` if the call's transaction committed (the gap was written in it), else a refusal that says the gap is still pending | the gap and the event with the deny, or nothing |
+| `process` after `close()` | refusal ("the engine is closed") | nothing |
 | Any statement fails, or the process dies mid-transaction | refusal, or no answer | nothing (rolled back by the server) |
 | Policy evaluation error (a failing policy), or an engine limit (step budget: `code: 'step-budget'`) | deny with the error, `recorded: true` | the event, with the deny |
 | An information provider fails, rejects or runs out of time | deny with the provider's error, `recorded: true` | the event, with the deny |
@@ -970,9 +1190,21 @@ call `process` again with the same event and the same
   `clockSkewToleranceSeconds`. Alert on `onClockSkew`. See
   [Timestamps](#timestamps).
 - **Refusals and gaps.** Pass `onRefused` and alert on it, and on
-  `outcome.gapError` above all. Have a procedure for
+  `outcome.gapError` above all: with `pending: true` one engine is holding a
+  gap the others cannot see yet. Have a procedure for
   [gaps](#gaps-in-the-postgres-store): by default a refused history event
-  locks its key until the gap ages out or `acknowledgeGap` is called.
+  locks its key until the gap ages out or `acknowledgeGap` is called, and a
+  store-wide gap (`gaps()` lists it under the key `*`) locks every key.
+- **Stopping a process.** `await engine.close()` before exit, and log what it
+  returns: those are gaps that were never written. An engine that is killed
+  takes its pending gaps with it.
+- **Memory.** What a process holds is the window cache (`cache.maxBytes`,
+  128 MiB of events by default, and their indexes, which are not counted),
+  the window of each decision in progress (`maxWindowBytes`, 64 MiB, when it
+  is not the cached one) and the text of the rows being read (about half the
+  size for ASCII, up to three times it). The defaults fit a 1 GiB heap with a
+  handful of large keys being decided at once; for many large keys at once,
+  lower `maxWindowBytes` or raise `--max-old-space-size`.
 - **Idempotency keys** are assigned by your gateway, not taken from the
   party being authorized. See [Idempotent retries](#idempotent-retries).
 - **Deploys.** Run `migrate()` before starting engines on a new version.
@@ -982,14 +1214,14 @@ call `process` again with the same event and the same
   key's stored events and decisions, decoded. It is a plain snapshot read, for
   audit and debugging.
 - **Editing the tables by hand** is at your own risk: keep `keys.live` and
-  `keys.bytes` equal to the number and total `octet_length(event)` of the
-  key's rows, and never reuse a `seq`. Afterwards call
+  `keys.bytes` equal to the number and total `size` of the key's rows, and
+  never reuse a `seq`. Afterwards call
   `engine.invalidateCaches()` once (from any engine on the store), or restart
   every process: an engine that holds a key's events in its cache does not
   read the event rows again while the key's row looks unchanged.
 - **The window cache.** On by default: each process keeps the decoded events
   of recently used keys, up to `cache.maxEvents` events (default 200,000) and
-  `cache.maxBytes` bytes of stored events (default 128 MiB) over
+  `cache.maxBytes` bytes of events by their size (default 128 MiB) over
   `cache.maxKeys` keys (default 5,000). Over a bound, the keys used longest
   ago are dropped; the key used last always stays, so no key is too large to
   cache and what bounds one key is `historyLimit` and `maxWindowBytes`. It
@@ -1018,6 +1250,14 @@ call `process` again with the same event and the same
   It is one small row per key ever seen.
 - **`historyLimit` and `maxWindowBytes` are per key**, not bounds on the
   whole store.
+- **A pending gap is one engine's** until it is written, and is lost if that
+  engine dies first
+  ([A gap that cannot be written](#a-gap-that-cannot-be-written)).
+- **A window is decoded in one piece.** Reading a key's window that this
+  process does not hold decodes every row before the decision is made, on
+  the event loop and outside the step budget. The window is bounded
+  (`maxWindowBytes`, `historyLimit`), so the stall is too, but for a full
+  key it is long: lower the limits for keys you cannot afford to wait on.
 - **The local queue is bounded** (`maxPendingPerKey`, `maxPending`): calls
   beyond it are refused at once, before a connection is used.
 - **A driver result without a command tag counts as a confirmed COMMIT.**
@@ -1078,8 +1318,14 @@ The test files are named `*.pgtest.ts` so that `npm test` (every
   the lock (a key is held while the store is re-bound); the clock-ahead
   signal; gaps that survive a new engine, are seen through a second pool, are
   written when the event's transaction rolls back at each point, clear at the
-  horizon edge and by `acknowledgeGap`; the `gapError` outcome when the
-  database is unreachable; and `process` not rejecting.
+  horizon edge and by `acknowledgeGap`; a gap that cannot be written (the
+  database unreachable; the key busy for longer than the gap waits) kept
+  pending, denying the key in that engine, written first by its next call on
+  the key and by the background retry, bounded, turned into the store-wide
+  gap when there is no room, and reported by `close()`; both stores refusing
+  the same generated events near each limit; a store from before events
+  carried their size failing closed; the no-pins attribution; and `process`
+  not rejecting.
 - `test/postgres/providers.pgtest.ts`: guarantee 9. Synchronous and
   asynchronous providers, a failing, a rejecting and a timed-out one compared
   with the in-memory engine, the key held while a provider is awaited, and a

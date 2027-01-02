@@ -50,7 +50,7 @@ function standIn(fingerprint, commitTag) {
         return { rows: [{ key_id: '1', last_ts: '1700000000', last_seq: '1', live: '1', bytes: String(values[2]), gap_at: null, gap_count: '0', gap_cause: null, clock: '1700000000', fingerprint, schema_version: '1', gen: 'g', prev_gen: null, epoch: 'e' }], rowCount: 1 };
       }
       if (/^\s*SELECT ts::text/.test(text)) return { rows: [] };
-      if (/^\s*INSERT INTO .*events/.test(text)) { assert.equal(values.length, 7); return { rows: [], rowCount: 1 }; }
+      if (/^\s*INSERT INTO .*events/.test(text)) { assert.equal(values.length, 8); assert.match(String(values[7]), /^[0-9]+$/, 'the event is stored with its size'); return { rows: [], rowCount: 1 }; }
       if (text === 'COMMIT') return { rows: [], command: commitTag };
       return { rows: [], command: text.split(' ')[0] };
     },

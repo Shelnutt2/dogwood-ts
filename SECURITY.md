@@ -123,10 +123,32 @@ The engine fails closed on what it is given. Three things are the caller's:
   refused event and the reason went to `onRefused`), establish what the lost
   event was, replay it if it can be corrected, and then call
   `engine.acknowledgeGap(key)`. Acknowledging without replaying means
-  accepting decisions on history that lacks the event. An event that cannot
-  be attributed to a key opens no gap and is only reported, and so is a
-  refusal whose gap could not be written because the database was
-  unreachable (`outcome.gapError`): alert on both.
+  accepting decisions on history that lacks the event. With partition pins,
+  an event that cannot be attributed to a key opens no gap and is only
+  reported: alert on it. (With no pins there is one key, and every refused
+  event that is not a request opens the gap on it.) When there is no room to
+  record which key lost an event, the gap is store-wide (`key: '*'`) and
+  denies more than one key until it is acknowledged or ages out.
+- **With the Postgres store, watch for a gap that could not be written**
+  (`outcome.gapError` with `pending: true`; `engine.pendingGaps()`). The
+  engine that lost the event keeps the gap in memory, denies that key itself
+  and writes the gap as soon as the database lets it. Until then: another
+  engine on the same store does not know of a pending gap. Between the moment
+  an engine fails to record a history event and the moment that engine writes
+  the gap (its next call on the key, or its background retry, whichever first
+  reaches the database), a decision on that key made by a different engine is
+  made over history that lacks the event and is not denied on its account. If
+  the engine holding the pending gap stops before writing it, the gap is
+  lost: `close()` returns it, and a process that is killed reports nothing.
+  Call `await engine.close()` when a process stops and treat what it returns
+  as an incident; route a key's traffic through one engine if that window is
+  not acceptable.
+- **Give the process the heap its limits assume.** Sizes are estimates of
+  heap, and the defaults (an in-memory store of at most 512 MiB; with
+  Postgres, 128 MiB of cached events and 64 MiB for a window) fit a 1 GiB
+  heap (`node --max-old-space-size=1024`). A process that runs out of heap
+  aborts, and an in-memory history is gone with it. Raise the limits and the
+  heap together (README.md, "Limits").
 - **Keep the clock that stamps events honest.** In memory that is the `ts` you
   supply. With the Postgres store it is the database server's clock: a step
   forwards expires history early and freezes the affected keys' time until

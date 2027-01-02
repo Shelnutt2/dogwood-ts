@@ -298,9 +298,12 @@ the price of the windows in the next section.
 
 ### How large a window the default budget allows
 
-Measured on one key filled to the default per-key limits (99,800 events; at
-these events' size that is also 94% of the default `maxWindowBytes`), one
-permit and the rule named, steps for one decision:
+Measured on one key of 99,800 events (just under the default
+`historyLimit`), one permit and the rule named, steps for one decision.
+Holding that many needs `maxWindowBytes` raised: sizes are estimates of heap
+([docs/stores.md](stores.md#what-an-event-is-counted-at)), these events count
+at about 2,760 bytes each, and at the default 64 MiB a key of them is full at
+about 24,300.
 
 | Rule | From the index | Rescanning |
 |---|---:|---:|
@@ -329,6 +332,11 @@ So:
   per event) runs out at about **58,800 events**. How many steps a loop takes
   per event depends on the condition inside it; `engine.plan()` says which
   conditions have such a loop.
+
+Under the default `maxWindowBytes` a key of events of this size stops at
+about 24,300, below each of those three figures (the four rules together
+take about 136,000 steps there): they are reached by a deployment that raises
+`maxWindowBytes`, which is then also raising what a rescan can cost.
 
 The deny in each case is recorded and reads `policy N: temporal evaluation
 budget exceeded` with `code: 'step-budget'`. This applies to
@@ -374,20 +382,26 @@ await engine.invalidateCaches();
 ```
 
 The cache is bounded over all the keys it holds: by events (`maxEvents`), by
-the bytes of their stored form (`maxBytes`, counted as the store counts
-`maxWindowBytes`) and by keys (`maxKeys`). Over a bound, the keys used longest
-ago are dropped. **The key used last always stays, whatever its size**: no
-key is too large to cache, so there is no size at which a key stops being
-decided from an index. What bounds one key is what bounds it in the database,
-`historyLimit` and `maxWindowBytes`, and the defaults hold two keys at those
-limits. Memory is therefore bounded by the larger of the cache's bounds and
-one key at its limits (plus the windows of decisions in flight, which exist
-with or without the cache). A cached event and its share of the index took
-about 1,800 bytes of heap where its stored form is 387 bytes (measured on
-20,000 events of four fields each): a cache full to the
-default `maxEvents` with such events is about 360 MB of heap. Size
-`maxEvents` and `maxBytes` for the keys that are busy at the same time and
-for the memory the process has, with that ratio in mind.
+their bytes (`maxBytes`) and by keys (`maxKeys`). Bytes are counted as the
+store counts `maxWindowBytes`: by the size recorded with each event, which is
+the engine's upper estimate of the heap the event holds
+([docs/stores.md](stores.md#what-an-event-is-counted-at)), not the length of
+its stored text. Over a bound, the keys used longest ago are dropped. **The
+key used last always stays, whatever its size**: no key is too large to
+cache, so there is no size at which a key stops being decided from an index.
+What bounds one key is what bounds it in the database, `historyLimit` and
+`maxWindowBytes`, and the defaults hold two keys at those limits. Memory is
+therefore bounded by the larger of the cache's bounds and one key at its
+limits (plus the windows of decisions in flight, which exist with or without
+the cache). The indexes are not counted. Measured with small requests (a
+principal, a resource and an input of two fields, like the events of the
+measurements below) and an index for each of two conditions: a cache
+filled to the default `maxBytes` held 47,398 events over 39 keys, each
+counted at 2,753 bytes (its stored text is 387), and took 92 MB of heap, the
+indexes included: 1,938 bytes an event. For events like these the byte bound
+is reached long before `maxEvents`, and the count is above the heap. An
+index can cost more than that for conditions with many distinct keys; size
+`maxBytes` for the memory the process has.
 
 ### What is cached, and what is read every time
 

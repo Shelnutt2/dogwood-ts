@@ -57,18 +57,21 @@ export interface Options extends ValidateOptions {
    */
   historyLimit?: number;
   /**
-   * Largest event accepted, in bytes of its stored form. Default 1048576
-   * (1 MiB). The in-memory store estimates the size (one byte per string
-   * character and 16 per value); the Postgres store measures the encoded
-   * event. An event over the limit is refused, and a request denied.
-   * Independently of this, one event holds at most 100,000 values, 16 Mi
-   * string characters and 128 levels of nesting (the reference's bounds).
+   * Largest event accepted, by its size. Default 4194304 (4 MiB). The size
+   * is an upper estimate of the heap the stored event holds
+   * (`estimateBytes`: text at two bytes a character, a number at 64 bytes,
+   * and what V8 allocates for each object, map and array), computed once at
+   * the boundary; both stores compare that number. An event over the limit
+   * is refused, and a request denied. Independently of this, one event
+   * holds at most 100,000 values, 16 Mi string characters and 128 levels of
+   * nesting (the reference's bounds).
    */
   maxEventBytes?: number;
   /**
-   * Most bytes of events kept for one partition key, which is also the most
-   * one decision reads. Default 67108864 (64 MiB). A key that would go over
-   * it is full: its events are refused and its requests denied.
+   * Most bytes of events kept for one partition key, by the same measure as
+   * `maxEventBytes`, which is also the most one decision reads. Default
+   * 67108864 (64 MiB). A key that would go over it is full: its events are
+   * refused and its requests denied.
    */
   maxWindowBytes?: number;
   /** Where history lives. Default: a new in-memory `MemoryStore`, private to this engine. */

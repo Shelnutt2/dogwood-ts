@@ -4,8 +4,8 @@
 // not import anything except `dogwood-ts` and `dogwood-ts/postgres`.
 import { parseTraceLine } from 'dogwood-ts';
 import type { Decision, Event, Options } from 'dogwood-ts';
-import { CommitOutcomeUnknownError, DEFAULT_MAX_REPLAY_AGE_SECONDS, KeyedQueue, MIN_SERVER_VERSION, PostgresEngine, PostgresStore, SCHEMA_VERSION } from 'dogwood-ts/postgres';
-import type { ClockSkew, HistoryGap, KeyedQueueLimits, MigrateOptions, PgClient, PgPool, PgResult, PostgresEngineOptions, PostgresOptions, PostgresOutcome, ProcessOptions, PruneResult, StoredEvent } from 'dogwood-ts/postgres';
+import { CommitOutcomeUnknownError, DEFAULT_MAX_PENDING_GAPS, DEFAULT_MAX_REPLAY_AGE_SECONDS, GapNotRecordedError, KeyedQueue, MAX_PENDING_GAP_CHARS, MIN_SERVER_VERSION, PostgresEngine, PostgresStore, SCHEMA_VERSION, STORE_WIDE } from 'dogwood-ts/postgres';
+import type { ClockSkew, HistoryGap, KeyedQueueLimits, MigrateOptions, PendingGap, PgClient, PgPool, PgResult, PostgresEngineOptions, PostgresOptions, PostgresOutcome, ProcessOptions, PruneResult, StoredEvent } from 'dogwood-ts/postgres';
 
 // A pool described structurally: what a caller without the driver's types would write.
 const client: PgClient = {
@@ -38,20 +38,28 @@ const queued: Promise<number> = new KeyedQueue().run('key', async () => 1, 100);
 const skews: ClockSkew[] = [];
 const careful: PostgresOptions = {
   pool, maxReplayAgeSeconds: DEFAULT_MAX_REPLAY_AGE_SECONDS, clockSkewToleranceSeconds: 60,
+  lockTimeoutMs: 500, gapLockTimeoutMs: 5000, maxPendingGaps: DEFAULT_MAX_PENDING_GAPS,
   onClockSkew: (skew: ClockSkew): void => { skews.push(skew); },
 };
 const bounded: PostgresEngineOptions = {
-  policies: '', schema: '', maxEventBytes: 1024 * 1024, maxWindowBytes: 64 * 1024 * 1024, maxPendingPerKey: 1000, maxPending: 10_000,
+  policies: '', schema: '', maxEventBytes: 4 * 1024 * 1024, maxWindowBytes: 64 * 1024 * 1024, maxPendingPerKey: 1000, maxPending: 10_000,
   onHistoryGap: 'deny', onRefused: (_refused: Event, _reason: string, result: PostgresOutcome): void => { void result.gap; },
 };
 const guarded: PostgresEngine = new PostgresEngine(bounded, careful);
 const ahead: number | undefined = outcome.clockAheadSeconds;
 const stale: boolean = outcome.replayed === true && decision?.code === 'stale-replay';
 const opened: HistoryGap | undefined = outcome.gap;
-const unrecorded: { key: string; cause: string; error: string } | undefined = outcome.gapError;
+const unrecorded: { key: string; cause: string; error: string; pending?: true } | undefined = outcome.gapError;
 const open: HistoryGap[] = await guarded.gaps({ limit: 100 });
 const gap: HistoryGap | null = await guarded.gap(guarded.keyOf(event) ?? '');
 const cleared: HistoryGap | null = await guarded.acknowledgeGap(guarded.keyOf(event) ?? '');
+// A gap that could not be written: kept by the engine, listed, and reported when the engine stops.
+const keptPending: boolean = unrecorded?.pending === true;
+const notWritten: PendingGap[] = guarded.pendingGaps();
+const everyKey: boolean = notWritten.some((g: PendingGap): boolean => g.key === STORE_WIDE && g.storeWide === true && g.count > 0 && g.error.length + g.cause.length < MAX_PENDING_GAP_CHARS);
+const wide: HistoryGap | null = await guarded.acknowledgeGap(STORE_WIDE);
+const failed = (e: unknown): boolean => e instanceof GapNotRecordedError && e.pending && e.key === STORE_WIDE;
+const forgotten: PendingGap[] = await guarded.close();
 const limits: KeyedQueueLimits = { maxPerKey: 10, maxTotal: 100 };
 const waiting: number = new KeyedQueue(limits).pending;
 
@@ -74,6 +82,6 @@ const unchecked: PostgresEngineOptions = { policies: '', schema: '', unsafeSkipV
 // @ts-expect-error -- nor does a symbol of the consumer's own making.
 const lookAlike = (pool: PostgresOptions['pool']) => new PostgresEngine({ policies: '', schema: '' }, { pool }, Symbol('dogwood-ts unvalidated load'));
 
-export { UNVALIDATED, act, ahead, cleared, fingerprint, gap, history, lookAlike, migrated, noPool, open, opened, pruned, queued, replayed, stale, stamp, unchecked, unknown, unrecorded, versions, waiting, withClock, withStore };
+export { UNVALIDATED, act, ahead, cleared, everyKey, failed, fingerprint, forgotten, gap, keptPending, wide, history, lookAlike, migrated, noPool, open, opened, pruned, queued, replayed, stale, stamp, unchecked, unknown, unrecorded, versions, waiting, withClock, withStore };
 export type { EngineCore, TestHooks };
 export { unsafeSetTestHooks };
