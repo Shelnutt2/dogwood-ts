@@ -192,7 +192,8 @@ Repository merge settings:
 `CI passed` is one job at the end of `ci.yml` that fails unless every other
 job in that file succeeded: the test matrix, the Node 22.0.0 floor, the
 tarball on the release's Node, the comparison of those two tarballs
-(`Reproducible tarball`), and the Postgres store tests. A job added to
+(`Reproducible tarball`), the Postgres store tests, and the benchmark
+scaling check. A job added to
 `ci.yml` must be added to that job's `needs`, or it is not required.
 
 **The checks run the pull request's own copy of themselves.** That is what
@@ -349,13 +350,14 @@ first release**, and not merely recommended: it is what makes the code-owner
 rule bind the pull requests agents open.
 
 **Why these three files are all of it.** `publish` checks nothing out and
-runs no file of the repository. It uses two actions pinned to commits
-(`actions/setup-node`, `actions/download-artifact`) and otherwise runs scripts
+runs no file of the repository. It uses one action pinned to a commit
+(`actions/download-artifact`), a Node and npm compared with a committed digest
+before they run, and otherwise scripts
 written in `release.yml` itself, including its own copies of the checks it
 repeats at staging time. So `release.yml` alone decides what the job that
 holds `id-token: write` executes. `release-shape.json` is the reviewed copy
 the checker compares it with, and CODEOWNERS is the list. The checker keeps
-this true in three ways: the `publish` job may use only those two actions and
+this true in three ways: the `publish` job may use only that action and
 no checkout (in any workflow, a local action, a reusable workflow and a
 `docker://` reference are refused); rule `publish-job` refuses, in that job's
 scripts, the ways repository content could arrive or be named there (a
@@ -376,11 +378,7 @@ The owned set is three files because, once agent pull requests have an author
 of their own, every pull request that touches an owned file waits for the
 owner. `/.github/`, `/scripts/`, `package.json`, `package-lock.json`,
 `tsconfig*.json`, `SECURITY.md` and the two documents here were owned before
-and can come back then. **The comment at the top of `.github/CODEOWNERS`
-still says that a pull request by the owner that touches an owned file
-"cannot merge at all". That is wrong**: it was written before the
-measurement, and it is corrected in the next change to that file that the
-owner approves.
+and can come back then.
 
 #### What the code-owner rule does not cover
 

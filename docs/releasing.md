@@ -571,12 +571,12 @@ hand if you want release notes on GitHub.
 - **`publish` fails with `ENEEDAUTH` or a 404.** npm did not accept the
   identity. Nothing was staged. Check the trusted publisher against the table
   in A4, fix it, and release the next version.
-- **A job fails at "Check the content of the installed Node and npm".** The
-  Node or npm that `actions/setup-node` installed is not the one whose digests
-  are committed. Do not work around it. Find out which it is: GitHub
-  rebuilding its copy of that Node version (compare with nodejs.org as "The
-  pinned toolchain" describes, then move the digests by pull request), or
-  something that should not have happened.
+- **A job fails at an "Install … Node" step.** Either nodejs.org could not be
+  reached (the log shows curl's error: wait, and release again under a new
+  version), or the archive it served does not have the committed SHA-256. In
+  the second case do not work around it. Nothing in the archive was unpacked
+  or run. Compare with the signed checksums as "The pinned toolchain"
+  describes, and find out what happened before anything else.
 - **`publish` fails on a digest check.** Do not re-run. Either the two builds
   disagreed or the tarball that reached `publish` is not the one `build` made.
   Treat it as an incident: keep the run, and find out why before tagging
@@ -624,28 +624,48 @@ have no dependencies. Each says in its header comment what it checks.
 | `release.yml` `rebuild`; `ci.yml` `floor` | 22.0.0, the oldest Node `package.json` "engines" admits | 10.5.1 |
 
 The version is pinned, and so is the content. A version string is only what a
-binary says about itself, so every job above compares, in the step after
-`actions/setup-node` and before anything else runs on that Node:
+binary says about itself, so each job above installs its Node with one script
+that downloads `node-v<version>-linux-x64.tar.xz` from nodejs.org, compares
+its SHA-256 with the committed one, and only then unpacks it, runs `node
+--version` and `npm --version` from it, and puts it on the `PATH`. The digest
+is of the whole archive, so it covers every file of the toolchain, and the
+comparing is done by the runner's own tools: the toolchain is not on the
+`PATH` yet.
 
-- the SHA-256 of the `node` binary;
-- a digest of npm: the SHA-256 of the list that `sha256sum` prints for every
-  file under `lib/node_modules/npm`, sorted by path, so a changed, added,
-  removed or renamed file changes it, and anything there that is neither a
-  file nor a directory fails;
-- that `npm` on the `PATH` is that directory and no other;
-- `node --version` and `npm --version`.
+**Why not `actions/setup-node`.** Until the third security pass these jobs
+used it, and checked what it had installed in the next step. That is too late.
+Before it returns, `setup-node` runs `node --version`, `npm --version` and
+`yarn --version` from what it installed (`printEnvDetailsAndSetOutput` in
+`src/util.ts` at the commit this repository pins), and in `publish` that code
+runs beside the OIDC token. The check also looked only at the `node` binary
+and npm's directory, with tools the toolchain itself could have replaced
+(finding G-36). `setup-node` is still used for the test matrix, which floats
+on the release lines 22, 24 and 26 and holds no identity. What this costs: a
+release needs nodejs.org to be reachable.
 
-The expected values are `TOOLCHAINS` in `scripts/check-workflows.mjs`, and the
-checker requires that exact step, with those values, after every pinned
-`setup-node` in every workflow (rule `toolchain`). In `release.yml` they are
-also part of `scripts/release-shape.json`. CI runs the same step in `floor`,
-`tarball`, `postgres` and `Repository invariants`, so a mismatch shows up on a
+The expected values are `TOOLCHAINS` in `scripts/check-workflows.mjs`. The
+checker refuses `setup-node` with a pinned version (rule `node-version`),
+requires the variables of one pinned version on a step with that script (rule
+`toolchain`), and lets only that script, character for character, write
+`GITHUB_PATH` or download in `publish`. In `release.yml` it is also part of
+`scripts/release-shape.json`. CI runs the same step in `floor`, `tarball`,
+`postgres`, `bench` and `Repository invariants`, so a mismatch shows up on a
 pull request and not first in a release.
 
-| Node | npm | SHA-256 of `bin/node` | digest of npm |
-|---|---|---|---|
-| 24.24.0 | 11.21.3 | `33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f` | `3ec2d2acf726751b19376ffa725ff434bd72e073feeb35e51969b76c25014c27` |
-| 22.0.0 | 10.5.1 | `0570891fc6e07540b25f18b753445fc16d4428b8a894cca5cf9805c2feee230f` | `e0a237fd3e2e9d35b5f58fcdc811c1f4d06e1dadaf4c7520ddee8496cdd6bcff` |
+| Node | npm | SHA-256 of the archive |
+|---|---|---|
+| 24.24.0 | 11.21.3 | `e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17` |
+| 22.0.0 | 10.5.1 | `9122e50f2642afd5f6078cafd1f52ede60fc464284384f05c18a04d13d07ae5a` |
+
+`TOOLCHAINS` also holds the SHA-256 of `bin/node` and a digest of npm's
+directory (the SHA-256 of the list that `sha256sum` prints for every file
+under `lib/node_modules/npm`, sorted by path). `release-verify.mjs` compares
+the Node it runs on with those, in the release jobs and on your machine:
+
+| Node | SHA-256 of `bin/node` | digest of npm |
+|---|---|---|
+| 24.24.0 | `33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f` | `3ec2d2acf726751b19376ffa725ff434bd72e073feeb35e51969b76c25014c27` |
+| 22.0.0 | `0570891fc6e07540b25f18b753445fc16d4428b8a894cca5cf9805c2feee230f` | `e0a237fd3e2e9d35b5f58fcdc811c1f4d06e1dadaf4c7520ddee8496cdd6bcff` |
 
 **Where the digests come from** (2027-01-01). From nodejs.org's own release,
 checked against the Node.js release team's signature:
@@ -671,16 +691,6 @@ team's is what you trust when you clone it, so compare the key with the list
 in the Node.js README (<https://github.com/nodejs/node#release-keys>) if you
 have not before.
 
-`actions/setup-node` on a GitHub runner does not download from nodejs.org. It
-takes GitHub's repackaged copy (`actions/node-versions`, the release assets
-`node-24.24.0-linux-x64.tar.gz` and `node-22.0.0-linux-x64.tar.gz`). Both
-were downloaded and compared with the nodejs.org trees: every file is
-identical, and GitHub's copy has one more, `setup.sh`, outside npm's
-directory. So the digests above are nodejs.org's content, and the check
-passes only while what a runner installs is that content. It does: on the
-commit that introduced the check (888b1e7, CI run 53246013629), GitHub's
-runners printed exactly these digests for 24.24.0 and for 22.0.0.
-
 **Moving the pin.** Nothing updates it automatically (Dependabot does not
 read it), so the owner moves it by pull request: when a Node 24 security
 release comes out, and otherwise before a release if the pinned version is
@@ -693,21 +703,20 @@ commit.
    gives its bundled npm. The Node that stages needs npm 11.15.0 or later.
    Prefer a version that has been out for a week, unless it fixes a
    vulnerability.
-2. Get its digests with the commands above, signature included.
-3. Put the printed entry in `TOOLCHAINS` in `scripts/check-workflows.mjs`, in
-   place of the old one. Change every `node-version`, `EXPECTED_NODE`,
-   `EXPECTED_NPM`, `EXPECTED_NODE_SHA256` and `EXPECTED_NPM_SHA256` of the jobs
-   above (`npm run lint:workflows` names each one that is still old), and the
-   two tables here.
+2. Get its digests with the commands above, signature included. The archive's
+   is the line of `SHASUMS256.txt` that the signature covers.
+3. Put the printed entry, with the archive's SHA-256, in `TOOLCHAINS` in
+   `scripts/check-workflows.mjs`, in place of the old one. Change every
+   `EXPECTED_NODE`, `EXPECTED_NPM` and `NODE_ARCHIVE_SHA256` of the jobs above
+   (`npm run lint:workflows` names each install step that is still old), and
+   the tables here.
 4. `node scripts/check-workflows.mjs --write-release-shape`, then
    `node scripts/check-workflows.mjs --job-digests` for the new value of
    `workflow-lint.yml#invariants` in `PINNED_JOBS`, and commit all of it
    together.
 5. `node scripts/repro-check.mjs --node <new Node>/bin --node <Node 22.0.0>/bin`
    must still report identical tarballs.
-6. CI on that pull request runs the content check on real runners. If it
-   fails there and passed with nodejs.org's archive, GitHub's copy differs:
-   stop and find out how before merging.
+6. CI on that pull request runs the install step on real runners.
 
 ## Renaming the package
 
@@ -734,10 +743,10 @@ scratch repository and the live registry, the `publish` job's two scripts,
 flags on npm 11.21.3, and `verify-published.mjs` against other packages that
 have provenance.
 
-Also run locally for this round: the content check against nodejs.org's and
-GitHub's archives of both pinned versions and against altered copies (a
-changed, added and renamed npm file, a link, a changed binary, another
-install's npm on the `PATH`); the staging-time check with stand-ins for `git`
+Also run locally: the install step, as it stands in `release.yml`, against
+nodejs.org for both pinned versions, and against altered archives (a changed
+binary, an added `etc/npmrc`, an added `bin/sha256sum`, a link); the
+staging-time check with stand-ins for `git`
 and `curl` (a second attempt, a `main` that moved, a lightweight or missing
 tag, a version already published, a greater one published, a registry that
 answers with an error or with nonsense) and against the live registry.
