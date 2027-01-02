@@ -4,6 +4,7 @@
  * assert. The scaling-shape check (`compare.ts --shape`) is where thresholds live.
  */
 import { DEFAULT_EVENT_SCHEMA, DogwoodError, long, parseTraceLine, type Event, type Options, type Value } from '../../src/index.ts';
+import { budgetWorst } from './budget-worst.ts';
 import { UNLIMITED_PER_KEY, buildEngine, type Driver } from './driver.ts';
 import { baseResult, summaryText } from './measure.ts';
 import { Rng } from './prng.ts';
@@ -655,6 +656,7 @@ export function runProbe(sc: ProbeScenario, io: Reporter): ScenarioResult {
   else if (sc.probe === 'rescan-read') rescanRead(sc, res, io);
   else if (sc.probe === 'load-actions') loadActions(sc, res, io);
   else if (sc.probe === 'aggregate-rules') aggregateRules(sc, res, io);
+  else if (sc.probe === 'budget-worst') budgetWorst(sc, res, io);
   else if (sc.probe === 'nesting') nesting(sc, res, io);
   else historyLimit(sc, res, io);
   res.wallMs = Math.round(now() - started);

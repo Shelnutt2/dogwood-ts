@@ -368,9 +368,10 @@ Fixes for the budget and evaluator findings of the review's second pass.
   an error (32 steps), and a row a predicate yields where rows are collected
   (4 steps: a count of distinct values took a step for 1.5 microseconds, a
   rescanned `count_within` over a day a step for 1.1). The worst decisions
-  measured under the default budget take about a quarter of a second, 0.42
-  for the slowest single one (`docs/incremental.md`, "Choosing the
-  default").
+  measured under the default options take 0.13 to 0.14 seconds at the
+  median and 0.17 for the slowest single one, 0.16 to 0.17 and 0.21 with
+  `incremental: false` (`docs/incremental.md`, "Choosing the default";
+  `probe-budget-worst` in the benchmark suite measures them).
   Verdicts change only for decisions that now run out of steps where they
   ran long before: more than about 15,000 policies that each end in an error
   on one request; `like` searches that read more than about 16 million

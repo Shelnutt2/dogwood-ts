@@ -49,8 +49,9 @@ binaries installed; no Docker):
   `npm run pack:check` proves it from the installed tarball by importing every shipped file by path
 - src/errors.ts: `EngineLimitError` (with a `code`: step budget, hierarchy budget, history gap, full
   queue, stale replay) and `CedarEvaluationError`, the only kind `onPolicyError: 'skip'` may skip
-- src/own.ts: own-property reads (`own`, `hasOwn`, `member`, `ownCopy`) and, at its top, the rules
-  that keep every read in `src/` from being answered by a prototype
+- src/own.ts: own-property reads (`own`, `hasOwn`, `member`, `ownCopy`), `bare` (a class whose
+  instances inherit nothing: stored events) and, at its top, the rules that keep every read in
+  `src/` from being answered by a prototype
 - src/internal/assert-incremental.ts: the assert-mode switch (every decision reached both ways);
   tests only, never exported, stubbed off in the package; test/assert-incremental.ts turns it on
   (`node --import ./test/assert-incremental.ts ...`). The engine reads no environment variable
@@ -162,12 +163,12 @@ binaries installed; no Docker):
 - The rescanning evaluator is the oracle; a change to the incremental evaluator is checked with
   test/incremental/equivalence.ts.
 - No read is answered by a prototype (the rules at the top of src/own.ts): an object the engine
-  builds has every member of its type (`x: T | undefined`, never `x?: T`); what a caller hands in
-  is read with `own` or copied with `ownCopy`; a key from a policy, schema or trace is looked up
+  builds has every member of its type (`x: T | undefined`, never `x?: T`), or is an instance of a
+  class made `bare` (stored events); what a caller hands in is read with `own` or copied with `ownCopy`; a key from a policy, schema or trace is looked up
   with `own`. test/own-reads.test.ts and test/pollution.test.ts fail otherwise.
 - Work a decision does is charged to its step budget in proportion to the time it takes (a step
   is well under a microsecond). New work gets a row in the charge table of docs/incremental.md and
-  a worst case in `test/incremental/measure.ts --only worst`.
+  a worst case in `bench/lib/budget-worst.ts` (`node --expose-gc bench/run.ts --only probe-budget-worst`).
 - A verdict is the reference's verdict. A change to evaluation is checked with `npm run differential`
   (`--mode gen` and `--mode mutate`; again in assert mode, `node --import ./test/assert-incremental.ts test/differential/run.ts ...`), and a change to the
   generator with `--record`. A disagreement is fixed from the reference's source with a case in the

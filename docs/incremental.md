@@ -346,98 +346,138 @@ the budget on its own.
 The default has to make the worst decision end in well under a second, and
 has to admit what people run.
 
-**The worst decision.** `test/incremental/measure.ts --only worst` builds,
-for each row of the table above, one decision that spends the whole budget
-on that row under the default options, and times it (three runs each, on the
-development machine: 12 threads, load average 6 to 10):
+**The worst decision.** `probe-budget-worst` of the benchmark suite
+(`node --expose-gc bench/run.ts --only probe-budget-worst`,
+`bench/lib/budget-worst.ts`) builds, for each row of the table above, one
+decision that spends the whole budget on that row under the default options,
+and times it. The long-key cases fill one key as far as the default limits
+let it grow: with these events that is 30,283, where `maxWindowBytes` (64
+MiB) stops it well before `historyLimit` (100,000). Median of 15 decisions in
+each of three runs, and the slowest single decision of the 45, on the
+development machine (12 threads, load average 2 to 4):
 
-| What the budget is spent on | Time to the deny | Per step |
-|---|---:|---:|
-| Events read across a long key: three nested 24h windows over logins from seven devices, from the index, on a key of 90,000 events | 234 ms (117 to 350 over five runs) | 468 ns |
-| Rows collected from the index: two counts of distinct values over 24h on that key | 159 ms (121 to 419 over five runs) | 319 ns |
-| Rows collected by rescanning: one `count_within` over 24h on that key, `incremental: false` | 154 ms (135 to 204) | 309 ns |
-| Rows collected by rescanning: one count of distinct values over 24h on that key | 129 ms (108 to 137) | 258 ns |
-| A policy that ends in an error: 20,000 policies, each an integer overflow | 174 ms (155 to 209) | 348 ns |
-| `like`, a search between two wildcards: 40 policies `like "*x…xy*"` (1,000 x) against 500 runs of 999 x and a z | 134 ms (131 to 140) | 267 ns |
-| Hierarchy and scopes: 70,000 policies `principal in Group::"g0"` with a condition, a principal with 15,000 parents | 126 ms (116 to 167) | 252 ns |
-| Temporal: three nested windows, from the index | 110 ms (100 to 146) | |
-| Hierarchy, many entities: 400 policies, each asking `in` of another group of a chain of 5,000 | 98 ms (86 to 99) | 196 ns |
-| Cedar expression nodes: 1,000 policies, each 24 clauses summing 25 terms | 87 ms (82 to 104) | 173 ns |
-| Temporal: three nested windows, rescanning | 74 ms (67 to 83) | |
-| Set equality: 40 policies, each `==` of two sets of 10,000 strings | 67 ms (66 to 74) | 134 ns |
-| Policies considered: 600,000 policies with no condition | 64 ms (55 to 205) | 129 ns |
-| Sets of sets, whose keys are ordered: 150 policies, each `==` of two sets of 10 sets of 180 strings sharing 120 characters | 59 ms (58 to 61) | 119 ns |
-| Set members: 40 policies, each `containsAll` over two sets of 10,000 strings | 55 ms (49 to 64) | 110 ns |
-| Values in a temporal condition: a set of 600 strings compared with the set of each of 1,000 events | 46 ms (44 to 53) | 92 ns |
-| Long strings: 1,000 policies, each `==` of two equal strings of 240,000 characters | 4 ms | 8 ns |
-| `like`, the two ends only: 400 policies `like "*a…ab"` against 500,000 a | 1 ms | 2 ns |
+| What the budget is spent on | Time to the deny | Slowest | Per step |
+|---|---:|---:|---:|
+| Rows collected by rescanning: four `count_within` over 24h on a key of 30,219 events, `incremental: false` | 161 to 171 ms | 196 ms | 320 to 340 ns |
+| Rows collected by rescanning: four counts of distinct values over 24h on that key, `incremental: false` | 148 to 162 ms | 208 ms | 295 to 325 ns |
+| A policy that ends in an error: 20,000 policies, each an integer overflow | 131 to 142 ms | 168 ms | 260 to 285 ns |
+| `like`, a search between two wildcards: 40 policies `like "*x…xy*"` (1,000 x) against 500 runs of 999 x and a z | 109 to 113 ms | 154 ms | 220 ns |
+| Cedar expression nodes: 1,000 policies, each 24 clauses summing 25 terms | 89 to 99 ms | 122 ms | 180 to 200 ns |
+| Rows collected from the index: eight counts of distinct values over 24h on that key | 85 to 86 ms | 98 ms | 170 ns |
+| Hierarchy and scopes: 70,000 policies `principal in Group::"g0"` with a condition, a principal with 15,000 parents | 74 to 80 ms | 149 ms | 150 to 160 ns |
+| Hierarchy, many entities: 400 policies, each asking `in` of another group of a chain of 5,000 | 69 to 75 ms | 155 ms | 140 to 150 ns |
+| Policies considered: 600,000 policies with no condition | 68 to 71 ms | 81 ms | 140 ns |
+| Set equality: 40 policies, each `==` of two sets of 10,000 strings | 56 to 57 ms | 66 ms | 110 ns |
+| Sets of sets, whose keys are ordered: 150 policies, each `==` of two sets of 10 sets of 180 strings sharing 120 characters | 52 to 54 ms | 76 ms | 105 ns |
+| Set members: 40 policies, each `containsAll` over two sets of 10,000 strings | 45 to 46 ms | 80 ms | 90 ns |
+| Events read across a long key: three nested 24h windows over logins from seven devices, from the index, on that key | 41 to 45 ms | 93 ms | 85 to 90 ns |
+| The same, rescanning | 42 to 46 ms | 63 ms | 85 to 95 ns |
+| Values in a temporal condition: a set of 600 strings compared with the set of each of 1,000 events | 39 to 44 ms | 54 ms | 80 to 90 ns |
+| Long strings: 1,000 policies, each `==` of two equal strings of 240,000 characters | 3 ms | 5 ms | 7 ns |
+| `like`, the two ends only: 400 policies `like "*a…ab"` against 500,000 a | 1 ms | 2 ms | 2 ns |
 
-**The worst decisions measured under the default options take about a
-quarter of a second: 0.12 to 0.29 seconds at the median from run to run, and
-0.42 for the slowest single decision** (at a load average of 12). They are
-the two that read a long key: nested windows, and counts of distinct values.
-Those rows vary most, with where the process's heap happens to hold the
-events: nested windows took 0.12 to 0.35 seconds between runs of the script,
-and 0.19 to 0.29 in a process that does nothing but fill the key and decide
-(keys of 30,000 to 140,000 events). Everything that does not read a long history ends within 0.17 seconds
-(0.21 in the slowest run). The first four rows were measured later than the
-rest, at a load average of 12 to 15 where the rest had 6 to 10; under that
-load the other rows took up to 1.5 times the figures here, and single runs
-of two of them took 0.37 and 0.39 seconds. A step costs between 2 and 580
-ns; no row is far above the rest, which is the property the budget needs
-(before the second security pass an `in` against 15,000 parents cost a step
-for 7,500 edges, and the same budget let one decision run for 35 seconds;
-before rows were charged, a `count_within` over a day took a step for 1.1
+**Under the default options the worst decision measured takes 0.13 to 0.14
+seconds at the median and 0.17 for the slowest single one** (policies that
+end in errors); with `incremental: false`, or through the Postgres store
+with `cache: false`, 0.16 to 0.17 seconds and 0.21 (aggregates that collect a
+row from every event of a full key). A step costs between 2 and 340 ns; no
+row is far above the rest, which is the property the budget needs (before
+the second security pass an `in` against 15,000 parents cost a step for
+7,500 edges, and the same budget let one decision run for 35 seconds; before
+rows were charged, a `count_within` over a day took a step for 1.1
 microseconds of rescanning).
 
-**Why a long key makes a step slower.** The steps are the same, and nothing
-is done before the first charge (the same decision under `stepBudget: 1` is
-denied in 0.04 ms at 3,000 and at 30,000 events). What changes is where the
-events are: nested windows over seven devices are denied after 92 ms on a key
-of 3,000 events, 127 ms at 14,000, 252 ms at 30,000 and 261 ms at 140,000,
-level from there. At 3,000 events the 430 a loop reads stay in the
-processor's caches; at 30,000 each read of a stored event is several cache
-and TLB misses (the event, its map of logged fields, the record inside it).
-A stored event is also an object without a prototype, which V8 keeps as a
-dictionary, so every `ev.ts` and `ev.logged` is a hash lookup: with stored
-events built as ordinary objects (an experiment, not in this tree: it is the
-snapshot's shape, `src/snapshot.ts`) the same decisions take 81 ms at 3,000
-events and 110 ms at 30,000. The rescanning evaluator reads every event of
-the key in order, which the processor predicts, and denies the same rule in
-70 ms at either size.
+These figures are lower than the ones this section had before (0.12 to 0.29
+seconds at the median, 0.42 for the slowest), for three reasons that were
+not separated: the machine was quieter (a load average of 2 to 4 against 6
+to 15, under which every row took up to 1.5 times as long); a key now stops
+at about 30,000 of these events where the table had keys of 90,000, since an
+event is counted at the heap it holds (docs/stores.md); and a stored event
+is an object with a fixed layout where it was a hash table (next paragraph).
+A deployment that raises `maxWindowBytes` and `historyLimit` gets the longer
+keys back, and with them longer decisions: the per-event rows above grow
+with the key until the budget ends them, which for the rescanned counts is
+at about 62,000 events for one rule.
+
+**A long key makes a step slower, by less than it did.** The steps are the
+same, and nothing is done before the first charge (the same decision under
+`stepBudget: 1` is denied in 0.04 ms at 3,000 and at 30,000 events). What
+changes is where the events are: at 3,000 events the 430 that a loop of the
+nested windows reads stay in the processor's caches; at 30,000 each read of
+a stored event is several cache and TLB misses (the event, its map of logged
+fields, the record inside it). Until stored events became instances of a
+class (`StoredEvent` in `src/snapshot.ts`; they were objects without a
+prototype, which V8 keeps as hash tables, so that every `ev.ts` and
+`ev.logged` was a hash lookup), that cost several times more. Nested windows
+over seven devices, time to the budget deny, median of five decisions, three
+runs each, the two trees alternated at a load average of 2 to 2.5
+(`maxWindowBytes` and `historyLimit` raised for the sizes above the
+default):
+
+| Events on the key | From the index, before | From the index, now | Rescanning, before | Rescanning, now |
+|---:|---:|---:|---:|---:|
+| 3,000 | 40 to 43 ms | 32 to 34 ms | 50 to 52 ms | 43 to 46 ms |
+| 30,000 | 75 to 97 ms | 46 to 60 ms | 50 to 52 ms | 42 to 43 ms |
+| 140,000 | 105 to 111 ms | 83 to 86 ms | 48 to 52 ms | 33 to 36 ms |
+
+(The benchmark suite reported this first, as 89 ms at 3,000 events and 242
+ms at 30,000 from the index: `docs/performance.md`, "Open", 4. Measured here
+before the rebase at a load average of 4 to 21 it was 92 to 97 ms and 190 to
+290 ms: these decisions are also among the most sensitive to what else the
+machine is doing.) The index still reads events from all over a long key, so
+its deny takes 1.4 to 1.8 times as long at 30,000 events as at 3,000, and
+about 2.5 times at 140,000, which the defaults do not reach; the rescanning
+evaluator reads every event of the key in order, which the processor
+predicts, and takes no longer on a longer key.
 
 Work before any step is charged is bounded by the limits on one event and is
 small beside that: admitting, copying and checking the largest events the
 bounds allow (a chain of 5,500 groups, a principal with 5,000 supplied
-parents, two sets of 24,000 strings) takes 2 to 20 ms.
+parents, two sets of 24,000 strings) takes 2 to 13 ms at the median and 37
+ms at the slowest.
 
-**What it admits** (`--only admits`; steps for one decision, default budget):
+**What it admits** (the second table of the same probe; steps for one
+decision under the default budget, found by lowering `stepBudget` until the
+decision is denied):
 
 | Workload | Steps | Of the budget | Time | Verdict |
 |---|---:|---:|---:|---|
-| 1,000 policies `permit (principal in Group::"role<i>", …)`, a principal in 20 groups | 2,020 | 0.4% | 1.0 ms | decided |
-| 5,000 such policies, 20 groups | 10,020 | 2.0% | 2 to 4 ms | decided |
-| 5,000 policies, 100 groups | 10,100 | 2.0% | 2.5 ms | decided |
-| 10,000 policies, 50 groups | 20,050 | 4.0% | 4.9 ms | decided |
-| 20,000 policies, 25 groups | 40,025 | 8.0% | 8.7 ms | decided |
-| 2,000 policies, 250 groups | 4,250 | 0.8% | 1.3 ms | decided |
-| 10,000 policies, 1,000 groups | 21,000 | 4.2% | 5.6 ms | decided |
-| A set of 200 strings compared with the set of each of 1,000 events | 401,005 | 80% | 31 ms | decided |
-| A set of 1,000 strings, 200 events | 400,205 | 80% | 31 ms | decided |
-| A set of 300 strings, 1,000 events | 601,005 | over | 48 ms | **denied**, `step-budget` |
-| A set of 1,500 strings, 200 events | 600,205 | over | 40 ms | **denied**, `step-budget` |
+| 1,000 policies `permit (principal in Group::"role<i>", …)`, a principal in 20 groups | 2,020 | 0.4% | 0.3 to 0.5 ms | decided |
+| 5,000 such policies, 20 groups | 10,020 | 2.0% | 0.4 ms | decided |
+| 5,000 policies, 100 groups | 10,100 | 2.0% | 0.5 ms | decided |
+| 10,000 policies, 50 groups | 20,050 | 4.0% | 0.9 ms | decided |
+| 20,000 policies, 25 groups | 40,025 | 8.0% | 2.0 to 2.3 ms | decided |
+| 2,000 policies, 250 groups | 4,250 | 0.8% | 0.4 to 0.5 ms | decided |
+| 10,000 policies, 1,000 groups | 21,000 | 4.2% | 1.7 to 4.7 ms | decided |
+| A set of 200 strings compared with the set of each of 1,000 events | 401,005 | 80% | 29 to 30 ms | decided |
+| A set of 1,000 strings, 200 events | 400,205 | 80% | 29 to 30 ms | decided |
+| A set of 300 strings, 1,000 events | over 500,000 (601,005) | over | 39 to 41 ms | **denied**, `step-budget` |
+| A set of 1,500 strings, 200 events | over 500,000 (600,205) | over | 37 to 40 ms | **denied**, `step-budget` |
+| One count of distinct values over 24h on a key as long as the defaults allow (30,219 events), from the index | 151,100 | 30% | 26 to 28 ms | decided |
+| One `count_within` over 24h on that key, `incremental: false` | 241,850 | 48% | 73 to 79 ms | decided |
+
+(The times are the median of 15 decisions on one engine; the first decision
+of an engine takes 1 to 11 ms for the role-based sets. The two step counts
+in brackets are from counting the charges directly, before this table moved
+into the benchmark suite, which reaches the engine through its public
+options only.)
 
 Role-based policy sets, which the default denied before the hierarchy was
 remembered (security review G-39), take a few percent of it. A rule that
 compares a set-valued field with every event of its window costs two steps a
 member an event, and runs out where members times events passes 250,000: that
 is the budget doing what it is for, and a deployment that means to do it
-raises `stepBudget`. At `stepBudget: 1000000` both are decided (in 49 and 46
-ms), and the worst decision that does not read a long key takes 0.27 seconds
-(0.29 in the slowest run; `--only worst --step-budget 1000000`): time to the
-deny is proportional to the budget. (The long-key rows were added after that
-run and have not been measured at 1,000,000; by the same proportion they
-would take about half a second.)
+raises `stepBudget`. An aggregate that is not read off the index costs 5
+steps for each matching event of its window from the index and 8 by
+rescanning, so one such rule over a full default key takes a third to a half
+of the budget, and three or four of them on one request run out: the
+`enumerating` conditions of `engine.plan()` are the ones to count.
+
+Time to the deny grows with the budget. At `stepBudget: 1000000`, when that
+was last measured (before stored events had a fixed layout and before the
+present limits), the two set-valued rules above were decided in 49 and 46 ms,
+and the worst decision that does not read a long key took 0.27 seconds
+against 0.17 at the default.
 
 The default stays at 500,000. The largest decision in the reference corpora
 takes 252 steps rescanning and 212 incrementally
@@ -445,7 +485,15 @@ takes 252 steps rescanning and 212 incrementally
 comes within a factor of 10 of the default).
 
 The proposed target "budget exhausted: a deny within 50 ms" is **not met**:
-@@BUDGET-TARGET@@
+decisions built to exhaust the default budget are denied after 1 to 171 ms
+at the median (208 ms for the slowest single one), and the benchmark suite
+measures them again on every run (`probe-budget-worst`, `probe-step-budget`;
+[docs/performance.md](performance.md) has the current figures). A budget of
+about 150,000 steps would meet it, and would deny the set-valued rules above
+at a third of their size, one count of distinct values over a full default
+key, and one rescanned `count_within` over a day at about 19,000 events. The
+default stays at 500,000: lowering it would meet the target at the price of
+those and of the windows in the next section.
 
 ### How large a window the default budget allows
 
@@ -453,8 +501,8 @@ Measured on one key of 99,800 events (just under the default
 `historyLimit`), one permit and the rule named, steps for one decision.
 Holding that many needs `maxWindowBytes` raised: sizes are estimates of heap
 ([docs/stores.md](stores.md#what-an-event-is-counted-at)), these events count
-at about 2,400 bytes each, and at the default 64 MiB a key of them is full at
-about 27,900.
+at about 2,470 bytes each, and at the default 64 MiB a key of them is full at
+27,744.
 
 | Rule | From the index | Rescanning |
 |---|---:|---:|
@@ -489,9 +537,11 @@ So:
   conditions have such a loop.
 
 Under the default `maxWindowBytes` a key of events of this size stops at
-about 27,900, below each of those three figures (the four rules together
-take about 156,000 steps there): they are reached by a deployment that raises
-`maxWindowBytes`, which is then also raising what a rescan can cost.
+27,744, below each of those three figures: on a key of 27,700 the
+`sum_within` takes 152,443 steps rescanning, the four rules together 210,412,
+and the `partial` example 235,582 (263,317 rescanning). The figures in bold
+are reached by a deployment that raises `maxWindowBytes`, which is then also
+raising what a rescan can cost.
 
 The deny in each case is recorded and reads `policy N: evaluation step
 budget exceeded` with `code: 'step-budget'`. This applies to
@@ -756,6 +806,7 @@ section's tables, `test/incremental/measure.ts`, was folded into that suite:
 | Rule sets, and the 10,000-rule set the validator refuses under a pinned event schema | `probe-rule-limit` (the same five rule shapes over 50 actions, with the reference validator's answer beside this one's) and `rules-*` |
 | Many keys | `keys-*` |
 | Out of steps | `probe-step-budget` |
+| The worst decisions under the default options, and the workloads the default budget admits (`--only worst`, `--only admits`) | `probe-budget-worst` |
 | Postgres, one key and concurrent writers, cache on and off | `postgres-*` |
 
 ### After the second security pass
@@ -800,15 +851,17 @@ the principal is worked out once.
   over those positions: the distinct values in a window that ends at the
   newest event are the marked positions inside it), kept by the store beside
   the buckets and dropped with them. It is not built.
-- **A step that reads a stored event costs more on a long key** (up to three
-  times: see "Why a long key makes a step slower"). The budget bounds steps;
-  the time per step depends on the shape of a stored event, which is the
-  snapshot's.
+- **A step that reads a stored event costs more on a long key** (up to 1.8
+  times at the sizes the default limits allow, about 2.5 times at 140,000
+  events: see "A long key makes a step slower" under [Choosing the
+  default](#choosing-the-default)). The budget bounds steps; the time per
+  step also depends on where in memory the events lie.
 - **Without an index the default step budget denies decisions over large
   windows** (see [how large a window the default budget
   allows](#how-large-a-window-the-default-budget-allows) for the figures):
-  several typical rules rescanned together run out at about 90,000 events on
-  a key, and a `partial` loop can run out sooner. With the Postgres store
+  several typical rules rescanned together run out at about 66,000 events on
+  a key (more than the default `maxWindowBytes` holds of events of a few
+  kilobytes), and a `partial` loop can run out sooner. With the Postgres store
   that is `cache: false`; with the cache on, no key is too large to be cached
   and indexed.
 - **Out-of-band edits to event rows** are not noticed by a process that has

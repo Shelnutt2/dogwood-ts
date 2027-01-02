@@ -20,7 +20,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Engine, MemoryStore, parseTrace, type Event, type HistoryStore, type Options, type Outcome, type Value } from '../src/index.ts';
+import { decodeEvent, encodeEvent } from '../src/codec.ts';
 import { DEFAULT_MACROS } from '../src/default-macros.ts';
+import { own } from '../src/own.ts';
+import { storedEntity, storedEvent } from '../src/snapshot.ts';
+import { cloneEvent, estimateBytes } from '../src/store.ts';
 import { unvalidated } from '../src/internal/unvalidated.ts';
 import { config, events } from './incremental/generate.ts';
 import { CASES } from './reference-differential.ts';
@@ -269,6 +273,43 @@ test('the sweep finds a read that a prototype answers, and names it', async () =
   // `indexAt` is one of the names of G-30. The canary reads it the way the engine used to: off an object that does not have it.
   const s = await sweep({ order: 'built before', groups: 1, seed: 3, values: VALUES.slice(0, 1), prototypes: PROTOTYPES.slice(0, 1), canary: 'indexAt' });
   assert.deepEqual(s.differ, ['Object.prototype.indexAt = true (engines built before): the canary']);
+});
+
+// ---------------------------------------------------------------- stored events
+
+test('a stored event that has no principal, no resource and no tags reads them as absent whatever the prototypes hold, by a direct read too', () => {
+  // The one kind of engine-built object that may lack a member (the rules at the top of src/own.ts): an instance of a class made `bare`.
+  const bare = storedEvent(5, 'App', 'Read', 'request', new Map(), new Map(), new Map([['App::User::"u"', storedEntity(new Map(), [], undefined)]]), undefined, undefined);
+  const made: [string, Event][] = [
+    ['storedEvent', bare],
+    ['cloneEvent', cloneEvent(bare)],
+    ['decodeEvent', decodeEvent(encodeEvent(bare), 5)],
+    ['MemoryStore.events', (() => { const store = new MemoryStore(); store.record({ key: 'k', event: bare, retention: { historyLimit: 10, monotonicTime: true }, decide: null }); return store.events('k')[0]!; })()],
+  ];
+  const planted = { type: 'App::User', id: 'planted' }, tags = new Map<string, Value>([['planted', true]]);
+  const protos = [Object.prototype, Function.prototype] as unknown as Record<string, unknown>[];
+  for (const proto of protos) { proto['principal'] = planted; proto['resource'] = planted; proto['tags'] = tags; }
+  try {
+    assert.equal(({} as Event).principal, planted, 'the pollution is in place: an ordinary object answers with it');
+    for (const [how, ev] of made) {
+      const entity = ev.entities.get('App::User::"u"')!;
+      // Direct reads, as a caller of `events()` or a provider handed the event would make them.
+      assert.deepEqual([ev.principal, ev.resource, entity.tags], [undefined, undefined, undefined], how);
+      assert.deepEqual(['principal' in ev, 'resource' in ev, 'tags' in entity], [false, false, false], how);
+      assert.deepEqual([own(ev, 'principal'), own(ev, 'resource'), own(entity, 'tags')], [undefined, undefined, undefined], how);
+      for (const o of [ev, entity]) {
+        const proto = Object.getPrototypeOf(o) as object;
+        assert.ok(Object.getPrototypeOf(proto) === null && Object.isFrozen(proto) && !Object.hasOwn(proto, 'constructor'), `${how}: the prototype has no prototype, is frozen and names no constructor`);
+      }
+      // What is derived from it does not see the planted values either.
+      assert.equal(encodeEvent(ev), encodeEvent(bare), how);
+      assert.equal(estimateBytes(ev), estimateBytes(bare), how);
+    }
+  } finally {
+    for (const proto of protos) { delete proto['principal']; delete proto['resource']; delete proto['tags']; }
+  }
+  // And nothing can be added for such an object to inherit.
+  assert.throws(() => { (Object.getPrototypeOf(bare) as Record<string, unknown>)['principal'] = planted; }, TypeError);
 });
 
 // ---------------------------------------------------------------- names the text gives

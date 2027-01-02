@@ -224,7 +224,11 @@ rejects for it: anything that is not an event is a refusal with a reason.
   constraint had no `target` of its own, and `Object.prototype.target`
   supplied one). The rules are at the top of `src/own.ts`: an object the
   engine builds has every member of its type (`x: T | undefined`, never
-  `x?: T`), so the compiler refuses a literal that leaves one out; anything a
+  `x?: T`), so the compiler refuses a literal that leaves one out; the one
+  kind of object that may lack a member, a stored event (with or without a
+  `principal`) and its entities (with or without `tags`), is an instance of
+  a class whose prototype has no prototype and is frozen (`bare`), so the
+  member it lacks is undefined whatever `Object.prototype` holds; anything a
   caller hands in (options, events, what a store returns, provider
   implementations) is read with `own`, or copied once into an object without
   a prototype; membership is `hasOwn`, never `in`; a key that comes from a

@@ -498,8 +498,10 @@ of these in full, under the same numbers.
 - Every decision has a step budget (`stepBudget`, 500,000 by default) that
   bounds all the work it does; a decision that runs out is denied
   (`code: 'step-budget'`). The worst decisions measured under the default
-  take about a quarter of a second (0.12 to 0.29 at the median between
-  runs; 0.42 for the slowest single one, on a loaded machine).
+  options take 0.13 to 0.14 seconds at the median and 0.17 for the slowest
+  single one (0.16 to 0.17 and 0.21 with `incremental: false`), on a quiet
+  machine and on keys as long as the default limits allow; raising
+  `maxWindowBytes` or `stepBudget` raises that.
   Role-based sets are far inside it (10,000 policies
   `principal in Group::"..."` and a principal in 1,000 groups: 21,000 steps);
   a rule that compares a set-valued field with every event of its window runs
