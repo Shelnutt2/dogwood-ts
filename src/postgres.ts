@@ -20,13 +20,14 @@ import type { PlanReport } from './incremental.ts';
 import { KeyedQueue } from './keyed-queue.ts';
 import { DogwoodError } from './lexer.ts';
 import { own, ownCopy } from './own.ts';
-import { CommitOutcomeUnknownError, DEFAULT_MAX_REPLAY_AGE_SECONDS, PostgresStore, fingerprintOf, storeDefinition, type MigrateOptions, type PgPool, type PruneOptions, type PruneResult, type StoredEvent } from './postgres-store.ts';
-import type { HistoryGap } from './store.ts';
+import { CommitOutcomeUnknownError, DEFAULT_MAX_REPLAY_AGE_SECONDS, GapNotRecordedError, PostgresStore, fingerprintOf, storeDefinition, type MigrateOptions, type PendingGap, type PgPool, type PruneOptions, type PruneResult, type StoredEvent } from './postgres-store.ts';
+import { STORE_WIDE, type HistoryGap } from './store.ts';
 import type { Event } from './trace.ts';
 import type { WindowCacheOptions } from './window-cache.ts';
 
-export { CommitOutcomeUnknownError, DEFAULT_MAX_REPLAY_AGE_SECONDS, MIN_SERVER_VERSION, PostgresStore, SCHEMA_VERSION } from './postgres-store.ts';
-export type { MigrateOptions, PgClient, PgPool, PgResult, PostgresRecordRequest, PostgresRecordResult, PostgresStoreOptions, PruneOptions, PruneResult, StoredEvent } from './postgres-store.ts';
+export { CommitOutcomeUnknownError, DEFAULT_MAX_PENDING_GAPS, DEFAULT_MAX_REPLAY_AGE_SECONDS, GapNotRecordedError, MAX_PENDING_GAP_CHARS, MIN_SERVER_VERSION, PostgresStore, SCHEMA_VERSION } from './postgres-store.ts';
+export type { MigrateOptions, PendingGap, PgClient, PgPool, PgResult, PostgresRecordRequest, PostgresRecordResult, PostgresStoreOptions, PruneOptions, PruneResult, StoredEvent } from './postgres-store.ts';
+export { STORE_WIDE } from './store.ts';
 export type { WindowCacheOptions, WindowCacheStats } from './window-cache.ts';
 export { EVENT_FORMAT, decodeEvent, encodeEvent } from './codec.ts';
 export { KeyedQueue } from './keyed-queue.ts';
@@ -64,6 +65,21 @@ export interface PostgresOptions {
    * connection's own `lock_timeout` on the second.
    */
   lockTimeoutMs?: number;
+  /**
+   * Milliseconds the write of a gap waits for its key's lock in the database.
+   * A gap is the record that a history event was lost, so it is given longer
+   * than a decision. Default: ten times `lockTimeoutMs`, or the connection's
+   * own `lock_timeout` when that is not set.
+   */
+  gapLockTimeoutMs?: number;
+  /**
+   * Most partition keys whose gap this engine keeps pending: a gap that
+   * could not be written to the database yet (`pendingGaps()`). Default
+   * 10000. One that does not fit is not dropped: it becomes the pending
+   * store-wide gap, and this engine denies every key until that is written;
+   * once written, every engine does, until it is acknowledged or ages out.
+   */
+  maxPendingGaps?: number;
   /**
    * Queue calls for the same key inside this process, so that a busy key
    * holds one pooled connection here instead of one per waiting call. The
@@ -166,13 +182,14 @@ export class PostgresEngine {
   private skewTolerance: number;
   private onClockSkew: PostgresOptions['onClockSkew'];
   private planned: PlanReport;
+  private closed = false;
 
   /** Throws if the policies, schemas or store options are invalid. Touches no database. */
   constructor(options: PostgresEngineOptions, postgres: PostgresOptions) {
     // Own properties only, read once.
     if (own(options as Options, 'store') !== undefined) throw new DogwoodError('the Postgres engine has its own store; do not pass `store`');
     if (own(options as Options, 'monotonicTime') !== undefined) throw new DogwoodError('`monotonicTime` does not apply: the database stamps events and a key\'s clock never runs backwards');
-    const p = ownCopy(postgres, ['pool', 'schema', 'prefix', 'lockTimeoutMs', 'queueLocally', 'maxReplayAgeSeconds', 'clockSkewToleranceSeconds', 'onClockSkew', 'cache']);
+    const p = ownCopy(postgres, ['pool', 'schema', 'prefix', 'lockTimeoutMs', 'gapLockTimeoutMs', 'maxPendingGaps', 'queueLocally', 'maxReplayAgeSeconds', 'clockSkewToleranceSeconds', 'onClockSkew', 'cache']);
     const seconds = (v: number | undefined, fallback: number, name: string): number => {
       if (v === undefined) return fallback;
       if (typeof v !== 'number' || Number.isNaN(v) || v < 0) throw new DogwoodError(`${name} must be a non-negative number`);
@@ -194,7 +211,10 @@ export class PostgresEngine {
       indexes: [],
       summary: { conditions: plan.conditions.length, indexed: 0, partial: 0, rescan: plan.conditions.length },
     };
-    this.store = new PostgresStore({ pool: p.pool, schema: p.schema, prefix: p.prefix, lockTimeoutMs: p.lockTimeoutMs, definition: storeDefinition(this.core), ...(p.cache === undefined ? {} : { cache: p.cache }) });
+    this.store = new PostgresStore({
+      pool: p.pool, schema: p.schema, prefix: p.prefix, lockTimeoutMs: p.lockTimeoutMs, gapLockTimeoutMs: p.gapLockTimeoutMs, maxPendingGaps: p.maxPendingGaps,
+      definition: storeDefinition(this.core), ...(p.cache === undefined ? {} : { cache: p.cache }),
+    });
     this.policy = fingerprintOf(this.core.verdictOptions);
     this.queue = p.queueLocally === false ? null : new KeyedQueue({ maxPerKey: this.core.maxPendingPerKey, maxTotal: this.core.maxPending });
     this.maxWaitMs = p.lockTimeoutMs;
@@ -241,9 +261,13 @@ export class PostgresEngine {
    * A refused history-only event leaves a gap on its partition key, recorded
    * in the database in a transaction of its own (`gap` in the outcome): with
    * `onHistoryGap: 'deny'`, the default, every engine sharing the store
-   * denies decisions on that key until the gap clears. If the gap itself
-   * cannot be recorded (the database is unreachable), the outcome says so in
-   * `gapError` and nothing is denying on its account.
+   * denies decisions on that key until the gap clears. If the gap cannot be
+   * recorded now (no connection, the key's lock not had in time), the
+   * outcome says so in `gapError`, with `pending: true`: this engine keeps
+   * the gap, denies every decision on the key (`code: 'history-gap'`), and
+   * writes it first in the next transaction it gets on the key, or from its
+   * background retry, whichever comes first. Until it is written, another
+   * engine on the store does not know of it (docs/stores.md).
    *
    * Information providers, synchronous or asynchronous, are asked inside the
    * transaction, while the key's lock is held: every other decision on that
@@ -254,6 +278,7 @@ export class PostgresEngine {
    */
   async process(ev: Event, options?: ProcessOptions): Promise<PostgresOutcome> {
     const deny = (reason: string): PostgresOutcome => ({ recorded: false, reason, decision: { allowed: false, rules: [], errors: [reason] } });
+    if (this.closed) return this.refused(ev, deny('the engine is closed'));
     let a: Admission;
     try {
       // The client's timestamp takes no part in anything, including the conformance check.
@@ -274,7 +299,7 @@ export class PostgresEngine {
         ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
       });
       const r = await (this.queue ? this.queue.run(admitted.key, work, this.maxWaitMs) : work());
-      if (!r.recorded) return await this.refused(ev, admitted.reject(r.reason, r.nonconforming), gap(r.reason));
+      if (!r.recorded) return await this.refused(ev, this.whilePending(admitted.key, admitted.reject(r.reason, r.nonconforming)), gap(r.reason));
       const outcome: PostgresOutcome = { recorded: true, ts: r.ts, seq: r.seq, ...(r.decision ? { decision: r.decision } : {}), ...(r.replayed ? { replayed: true } : {}) };
       if (r.clockAheadSeconds !== undefined) {
         outcome.clockAheadSeconds = r.clockAheadSeconds;
@@ -288,15 +313,39 @@ export class PostgresEngine {
       const outcome: PostgresOutcome = admitted.reject(reason);
       if (e instanceof CommitOutcomeUnknownError) outcome.commitUnknown = true;
       if (e instanceof EngineLimitError && outcome.decision) outcome.decision.code = e.code;
-      return this.refused(ev, outcome, gap(reason));
+      return this.refused(ev, this.whilePending(admitted.key, outcome), gap(reason));
     }
+  }
+
+  /**
+   * A decision that was refused, or whose transaction failed, on a key with
+   * a pending gap: the gap is still not in the database, and the deny says
+   * that first. (A call whose transaction commits has written the pending
+   * gap before deciding, and is denied by the gap it wrote.)
+   */
+  private whilePending(key: string, outcome: PostgresOutcome): PostgresOutcome {
+    if (!outcome.decision || this.core.gapMode !== 'deny') return outcome;
+    const p = this.store.pendingGap(key);
+    if (!p) return outcome;
+    const lost = p.count === 1 ? 'a history event was refused' : `${p.count} history events were refused, the latest`;
+    const what = p.storeWide === true
+      ? `the history store has a store-wide gap that is pending, which covers this partition key: ${lost} (${p.cause}) when this engine had no room to keep another key pending`
+      : `the history of this partition key has a gap that is pending: ${lost} (${p.cause})`;
+    outcome.decision = {
+      allowed: false, rules: [], code: 'history-gap',
+      errors: [`${what}; the gap could not be recorded in the database yet (${p.error}), so this engine denies decisions on ${p.storeWide === true ? 'every key' : 'the key'} until it is, and this call could not record it either: ${outcome.reason ?? 'refused'}`],
+    };
+    return outcome;
   }
 
   /** Finish a refusal: record the gap it leaves (under `onHistoryGap: 'deny'`), and tell `onRefused`. Never rejects. */
   private async refused(given: unknown, outcome: PostgresOutcome, gap?: GapRequest): Promise<PostgresOutcome> {
     if (gap && this.core.gapMode === 'deny') {
       try { outcome.gap = await this.store.openGap(gap.key, gap.cause, this.core.retention); } catch (e) {
-        outcome.gapError = { key: gap.key, cause: gap.cause, error: messageOf(e) };
+        // Kept pending by the store (under the key, or store-wide when it had no room for another key), unless it is closed.
+        outcome.gapError = e instanceof GapNotRecordedError && e.pending
+          ? { key: e.key, cause: gap.cause, error: messageOf(e), pending: true }
+          : { key: gap.key, cause: gap.cause, error: messageOf(e) };
       }
     }
     notifyRefused(this.core.onRefused, given, outcome);
@@ -313,9 +362,36 @@ export class PostgresEngine {
     return this.store.gaps(this.core.retention, limit === undefined ? {} : { limit });
   }
 
-  /** The open gap of one partition key (`keyOf`), or null. */
+  /**
+   * The open gap that bears on one partition key (`keyOf`): its own, or else
+   * the store-wide gap (`storeWide`, key `'*'`), or null. Gaps in the
+   * database only: see `pendingGaps()`.
+   */
   async gap(key: string): Promise<HistoryGap | null> {
-    return (await this.store.gaps(this.core.retention, { key }))[0] ?? null;
+    const own = (await this.store.gaps(this.core.retention, { key }))[0];
+    if (own || key === STORE_WIDE) return own ?? null;
+    return (await this.store.gaps(this.core.retention, { key: STORE_WIDE }))[0] ?? null;
+  }
+
+  /**
+   * The gaps this engine could not write to the database yet. It denies
+   * decisions on those keys and keeps trying (the next call on the key, and a
+   * background retry); no other engine knows of them. Empty when all is well.
+   */
+  pendingGaps(): PendingGap[] {
+    return this.store.pendingGaps();
+  }
+
+  /**
+   * Stop this engine: its background retry ends, it tries once more to
+   * write every pending gap, and it resolves with the ones it still could
+   * not write. Those are lost with the process unless the caller acts on
+   * them (log them; acknowledge nothing on their keys). Afterwards every
+   * call is refused. The pool is the caller's and stays open.
+   */
+  close(): Promise<PendingGap[]> {
+    this.closed = true;
+    return this.store.close();
   }
 
   /**
@@ -323,6 +399,8 @@ export class PostgresEngine {
    * key's lock: the operator's statement that the missing facts do not
    * matter, or have been dealt with. Resolves with the gap that was cleared,
    * or null when the key had none. Rejects if the database cannot be reached.
+   * `STORE_WIDE` (`'*'`) names the store-wide gap. What this engine still has
+   * pending for the key is cleared with it.
    */
   acknowledgeGap(key: string): Promise<HistoryGap | null> {
     return this.store.acknowledgeGap(key, this.core.retention);

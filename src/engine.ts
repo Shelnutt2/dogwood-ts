@@ -21,7 +21,7 @@ import { checkDerivation } from './event-schema.ts';
 import { DEFAULT_EVENT_SCHEMA, conforms, parseEventSchema, namedFieldType, parseSchema, resolve, type ActionDecl, type EventDecl, type EventSchema, type FieldSpec, type Pin, type Schema, type Type } from './schema.ts';
 import { own, ownCopy } from './own.ts';
 import { readEvent, snapshot, valueAt, type RawEvent } from './snapshot.ts';
-import { DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, MemoryStore, partitionKey, type HistoryGap, type HistoryStore, type HistoryWindow, type PruneResult, type RecordResult, type Retention } from './store.ts';
+import { DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, MemoryStore, STORE_WIDE, partitionKey, type HistoryGap, type HistoryStore, type HistoryWindow, type PruneResult, type RecordResult, type Retention } from './store.ts';
 import { validationIsOff } from './internal/unvalidated.ts';
 import { Monitor, field, requestEnv } from './temporal.ts';
 import type { EntityData, Event } from './trace.ts';
@@ -152,10 +152,14 @@ export interface Outcome {
   gap?: HistoryGap;
   /**
    * A gap should have been opened for the refused event and could not be
-   * recorded. Nothing is denying decisions on `key` on account of it: treat
-   * this as an incident.
+   * recorded: treat this as an incident. Without `pending`, nothing is
+   * denying decisions on `key` on account of it. With `pending` (the Postgres
+   * engine), the engine that returned this keeps the gap in memory, denies
+   * decisions on `key` itself (on every key, if `key` is `'*'`: it had no
+   * room to keep another key), and writes it as soon as the database lets
+   * it; until then no other engine on the store knows of it.
    */
-  gapError?: { key: string; cause: string; error: string };
+  gapError?: { key: string; cause: string; error: string; pending?: true };
 }
 
 const OPTION_KEYS = ['policies', 'schema', 'eventSchema', 'macros', 'onPolicyError', 'monotonicTime', 'historyLimit', 'maxEventBytes', 'maxWindowBytes', 'store', 'stepBudget', 'providers',
@@ -884,7 +888,7 @@ export function gapDenial(gap: HistoryGap): Decision {
     : `until the key's clock reaches ${gap.clearsAt} or the gap is acknowledged (acknowledgeGap)`;
   const lost = gap.count === 1 ? 'a history event was refused' : `${gap.count} history events were refused, the latest`;
   const where = gap.storeWide === true
-    ? `the history store has a store-wide gap, which covers this partition key: ${lost}${when} and the store had no room to record on which key (${gap.cause}); decisions on every key the store did not hold then are denied`
+    ? `the history store has a store-wide gap, which covers this partition key: ${lost}${when} and the store had no room to record on which key (${gap.cause}); decisions on every key it covers are denied`
     : `the history of this partition key has a gap: ${lost}${when} (${gap.cause}); decisions on the key are denied`;
   return { allowed: false, rules: [], errors: [`${where} ${until}`], code: 'history-gap' };
 }
@@ -893,7 +897,10 @@ export function gapDenial(gap: HistoryGap): Decision {
 export function notifyRefused(onRefused: Options['onRefused'], given: unknown, outcome: Outcome): void {
   if (!onRefused) return;
   const lost = outcome.gapError;
-  const reason = (outcome.reason ?? 'refused') + (lost ? `; the gap this leaves on partition key ${lost.key} could NOT be recorded (${lost.error}): decisions on that key are not being denied` : '');
+  const where = lost?.key === STORE_WIDE ? 'the history store (as a store-wide gap: there was no room to keep another key pending)' : `partition key ${lost?.key}`;
+  const reason = (outcome.reason ?? 'refused') + (!lost ? ''
+    : lost.pending === true ? `; the gap this leaves on ${where} could NOT be recorded yet (${lost.error}): it is pending in this engine, which denies decisions on its account and keeps trying to record it; no other engine on the store is denying on its account until it is recorded`
+    : `; the gap this leaves on partition key ${lost.key} could NOT be recorded (${lost.error}): decisions on that key are not being denied`);
   try { onRefused(given as Event, reason, outcome); } catch { /* ignored */ }
 }
 

@@ -31,7 +31,8 @@ export interface WindowMarks {
 
 /**
  * One key's live events, oldest first from `head`, with the size of each as
- * the store counts it (bytes of its stored form), and the index over exactly
+ * the store counts it (the size recorded with its row: `estimateBytes`, an
+ * upper estimate of the heap the event holds), and the index over exactly
  * those events.
  */
 export class CachedWindow {
@@ -95,7 +96,7 @@ export class CachedWindow {
 
 /** Default for `maxEvents`: two keys at the engine's default `historyLimit`. */
 export const DEFAULT_CACHE_EVENTS = 200_000;
-/** Default for `maxBytes`: two keys at the engine's default `maxWindowBytes` (128 MiB of stored events). */
+/** Default for `maxBytes`: two keys at the engine's default `maxWindowBytes` (128 MiB of events, by their size). */
 export const DEFAULT_CACHE_BYTES = 128 * 1024 * 1024;
 /** Default for `maxKeys`. */
 export const DEFAULT_CACHE_KEYS = 5_000;
@@ -110,9 +111,10 @@ export interface WindowCacheOptions {
   maxEvents?: number;
   /**
    * Most bytes of events held, over all keys, counted as the store counts
-   * them (the stored form; the decoded events and their index take a few
-   * times that in memory, see docs/incremental.md). Default 134217728
-   * (128 MiB). Enforced like `maxEvents`.
+   * them: by the size recorded with each (`estimateBytes`, an upper estimate
+   * of the heap the decoded event holds). The index over them is not
+   * counted, see docs/incremental.md. Default 134217728 (128 MiB). Enforced
+   * like `maxEvents`.
    */
   maxBytes?: number;
   /** Most keys held. Default 5000. */

@@ -84,7 +84,7 @@ test('an idempotency key names one event of one partition key', async () => {
   assert.equal((await engine.process(pay(0, 'a', 1), { idempotencyKey: 'x'.repeat(128) })).seq, 2);
   assert.equal(await count(`${prefix}events`), 3);
   // The database enforces it as well, whatever this code does: one event per (partition key, idempotency key).
-  await assert.rejects(admin.query(`INSERT INTO public."${prefix}events" (key_id, seq, ts, event, idem) SELECT key_id, 99, 0, 'x', 'k' FROM public."${prefix}keys" WHERE key = $1`, [keyA]), /duplicate key value/);
+  await assert.rejects(admin.query(`INSERT INTO public."${prefix}events" (key_id, seq, ts, event, size, idem) SELECT key_id, 99, 0, 'x', 1, 'k' FROM public."${prefix}keys" WHERE key = $1`, [keyA]), /duplicate key value/);
 });
 
 test('after an unknown commit, the retry finds out which it was', async () => {

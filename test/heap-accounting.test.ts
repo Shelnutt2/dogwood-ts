@@ -10,7 +10,9 @@
  * The bounds: nothing is counted at less than the heap it holds, but for the
  * noise of the measurement (`UNDER`); and nothing at more than a little over
  * twice that (`OVER`: text that V8 holds at one byte a character is counted at
- * two, see snapshot.ts).
+ * two, see snapshot.ts). The same holds for an event as the Postgres store's
+ * window cache holds it, decoded from its row and counted at the size stored
+ * with the row.
  */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -24,8 +26,11 @@ const MiB = 1024 * 1024;
 
 /** The most the heap may hold over what is counted: 5%. (Measured: 0.02%.) */
 const UNDER = 1.05;
-/** The most that may be counted over what the heap holds. (Measured: 2.00 for one event, 1.55 for a store.) */
-const OVER_EVENT = 2.1, OVER_STORE = 1.75;
+/**
+ * The most that may be counted over what the heap holds. (Measured: 2.00 for one event, 1.55 for a store, and 2.25
+ * for an event decoded from its Postgres row, whose strings are flat where the boundary's copies are slices.)
+ */
+const OVER_EVENT = 2.1, OVER_STORE = 1.75, OVER_DECODED = 2.35;
 
 function measure(flags: string[], args: string[]): Promise<Record<string, unknown>[]> {
   return new Promise((done, failed) => {
@@ -53,16 +58,16 @@ for (const p of [events, stores, fills]) p.catch(() => { /* reported by the test
 
 test('G-28: an event is counted at no less than the heap its copy holds, and at no more than twice that', async () => {
   const rows = await events;
-  assert.ok(rows.length >= 50, `${rows.length} measurements`);
+  assert.ok(rows.length >= 81, `${rows.length} measurements`);
   let least = Infinity, most = 0, where = ['', ''];
   for (const r of rows) {
     const ratio = r.ratio as number, name = `${r.name as string} (${r.via as string})`;
     assert.ok(ratio >= 1 / UNDER, `${name}: counted at ${r.counted as number} bytes and the heap holds ${r.heap as number}: undercounted by a factor of ${(1 / ratio).toFixed(2)}`);
-    assert.ok(ratio <= OVER_EVENT, `${name}: counted at ${r.counted as number} bytes and the heap holds ${r.heap as number}: ${ratio.toFixed(2)} times over`);
+    assert.ok(ratio <= (r.via === 'decoded' ? OVER_DECODED : OVER_EVENT), `${name}: counted at ${r.counted as number} bytes and the heap holds ${r.heap as number}: ${ratio.toFixed(2)} times over`);
     if (ratio < least) { least = ratio; where[0] = name; }
     if (ratio > most) { most = ratio; where[1] = name; }
   }
-  console.log(`    ${rows.length} measurements of ${rows.length / 2} shapes: counted bytes over heap bytes runs from ${least.toFixed(3)} (${where[0]}) to ${most.toFixed(3)} (${where[1]})`);
+  console.log(`    ${rows.length} measurements of ${rows.length / 3} shapes (as the boundary copies them, as the store copies them, as decoded from a Postgres row): counted bytes over heap bytes runs from ${least.toFixed(3)} (${where[0]}) to ${most.toFixed(3)} (${where[1]})`);
 });
 
 test('G-28: a store counts everything it holds (events, keys, gaps, indexes) at no less than its heap', async () => {

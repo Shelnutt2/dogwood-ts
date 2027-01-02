@@ -168,10 +168,11 @@ test('events are stamped by the database; the client timestamp is ignored and ne
     assert.doesNotMatch(q.text, /1234567|1233568/);
     for (const v of q.values) assert.doesNotMatch(String(v), /1234567|1233568|NaN/);
   }
-  // The stamp statements take no time parameter at all: the key's hash and text, and the event's size.
+  // The stamp statements take no time parameter at all: the key's hash and text, the event's size, and the hash the store-wide gap is looked up by.
   for (const q of stamps) {
-    assert.equal(q.values.length, 3);
-    assert.match(String(q.values[2]), /^[1-9][0-9]{2}$/);
+    assert.equal(q.values.length, 4);
+    assert.match(String(q.values[2]), /^[1-9][0-9]{2,3}$/);
+    assert.match(String(q.values[3]), /^-?[0-9]+$/);
   }
 });
 

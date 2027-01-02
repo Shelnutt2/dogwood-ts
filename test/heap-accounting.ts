@@ -12,6 +12,7 @@
 import v8 from 'node:v8';
 import { Engine, MemoryStore, parseTraceLine, type Event, type Options, type Value } from '../src/index.ts';
 import { readEvent, snapshot } from '../src/snapshot.ts';
+import { decodeEvent, encodeEvent } from '../src/codec.ts';
 import { cloneEvent, estimateBytes } from '../src/store.ts';
 
 const collect = (globalThis as { gc?: () => void }).gc;
@@ -80,14 +81,16 @@ const EVENTS: [string, number, (i: number) => Event][] = [
 ];
 
 /** One shape, held `n` times: what it is counted at and what the heap grew by. In a function of its own, so that nothing of it outlives the call. */
-function measureEvents(name: string, n: number, make: (i: number) => Event, via: 'snapshot' | 'cloneEvent'): object {
+function measureEvents(name: string, n: number, make: (i: number) => Event, via: 'snapshot' | 'cloneEvent' | 'decoded'): object {
   const one = (i: number): [Event, number] => {
     if (via === 'snapshot') { const s = snapshot(readEvent(make(i))); return [s.event, s.bytes]; }
+    // What the Postgres store holds in its window cache: the event as decoded from its row, counted at the size stored with it.
+    if (via === 'decoded') { const s = snapshot(readEvent(make(i))); return [decodeEvent(encodeEvent(s.event), s.event.ts), s.bytes]; }
     const e = make(i);
     return [cloneEvent(e), estimateBytes(e)];
   };
   // Once first, so that what the shape compiles and caches is not measured as the events'.
-  for (let i = 0; i < 3; i++) { const [e, b] = one(i); if (estimateBytes(e) !== b) throw new Error(`${name}: estimateBytes says ${estimateBytes(e)} and the snapshot ${b}`); }
+  for (let i = 0; i < 3; i++) { const [e, b] = one(i); if (estimateBytes(e) !== b) throw new Error(`${name} (${via}): estimateBytes says ${estimateBytes(e)} and the snapshot ${b}`); }
   const before = heap();
   const hold: Event[] = new Array<Event>(n);
   let counted = 0;
@@ -96,7 +99,7 @@ function measureEvents(name: string, n: number, make: (i: number) => Event, via:
   return { name, via, n: hold.length, counted: Math.round(counted / n), heap: Math.round(used / n), ratio: counted / used };
 }
 function events(): void {
-  for (const [name, n, make] of EVENTS) for (const via of ['snapshot', 'cloneEvent'] as const) out(measureEvents(name, n, make, via));
+  for (const [name, n, make] of EVENTS) for (const via of ['snapshot', 'cloneEvent', 'decoded'] as const) out(measureEvents(name, n, make, via));
 }
 
 // ---------------------------------------------------------------- stores

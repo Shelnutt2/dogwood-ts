@@ -4,10 +4,11 @@
  * Needs DOGWOOD_PG_URL (scripts/pg-test-cluster.sh start).
  */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { after, test } from 'node:test';
-import { long, type Event, type HistoryGap, type Outcome, type Value } from '../../src/index.ts';
+import { Engine, MemoryStore, estimateBytes, long, type Event, type HistoryGap, type Outcome, type Value } from '../../src/index.ts';
 import { encodeEvent, type ClockSkew, type PostgresOutcome } from '../../src/postgres.ts';
-import { approved, base, pay, pinned, schema, threshold } from '../store-fixtures.ts';
+import { approved, base, pay, pinned, rng, schema, threshold, unpinned } from '../store-fixtures.ts';
 import { attach, cleanup, fresh, newPool, sleep, wrapPool } from './helpers.ts';
 
 after(cleanup);
@@ -117,13 +118,15 @@ test('G-06: a stored allow is replayed only under the same policies, while it is
 // ---------------------------------------------------------------- G-08
 
 test('G-08: an event and a key\'s window are bounded in bytes, and the bound on what a decision loads is enforced in the database', async () => {
-  const size = encodeEvent(pay(0, 'a', 1)).length;
-  const { engine, prefix, hooks } = await fresh({ ...options, maxEventBytes: 2000, maxWindowBytes: 10 * size + 5, onHistoryGap: 'report' });
+  // Sizes are the engine's estimate of the heap an event holds, as in the in-memory store: not the length of the stored text.
+  const size = estimateBytes(pay(0, 'a', 1));
+  assert.notEqual(size, encodeEvent(pay(0, 'a', 1)).length);
+  const { engine, prefix, hooks } = await fresh({ ...options, maxEventBytes: size + 2000, maxWindowBytes: 10 * size + 5, onHistoryGap: 'report' });
   let now = 1000;
   hooks.now = () => now;
   const big = await engine.process(pay(0, 'a', 1, 'x'.repeat(2000)));
   assert.deepEqual([big.recorded, big.decision!.allowed], [false, false]);
-  assert.match(big.reason!, /the event is larger than maxEventBytes \(\d+ bytes encoded; the limit is 2000\)/);
+  assert.equal(big.reason, `the event is larger than maxEventBytes (about ${estimateBytes(pay(0, 'a', 1, 'x'.repeat(2000)))} bytes; the limit is ${size + 2000})`);
   for (let i = 0; i < 10; i++) assert.deepEqual((await engine.process(pay(0, 'a', 1))).decision, ALLOW);
   assert.deepEqual(await rows(`SELECT live::text, bytes::text FROM public."${prefix}keys"`), [{ live: '10', bytes: String(10 * size) }]);
   const full = await engine.process(pay(0, 'a', 1));
@@ -146,7 +149,7 @@ test('G-08: an event and a key\'s window are bounded in bytes, and the bound on 
   await admin.query(`UPDATE public."${prefix}keys" SET bytes = 0, live = 0 WHERE key = $1`, [keyOf('c')]);
   const returned: number[] = [];
   const spied = wrapPool(newPool(1), (text, _values, run) => (/OVER \(ORDER BY seq\)/.test(text) ? run().then((r) => { returned.push(r.rows.length, r.rows.filter((x) => x['event'] === null).length); return r; }) : undefined));
-  const small = attach({ ...options, maxEventBytes: 2000, maxWindowBytes: 4 * size + 5, onHistoryGap: 'report' }, prefix, { now: () => now }, { pool: spied.pool });
+  const small = attach({ ...options, maxEventBytes: size + 2000, maxWindowBytes: 4 * size + 5, onHistoryGap: 'report' }, prefix, { now: () => now }, { pool: spied.pool });
   const refused = await small.process(pay(0, 'c', 1));
   assert.deepEqual([refused.recorded, refused.decision!.allowed], [false, false]);
   assert.match(refused.reason!, /history is full: the key's events take more than maxWindowBytes/);
@@ -372,27 +375,208 @@ test('G-04: without max_horizon a gap stays until it is acknowledged; \'report\'
   assert.deepEqual(await engine.gaps(), []);
 });
 
-test('G-04: when the gap itself cannot be recorded, the outcome and onRefused say so', async () => {
-  const inner = newPool(2);
-  let down = false;
-  const pool = { connect: () => (down ? Promise.reject(Object.assign(Object.create(null), { code: 'ECONNREFUSED' })) : inner.connect()) };
+// ---------------------------------------------------------------- G-27: a gap that cannot be written is not lost
+
+/** A pool that can be switched off: while `down`, no connection is to be had. */
+function switchable(max = 4) {
+  const inner = newPool(max);
+  const state = { down: false };
+  const pool = { connect: () => (state.down ? Promise.reject(Object.assign(new Error('the database is unreachable'), { code: 'ECONNREFUSED' })) : inner.connect()) };
+  return { pool, state };
+}
+const until = async (what: () => Promise<boolean>, ms = 5000): Promise<boolean> => {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(25)) if (await what()) return true;
+  return false;
+};
+
+test('G-27: a gap that cannot be written stays pending in the engine, which denies the key and writes the gap first in its next transaction', async () => {
+  const { pool, state } = switchable();
   const told: string[] = [];
-  const { engine } = await fresh({ ...options, onRefused: (_, reason) => { told.push(reason); } }, { pool });
-  down = true;
-  // The database is unreachable: the event is lost and so is the record of losing it. A thrown value that cannot even be
-  // printed is still a refusal with a reason (G-24: the promise does not reject).
-  const lost = await engine.process(approved(0, 'a'));
-  assert.equal(lost.recorded, false);
-  assert.deepEqual(lost.gap, undefined);
-  assert.deepEqual(lost.gapError, { key: keyOf('a'), cause: lost.reason, error: lost.reason });
-  assert.equal(typeof lost.reason, 'string');
-  assert.match(told[0]!, /the gap this leaves on partition key \[\{"entity":\["Ops::Agent","a"\]\}\] could NOT be recorded .* decisions on that key are not being denied/);
-  const request = await engine.process(pay(0, 'a', 1));
-  assert.deepEqual([request.recorded, request.decision!.allowed, request.gap, request.gapError], [false, false, undefined, undefined]);
-  down = false;
-  // This is the residual, report-only case: nothing is denying the key on account of the lost event.
+  const { engine, prefix } = await fresh({ ...options, onRefused: (_, reason) => { told.push(reason); } }, { pool });
+  const other = attach(options, prefix);
   assert.deepEqual((await engine.process(pay(0, 'a', 1))).decision, ALLOW);
-  assert.deepEqual(await engine.gaps(), []);
+  state.down = true;
+  // The database is unreachable: the response is lost, and so is the write of the gap it leaves. The outcome says so,
+  // and says the gap is pending.
+  const lost = await engine.process(approved(0, 'a'));
+  assert.deepEqual(lost, { recorded: false, reason: 'the database is unreachable', gapError: { key: keyOf('a'), cause: 'the database is unreachable', error: 'the database is unreachable', pending: true } });
+  assert.match(told[0]!, /^the database is unreachable; the gap this leaves on partition key \[\{"entity":\["Ops::Agent","a"\]\}\] could NOT be recorded yet \(the database is unreachable\): it is pending in this engine, which denies decisions on its account and keeps trying to record it; no other engine on the store is denying on its account until it is recorded$/);
+  assert.deepEqual(engine.pendingGaps(), [{ key: keyOf('a'), cause: 'the database is unreachable', count: 1, error: 'the database is unreachable' }]);
+  // While it is pending, this engine denies the key and names the gap; another key is denied for the outage alone.
+  const during = await engine.process(pay(0, 'a', 1));
+  assert.deepEqual([during.recorded, during.decision!.allowed, during.decision!.code, during.gap, during.gapError], [false, false, 'history-gap', undefined, undefined]);
+  assert.equal(during.decision!.errors[0], 'the history of this partition key has a gap that is pending: a history event was refused (the database is unreachable); the gap could not be recorded in the database yet (the database is unreachable), '
+    + 'so this engine denies decisions on the key until it is, and this call could not record it either: the database is unreachable');
+  const elsewhere = await engine.process(pay(0, 'b', 1));
+  assert.deepEqual([elsewhere.decision!.allowed, elsewhere.decision!.code], [false, undefined]);
+  // A second lost event on the key is counted with the first.
+  assert.equal((await engine.process(approved(0, 'a'))).gapError!.pending, true);
+  assert.equal(engine.pendingGaps()[0]!.count, 2);
+  // THE RESIDUAL, stated in docs/stores.md: an engine that did not see the event lost does not know of the gap until it is written.
+  assert.deepEqual((await other.process(pay(0, 'a', 1))).decision, ALLOW);
+  assert.deepEqual(await other.gaps(), []);
+
+  // The database is back. The next call this engine gets on the key writes the gap in its own transaction,
+  // under the key's lock, before it decides: so it is denied by the gap it wrote, and the gap is committed with it.
+  state.down = false;
+  const next = await engine.process(pay(0, 'a', 1));
+  assert.deepEqual([next.recorded, next.decision!.allowed, next.decision!.code], [true, false, 'history-gap']);
+  assert.match(next.decision!.errors[0]!, /^the history of this partition key has a gap: 2 history events were refused, the latest at \d+ \(the database is unreachable\)/);
+  assert.deepEqual(engine.pendingGaps(), []);
+  const gap = await other.gap(keyOf('a'));
+  assert.deepEqual([gap!.key, gap!.cause, gap!.count], [keyOf('a'), 'the database is unreachable', 2]);
+  // And now every engine denies.
+  assert.equal((await other.process(pay(0, 'a', 1))).decision!.code, 'history-gap');
+  assert.deepEqual((await engine.process(pay(0, 'b', 1))).decision, ALLOW);
+  assert.deepEqual(await other.acknowledgeGap(keyOf('a')), gap);
+  assert.deepEqual((await engine.process(pay(0, 'a', 1))).decision, ALLOW);
+});
+
+test('G-27: the background retry writes a pending gap without waiting for traffic on the key; acknowledging writes and clears what is pending', async () => {
+  const { pool, state } = switchable();
+  const { engine, prefix } = await fresh(options, { pool });
+  const other = attach(options, prefix);
+  state.down = true;
+  assert.equal((await engine.process(approved(0, 'a'))).gapError!.pending, true);
+  assert.equal((await engine.process(approved(0, 'b'))).gapError!.pending, true);
+  assert.deepEqual(engine.pendingGaps().map((g) => [g.key, g.count]), [[keyOf('a'), 1], [keyOf('b'), 1]]);
+  state.down = false;
+  // Nothing is sent on either key. The gaps arrive by themselves.
+  assert.equal(await until(async () => (await other.gaps()).length === 2), true, 'both gaps were written by the retry');
+  assert.equal(await until(async () => engine.pendingGaps().length === 0), true);
+  assert.deepEqual((await other.gaps()).map((g) => [g.key, g.count]), [[keyOf('a'), 1], [keyOf('b'), 1]]);
+  for (const who of ['a', 'b']) assert.equal((await other.process(pay(0, who, 1))).decision!.code, 'history-gap');
+
+  // Acknowledging on the engine that holds a pending gap clears that too: it is written and cleared in one transaction.
+  state.down = true;
+  assert.equal((await engine.process(approved(0, 'c'))).gapError!.pending, true);
+  state.down = false;
+  const cleared = await engine.acknowledgeGap(keyOf('c'));
+  assert.deepEqual([cleared!.key, cleared!.count], [keyOf('c'), 1]);
+  assert.deepEqual(engine.pendingGaps(), []);
+  assert.deepEqual((await engine.process(pay(0, 'c', 1))).decision, ALLOW);
+});
+
+test('G-27: a response that arrives while its key is busy waits longer for the gap than a decision waits for the key', async () => {
+  // The reviewer's case A: lockTimeoutMs = 200, and a decision holds the key for longer than that.
+  for (const gapLockTimeoutMs of [undefined, 300]) {
+    const { engine, prefix, hooks } = await fresh(options, { lockTimeoutMs: 200, ...(gapLockTimeoutMs === undefined ? {} : { gapLockTimeoutMs }) });
+    const other = attach(options, prefix);
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    let first = true;
+    // Held after the key's row was read, as a decision is while it waits for a provider.
+    hooks.at = async (p) => { if (p === 'stamped' && first) { first = false; await held; } };
+    const busy = engine.process(pay(0, 'a', 1, 'inv1'));
+    await sleep(100);
+    const response = engine.process(approved(0, 'a'));
+    // The slow decision takes 700 ms: longer than `lockTimeoutMs`, shorter than ten times that.
+    setTimeout(release, 700);
+    const lost = await response;
+    assert.deepEqual([lost.recorded, lost.reason], [false, 'gave up after waiting 200 ms for earlier calls on the same key']);
+    if (gapLockTimeoutMs === undefined) {
+      // The gap waited for the key (up to ten times `lockTimeoutMs`) and is recorded: nothing was ever pending but the write.
+      assert.deepEqual([lost.gap!.key, lost.gap!.count, lost.gapError], [keyOf('a'), 1, undefined]);
+    } else {
+      // With 300 ms for the gap it could not be written either: pending, and said so.
+      assert.deepEqual([lost.gap, lost.gapError!.pending, lost.gapError!.key], [undefined, true, keyOf('a')]);
+      assert.match(lost.gapError!.error, /lock timeout/);
+      assert.equal(engine.pendingGaps().length, 1);
+    }
+    // The decision that was already being made when the response arrived is not affected: it came first.
+    assert.deepEqual((await busy).decision, ALLOW);
+    // The next one is denied, by this engine at once and by every engine once the gap is in the database.
+    const next = await engine.process(pay(0, 'a', 1, 'inv1'));
+    assert.deepEqual([next.recorded, next.decision!.allowed, next.decision!.code], [true, false, 'history-gap']);
+    assert.deepEqual(engine.pendingGaps(), []);
+    assert.equal((await other.process(pay(0, 'a', 1, 'inv1'))).decision!.code, 'history-gap');
+    assert.equal((await other.gap(keyOf('a')))!.count, 1);
+  }
+});
+
+test('G-27: close() stops the retry, tries once more, and reports the gaps that are still pending', async () => {
+  const { pool, state } = switchable();
+  const { engine, prefix } = await fresh(options, { pool });
+  const other = attach(options, prefix);
+  state.down = true;
+  await engine.process(approved(0, 'a'));
+  await engine.process(approved(0, 'a'));
+  await engine.process(approved(0, 'b'));
+  // Still unreachable when the engine is closed: the caller is told exactly what is about to be forgotten.
+  assert.deepEqual(await engine.close(), [
+    { key: keyOf('a'), cause: 'the database is unreachable', count: 2, error: 'the database is unreachable' },
+    { key: keyOf('b'), cause: 'the database is unreachable', count: 1, error: 'the database is unreachable' },
+  ]);
+  // A closed engine records and decides nothing, and starts no retry.
+  state.down = false;
+  const after = await engine.process(pay(0, 'a', 1));
+  assert.deepEqual(after, { recorded: false, reason: 'the engine is closed', decision: { allowed: false, rules: [], errors: ['the engine is closed'] } });
+  await sleep(500);
+  assert.deepEqual(await other.gaps(), []);
+  // Closed while the database can be reached, the last attempt writes them, and nothing is reported.
+  const second = attach(options, prefix, {}, { pool });
+  state.down = true;
+  await second.process(approved(0, 'c'));
+  state.down = false;
+  assert.deepEqual(await second.close(), []);
+  assert.deepEqual((await other.gaps()).map((g) => [g.key, g.count]), [[keyOf('c'), 1]]);
+  // An engine with nothing pending closes with nothing to say.
+  assert.deepEqual(await other.close(), []);
+});
+
+test('G-27, G-32: pending gaps are bounded; the one there is no room for becomes the store-wide gap, which denies every key on every engine', async () => {
+  const { pool, state } = switchable();
+  const { engine, prefix, hooks } = await fresh(options, { pool, maxPendingGaps: 2 });
+  let now = 5000;
+  hooks.now = () => now;
+  const other = attach(options, prefix, { now: () => now });
+  // A key whose clock is ahead of the database clock from here on.
+  assert.deepEqual((await engine.process(pay(0, 'ahead', 1))).decision, ALLOW);
+  now = 1000;
+  state.down = true;
+  for (const who of ['a', 'b']) assert.equal((await engine.process(approved(0, who))).gapError!.key, keyOf(who));
+  // No room for a third key. The loss is not dropped: it is kept as the pending store-wide gap, and the outcome says so.
+  const third = await engine.process(approved(0, 'c'));
+  assert.deepEqual(third.gapError, { key: '*', cause: 'the database is unreachable', error: 'the database is unreachable', pending: true });
+  await engine.process(approved(0, 'd'));
+  assert.deepEqual(engine.pendingGaps().map((g) => [g.key, g.count, g.storeWide]), [[keyOf('a'), 1, undefined], [keyOf('b'), 1, undefined], ['*', 2, true]]);
+  const denied = await engine.process(pay(0, 'z', 1));
+  assert.equal(denied.decision!.code, 'history-gap');
+  assert.match(denied.decision!.errors[0]!, /^the history store has a store-wide gap that is pending, which covers this partition key: 2 history events were refused, the latest \(the database is unreachable\) when this engine had no room to keep another key pending; .* so this engine denies decisions on every key until it is/);
+
+  // The database is back: the next call on any key writes the store-wide gap first, and is denied by it.
+  state.down = false;
+  const first = await engine.process(pay(0, 'z', 1));
+  assert.deepEqual([first.recorded, first.decision!.code], [true, 'history-gap']);
+  assert.match(first.decision!.errors[0]!, /^the history store has a store-wide gap, which covers this partition key: 2 history events were refused, the latest at 5000 and the store had no room to record on which key \(the database is unreachable\); decisions on every key it covers are denied until the key's clock reaches 12201 or the gap is acknowledged \(acknowledgeGap\)$/);
+  // It is dated at the latest clock of any key, not at the database clock: the lost events may have been that key's.
+  const wide = { key: '*', cause: 'the database is unreachable', at: 5000, clearsAt: 12201, count: 2, storeWide: true };
+  assert.deepEqual(await other.gap(keyOf('never seen')), wide);
+  assert.deepEqual(await other.gap('*'), wide);
+  // Every engine on the store denies every key.
+  assert.equal((await other.process(pay(0, 'y', 1))).decision!.code, 'history-gap');
+  assert.equal(await until(async () => engine.pendingGaps().length === 0), true, 'the two keys that were kept have their own gaps by now');
+  assert.deepEqual((await other.gaps()).map((g) => [g.key, g.count]).sort(), [['*', 2], [keyOf('a'), 1], [keyOf('b'), 1]].sort());
+  // A replay of an allow made before it is not repeated while it is open.
+  // It clears like any gap: when it is acknowledged,
+  assert.deepEqual(await other.acknowledgeGap('*'), wide);
+  assert.equal(await other.acknowledgeGap('*'), null);
+  assert.deepEqual((await other.process(pay(0, 'y', 1))).decision, ALLOW);
+  assert.equal((await other.process(pay(0, 'a', 1))).decision!.code, 'history-gap', 'a key with a gap of its own still has it');
+  // or when every key's clock is more than the horizon past it: `prune` then removes it and its row.
+  state.down = true;
+  for (const who of ['e', 'f', 'g']) await engine.process(approved(0, who));
+  state.down = false;
+  assert.equal(await until(async () => (await other.gap('*')) !== null), true);
+  now = 5000 + 7200;
+  assert.equal((await other.process(pay(0, 'y', 1))).decision!.code, 'history-gap');
+  now = 5000 + 7201;
+  assert.deepEqual((await other.process(pay(0, 'y', 1))).decision, ALLOW);
+  assert.equal(await other.gap('*'), null);
+  await other.prune({ dropEmptyKeys: true });
+  assert.deepEqual(await rows(`SELECT key FROM public."${prefix}keys" WHERE key = '*'`), []);
+  // The name is not a partition key.
+  await assert.rejects(other.store.record({ key: '*', event: pay(0, 'a', 1), retention: { historyLimit: 10, monotonicTime: true }, decide: null }), /'\*' is not a partition key/);
 });
 
 // ---------------------------------------------------------------- G-24, G-25: what process() promises
@@ -427,4 +611,127 @@ test('G-24: process does not reject, whatever is thrown at it, and a confirmed c
   mode = 'ok';
   // Not an event at all: a refusal, not a TypeError.
   for (const bad of [null, undefined, 'event']) assert.equal((await engine.process(bad as unknown as Event)).recorded, false);
+});
+
+// ---------------------------------------------------------------- G-31: both stores count an event the same way
+
+test('G-31: the Postgres store refuses what the in-memory store refuses: the same sizes, the same limits, the same reasons', async (t) => {
+  const size = estimateBytes(pay(0, 'a', 1, 'inv'));
+  const limits = { maxEventBytes: size + 8000, maxWindowBytes: 12 * size };
+  const { engine, prefix, hooks } = await fresh({ ...options, ...limits, onHistoryGap: 'report' });
+  const held = new MemoryStore();
+  const memory = new Engine({ ...options, ...limits, onHistoryGap: 'report', store: held });
+  let now = 0;
+  hooks.now = () => now;
+  const pick = rng(31).int;
+  // Invoices of a length that puts the event just under, at, or just over `maxEventBytes`; in characters that
+  // take one byte of stored text each, or six. The size is the same either way: it is not the stored text's.
+  const fills = ['x', 'é', '\u0000', '\u{1F600}'];
+  const seen = { recorded: 0, tooBig: 0, full: 0 };
+  let widest = 0;
+  for (let i = 0; i < 400; i++) {
+    now += pick(400);
+    const who = `p${pick(4)}`;
+    const fill = fills[pick(fills.length)]!;
+    const chars = pick(10) < 3 ? 1980 + pick(40) : pick(1200);
+    const invoice = fill.repeat(Math.ceil(chars / fill.length)).slice(0, chars);
+    const ev = pick(5) === 0 ? approved(now, who, invoice) : pay(now, who, 1, invoice);
+    const want = memory.process(ev);
+    const have = await engine.process(ev);
+    assert.deepEqual({ recorded: have.recorded, reason: have.reason, decision: have.decision }, { recorded: want.recorded, reason: want.reason, decision: want.decision }, `event ${i}: ${ev.kind} by ${who}, ${chars} × ${JSON.stringify(fill)}`);
+    if (have.recorded) seen.recorded++;
+    else if (/larger than maxEventBytes/.test(have.reason!)) seen.tooBig++;
+    else if (/history is full: the key's events would take more than maxWindowBytes/.test(have.reason!)) seen.full++;
+    else assert.fail(have.reason);
+    if (have.recorded) widest = Math.max(widest, encodeEvent(ev).length / estimateBytes(ev));
+  }
+  // Each limit was met from both sides, or this compared nothing.
+  assert.ok(seen.recorded > 50 && seen.tooBig > 20 && seen.full > 20, JSON.stringify(seen));
+  // What the database holds for each key is what the in-memory store holds, event for event and byte for byte.
+  for (let i = 0; i < 4; i++) {
+    const key = keyOf(`p${i}`);
+    const inMemory = held.events(key);
+    const stored = await rows(`SELECT e.size::text AS size, e.event FROM public."${prefix}events" e JOIN public."${prefix}keys" k USING (key_id) WHERE k.key = $1 ORDER BY e.seq`, [key]);
+    assert.deepEqual(stored.map((r) => Number(r['size'])), inMemory.map((ev) => estimateBytes(ev)), key);
+    assert.deepEqual(stored.map((r) => r['event']), inMemory.map((ev) => encodeEvent(ev)), key);
+    assert.deepEqual(await rows(`SELECT live::text AS live, bytes::text AS bytes FROM public."${prefix}keys" WHERE key = $1`, [key]), [{ live: String(inMemory.length), bytes: String(inMemory.reduce((n, ev) => n + estimateBytes(ev), 0)) }]);
+  }
+  // The stored text is a different quantity; for these events it is never more than three times the size.
+  assert.ok(widest > 1 && widest <= 3, `stored text / size was at most ${widest}`);
+  t.diagnostic(`400 generated events through both stores: ${seen.recorded} recorded, ${seen.tooBig} over maxEventBytes, ${seen.full} on a full key, each alike in both; stored text is at most ${widest.toFixed(2)} times the size`);
+});
+
+test('G-31: a store made before events carried their size fails closed on first use, and cannot be migrated', async () => {
+  const { engine, prefix } = await fresh(options);
+  assert.deepEqual((await engine.process(pay(0, 'a', 1))).decision, ALLOW);
+  // An earlier development build: the same schema version, no `size`, and the fingerprint of a definition without `layout`.
+  const old = JSON.parse(engine.store.definition) as Record<string, unknown>;
+  assert.equal(old['layout'], 2);
+  delete old['layout'];
+  await admin.query(`ALTER TABLE public."${prefix}events" DROP COLUMN size`);
+  await admin.query(`UPDATE public."${prefix}meta" SET fingerprint = $1, definition = $2`, [createHash('sha256').update(JSON.stringify(old), 'utf8').digest('hex'), JSON.stringify(old)]);
+  assert.deepEqual(await rows(`SELECT schema_version::text AS v FROM public."${prefix}meta"`), [{ v: '1' }]);
+  // First use, by an engine that never heard of the change: every event is refused, every request denied, nothing is written.
+  const again = attach(options, prefix);
+  const refusal = /was written under a different event schema or partition definition, or by an earlier build of dogwood-ts; refusing to use it/;
+  const denied = await again.process(pay(0, 'a', 1));
+  assert.deepEqual([denied.recorded, denied.decision!.allowed], [false, false]);
+  assert.match(denied.reason!, refusal);
+  const lost = await again.process(approved(0, 'a'));
+  assert.equal(lost.recorded, false);
+  assert.match(lost.gapError!.error, refusal);
+  await assert.rejects(again.gaps(), refusal);
+  await assert.rejects(again.prune(), refusal);
+  assert.equal(await count(`${prefix}events`), 1);
+  // And there is no way to adopt it, whatever the caller allows.
+  const cannot = /was made by an earlier development build of dogwood-ts \(its events have no size\); it cannot be upgraded: use another schema or prefix, or drop its tables/;
+  await assert.rejects(again.migrate(), cannot);
+  await assert.rejects(again.migrate({ allowDefinitionChange: true }), cannot);
+  // Even with the fingerprint of today's definition on it, nothing is recorded: the database refuses the row.
+  await admin.query(`UPDATE public."${prefix}meta" SET fingerprint = $1`, [engine.store.fingerprint]);
+  const forced = await attach(options, prefix).process(pay(0, 'a', 1));
+  assert.deepEqual([forced.recorded, forced.decision!.allowed], [false, false]);
+  assert.match(forced.reason!, /column "size" does not exist/);
+  assert.equal(await count(`${prefix}events`), 1);
+  await again.close();
+});
+
+// ---------------------------------------------------------------- G-32: gaps in the Postgres store
+
+test('G-32: with no partition pins every refused history event opens the gap on the one key, in Postgres as in memory; a reason is cut to the same length', async () => {
+  const unpinnedOptions = { ...base, eventSchema: unpinned(), policies: threshold(100) };
+  class Shaped { ts = 5; kind = 'response'; }
+  const shapes: [string, () => unknown][] = [
+    ['a logged field of the wrong type', () => malformed('a')],
+    ['an action the schema does not declare', () => ({ ...approved(0, 'a'), action: 'Nope' })],
+    ['a kind the event schema does not declare', () => ({ ...approved(0, 'a'), kind: 'mystery' })],
+    ['a class instance', () => new Shaped()],
+    ['not an object at all', () => 'event'],
+  ];
+  for (const [name, make] of shapes) {
+    const { engine, prefix } = await fresh(unpinnedOptions);
+    const memory = new Engine(unpinnedOptions);
+    const other = attach(unpinnedOptions, prefix);
+    assert.deepEqual((await engine.process(pay(0, 'a', 1))).decision, ALLOW, name);
+    const want = memory.process(make() as Event);
+    const have = await engine.process(make() as Event);
+    assert.deepEqual([have.recorded, have.reason, have.gap!.key, have.gap!.cause, have.gap!.count, have.gapError], [false, want.reason, '[]', want.gap!.cause, 1, undefined], name);
+    assert.equal(want.gap!.key, '[]', name);
+    // Everyone's history is that key, on every engine.
+    for (const who of ['a', 'z']) assert.equal((await other.process(pay(0, who, 1))).decision!.code, 'history-gap', `${name}: ${who}`);
+    assert.equal((await other.acknowledgeGap('[]'))!.count, 1, name);
+    assert.deepEqual((await engine.process(pay(0, 'a', 1))).decision, ALLOW, name);
+  }
+  // A refused decision event opens none, here as in memory.
+  const { engine } = await fresh(unpinnedOptions);
+  const bad = pay(0, 'a', 1);
+  bad.logged.set('requestId', long(7n));
+  const o = await engine.process(bad);
+  assert.deepEqual([o.recorded, o.decision!.allowed, o.gap, o.gapError], [false, false, undefined, undefined]);
+  assert.deepEqual(await engine.gaps(), []);
+  // The reason a gap keeps is bounded, and bounded alike in both stores.
+  const long1 = 'y'.repeat(1000);
+  const stored = await engine.store.openGap('[]', long1, {});
+  assert.equal(stored.cause, `${'y'.repeat(200)}...`);
+  assert.equal(new MemoryStore().openGap('[]', long1, 5, { historyLimit: 10, monotonicTime: true }).cause, stored.cause);
 });
