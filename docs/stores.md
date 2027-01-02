@@ -431,7 +431,7 @@ counted at 1.4 times its heap. Over 19 shapes of store (many keys, indexes,
 gaps, eviction) a store's count runs from 1.00 to 1.53 times its heap on
 Node 22.19 (to 1.57 on 24.24 and 1.67 on 26.15, whose V8 holds the same
 store in less; on 26.15 one store, the one that evicts under `max_horizon`,
-measured 1.96 in two runs of nine and 1.40 in the rest). No shape is counted
+measures either 1.40 or 1.95, from one run to the next). No shape is counted
 at less than it holds, on any of the three. `test/heap-accounting.test.ts`
 makes those measurements on every run and fails if any shape is counted at
 less than its heap (beyond 5% for the noise of measuring) or at more than
