@@ -4,10 +4,11 @@
  * clarity and fidelity first.
  */
 import type { Cond, Term, Binder } from './ast.ts';
-import { Budget } from './budget.ts';
+import { Budget, ROW_STEPS } from './budget.ts';
 import { DogwoodError } from './lexer.ts';
 import type { Event } from './trace.ts';
 import { equals, long, uid, valueKey, type Value } from './values.ts';
+import { hasOwn, own } from './own.ts';
 
 export { valueKey };
 
@@ -30,7 +31,7 @@ export function requestEnv(ev: Event): Env {
   };
   for (const [k, v] of ev.context) seed(contextKey([k]), v);
   for (const root of ['principal', 'resource'] as const) {
-    const e = ev[root];
+    const e = own(ev, root);
     if (!e) continue;
     env.set(scopeKey(root, []), { k: 'entity', type: e.type, id: e.id });
     for (const [k, v] of ev.entities.get(uid(e))?.attrs ?? []) seed(scopeKey(root, [k]), v);
@@ -234,7 +235,12 @@ export class Monitor {
     this.tick();
     const witness = () => (this.holds(i, env, c) ? [new Map()] : []);
     switch (c.c) {
-      case 'pred': { const b = this.match(i, env, c); return b ? [b] : []; }
+      case 'pred': {
+        const b = this.match(i, env, c);
+        if (!b) return [];
+        this.budget.charge(ROW_STEPS);
+        return [b];
+      }
       case 'and': {
         const out: Row[] = [];
         for (const l of this.rows(i, env, c.l)) {
@@ -286,7 +292,7 @@ export class Monitor {
 }
 
 function seconds(w: { seconds: number } | { param: string }): number {
-  if ('param' in w) throw new DogwoodError('unexpanded window parameter');
+  if (hasOwn(w, 'param')) throw new DogwoodError('unexpanded window parameter');
   return w.seconds;
 }
 

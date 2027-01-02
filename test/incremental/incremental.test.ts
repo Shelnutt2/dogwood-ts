@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Engine, MemoryStore, parseTraceLine, type Event, type HistoryStore, type Options, type Outcome, type RecordRequest, type RecordResult, type Value } from '../../src/index.ts';
 import { Indexer, KeyIndex, bucketKey, keyable, type IndexSpec } from '../../src/history-index.ts';
+import { assertsIncremental, unsafeAssertIncremental } from '../../src/internal/assert-incremental.ts';
 import { unvalidated } from '../../src/internal/unvalidated.ts';
 import { PolicyIndex } from '../../src/policy-index.ts';
 import { equals } from '../../src/values.ts';
@@ -20,7 +21,7 @@ import { generated } from './generate.ts';
 test('the plan report: the common shapes are indexed, and how', () => {
   const plan = new Engine(base).plan();
   assert.equal(plan.incremental, true);
-  assert.deepEqual(plan.summary, { conditions: 5, indexed: 5, partial: 0, rescan: 0 });
+  assert.deepEqual(plan.summary, { conditions: 5, indexed: 5, enumerating: 0, partial: 0, rescan: 0 });
   const access = plan.conditions.map((c) => c.operators.map((o) => `${o.op}:${o.access}`).join(' '));
   assert.deepEqual(access, [
     'formerly:seek',          // "approved within the hour": the bucket of approvals of this invoice
@@ -40,7 +41,7 @@ test('the plan report: the common shapes are indexed, and how', () => {
   assert.deepEqual(plan.policies, { total: 5, byAction: 5, anyAction: 0 });
 
   const off = new Engine({ ...base, incremental: false }).plan();
-  assert.deepEqual([off.incremental, off.summary, off.indexes], [false, { conditions: 5, indexed: 0, partial: 0, rescan: 5 }, []]);
+  assert.deepEqual([off.incremental, off.summary, off.indexes], [false, { conditions: 5, indexed: 0, enumerating: 0, partial: 0, rescan: 5 }, []]);
   assert.ok(off.conditions.every((c) => c.mode === 'rescan' && /incremental/.test(c.reason)));
 
   // A loop with nothing to look up walks its window, and the report says which and why.
@@ -93,7 +94,7 @@ forbid (principal, action == ${A('Use')}, resource) when temporal { formerly wit
     const options: Options = { schema: cedar, eventSchema, policies };
     const indexed = load(options), rescan = load({ ...options, incremental: false });
     const plan = indexed.plan();
-    assert.deepEqual(plan.summary, { conditions: policies === loose ? 2 : 1, indexed: policies === loose ? 2 : 1, partial: 0, rescan: 0 });
+    assert.deepEqual(plan.summary, { conditions: policies === loose ? 2 : 1, indexed: policies === loose ? 2 : 1, enumerating: 0, partial: 0, rescan: 0 });
     assert.deepEqual(plan.indexes.map((x) => x.keys.map((k) => k.join('.')).join(', ')), policies === loose ? ['owner, seen', 'blob'] : ['owner, seen']);
     const r = rng(11);
     let ts = 0, allowed = 0, denied = 0;
@@ -222,12 +223,13 @@ test('a store that keeps no index is rescanned; an index that is not the window\
   assert.match(wrong.decision!.errors.join(), /history index disagrees with history \(a bucket names an event of another kind\)/);
 });
 
-test('the debug switch DOGWOOD_ASSERT_INCREMENTAL decides both ways and denies, loudly, when they differ', () => {
+test('assert mode (test/assert-incremental.ts loaded first) decides both ways and denies, loudly, when they differ; the environment switches nothing', () => {
   const run = (assertMode: boolean): { recorded: boolean; decision: { allowed: boolean; rules: number[]; errors: string[] } } => {
-    const env = { ...process.env };
-    delete env['DOGWOOD_ASSERT_INCREMENTAL'];
-    if (assertMode) env['DOGWOOD_ASSERT_INCREMENTAL'] = '1';
-    const out = spawnSync(process.execPath, [fileURLToPath(new URL('./assert-mode.ts', import.meta.url))], { env, encoding: 'utf8' });
+    // The variable the engine used to read: it must change nothing now, so it is set in both runs.
+    const env: Record<string, string | undefined> = { ...process.env, DOGWOOD_ASSERT_INCREMENTAL: '1' };
+    delete env['NODE_OPTIONS'];
+    const preload = assertMode ? ['--import', new URL('../assert-incremental.ts', import.meta.url).href] : [];
+    const out = spawnSync(process.execPath, [...preload, fileURLToPath(new URL('./assert-mode.ts', import.meta.url))], { env, encoding: 'utf8' });
     assert.equal(out.status, 0, out.stderr);
     return JSON.parse(out.stdout);
   };
@@ -238,7 +240,60 @@ test('the debug switch DOGWOOD_ASSERT_INCREMENTAL decides both ways and denies, 
   assert.equal(loud.allowed, false);
   assert.deepEqual(loud.rules, []);
   assert.equal(loud.errors.length, 1);
-  assert.match(loud.errors[0]!, /^INCREMENTAL EVALUATION MISMATCH \(DOGWOOD_ASSERT_INCREMENTAL\): incremental \{"allowed":false,"rules":\[\],"errors":\[\]\}, rescanning \{"allowed":true,"rules":\[0\],"errors":\[\]\}$/);
+  assert.match(loud.errors[0]!, /^INCREMENTAL EVALUATION MISMATCH \(assert mode\): incremental \{"allowed":false,"rules":\[\],"errors":\[\]\}, rescanning \{"allowed":true,"rules":\[0\],"errors":\[\]\}$/);
+});
+
+test('G-34: whatever a caller does to the events a store hands out, the index and the rescan decide alike', () => {
+  // The index is built as events are appended; the rescan reads the stored events at each decision. They are
+  // one history as long as a stored event cannot change, which is the store's to see to: by handing out copies,
+  // or events nothing can be done to. This does to what `events(key)` returns everything a caller could.
+  const key = '[{"entity":["Ops::Agent","a"]}]';
+  const build = (incremental: boolean) => { const store = new MemoryStore(); return { store, engine: new Engine({ ...base, store, incremental }) }; };
+  const meddle = (store: MemoryStore): void => {
+    for (const ev of store.events(key)) {
+      const attempts: (() => void)[] = [
+        () => { (ev.logged.get('input') as Extract<Value, { k: 'record' }>).fields.set('amount', { k: 'long', v: 5000n }); },
+        () => { ev.logged.set('requestId', 'changed'); },
+        () => { ev.context.clear(); },
+        () => { ev.ts += 7; },
+        () => { ev.kind = 'error'; },
+        () => { ev.entities.clear(); },
+      ];
+      // An event nothing can be done to says so by throwing, or by ignoring the attempt: either is fine.
+      for (const attempt of attempts) { try { attempt(); } catch { /* refused */ } }
+    }
+  };
+  const before = [approved(0, 'a', 'i1'), approved(1, 'a', 'i2'), pay(10, 'a', 100, 'i1')];
+  // Another invoice, approved, ten minutes on: allowed while the key's payments sum to 200, forbidden if a stored amount became 5000.
+  const after = [pay(700, 'a', 100, 'i2'), pay(1400, 'a', 100, 'i1'), approved(1500, 'a', 'i3'), pay(2200, 'a', 100, 'i3')];
+  const stores = { indexed: build(true), rescanned: build(false), untouched: build(true), asserted: build(true) };
+  for (const { engine } of Object.values(stores)) for (const ev of before) assert.equal(engine.process(ev).recorded, true);
+  for (const name of ['indexed', 'rescanned', 'asserted'] as const) meddle(stores[name].store);
+  const text = (store: MemoryStore) => JSON.stringify(store.events(key), (_k, v: unknown) => (typeof v === 'bigint' ? `${v}n` : v instanceof Map ? [...v] : v));
+  const handsOutWhatItHolds = text(stores.indexed.store) !== text(stores.untouched.store);
+  if (!handsOutWhatItHolds) {
+    // Copies, or events that cannot be changed: nothing reached the history, and all engines decide alike.
+    const outcomes = (name: keyof typeof stores): Outcome[] => after.map((ev) => stores[name].engine.process(ev));
+    const want = outcomes('untouched');
+    assert.deepEqual(want.map((o) => o.decision?.allowed), [true, true, undefined, true]);
+    for (const name of ['indexed', 'rescanned', 'asserted'] as const) assert.deepEqual(outcomes(name), want, name);
+    return;
+  }
+  // The store hands out the events it holds (security review G-34, fixed in the store, not here): the change
+  // reached the history and the index knows nothing of it. What this engine owes then is that assert mode sees
+  // it: a decision the two evaluators reach differently is a deny that says so, never the index's answer.
+  const was = assertsIncremental();
+  unsafeAssertIncremental(false);
+  let indexed: Outcome, rescanned: Outcome, asserted: Outcome;
+  try {
+    indexed = stores.indexed.engine.process(after[0]!);
+    rescanned = stores.rescanned.engine.process(after[0]!);
+    unsafeAssertIncremental(true);
+    asserted = stores.asserted.engine.process(after[0]!);
+  } finally { unsafeAssertIncremental(was); }
+  assert.notDeepEqual(indexed.decision, rescanned.decision, 'the changed amount is what the rescan sums');
+  assert.equal(asserted.decision!.allowed, false);
+  assert.match(asserted.decision!.errors[0]!, /^INCREMENTAL EVALUATION MISMATCH \(assert mode\)/);
 });
 
 test('engines with different policies sharing a store each decide from their own index', () => {

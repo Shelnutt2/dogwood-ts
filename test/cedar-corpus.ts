@@ -82,7 +82,7 @@ for (const f of readdirSync(root).filter((n) => n.endsWith('.cedar')).sort()) {
     let got: string, rules: string[] = [];
     try {
       const event: Event = { ts: 0, principal: r.principal, resource: r.resource, ns: r.action.type, action: r.action.id, kind: 'request', logged: new Map(), context: record(r.context), entities };
-      const d = authorize(policies, { event, entities, parents, temporal: () => { throw new Error('no temporal'); } }, true);
+      const d = authorize(policies, { event, entities, parents, hierarchy: undefined, provider: undefined, budget: undefined, temporal: () => { throw new Error('no temporal'); } }, true);
       got = d.allowed ? 'allow' : 'deny';
       rules = d.rules.map((i) => `policy${i}`);
     } catch (e) { skipped++; requests--; why.set(String(e).slice(0, 40), (why.get(String(e).slice(0, 40)) ?? 0) + 1); continue; }

@@ -4,8 +4,9 @@
  * assert. The scaling-shape check (`compare.ts --shape`) is where thresholds live.
  */
 import { DEFAULT_EVENT_SCHEMA, DogwoodError, long, parseTraceLine, type Event, type Options, type Value } from '../../src/index.ts';
+import { budgetWorst } from './budget-worst.ts';
 import { UNLIMITED_PER_KEY, buildEngine, type Driver } from './driver.ts';
-import { baseResult } from './measure.ts';
+import { baseResult, summaryText } from './measure.ts';
 import { Rng } from './prng.ts';
 import { referenceCli, spawnTimed } from './reference.ts';
 import { removeScratch, scratchDir, writePrivate } from './scratch.ts';
@@ -73,7 +74,7 @@ forbid (principal, action == ${act('Tool0')}, resource) when temporal { exists (
         const runs = Array.from({ length: sc.quick ? 3 : 5 }, (_, r) => timed(driver, request(n + r)));
         const ms = summarize(runs.map((r) => r.ms));
         const s = driver.plan().summary;
-        table.rows.push([c.name, n, evaluation, `${s.indexed} indexed, ${s.partial} partial, ${s.rescan} rescanned`, round(ms.p50), round(ms.max), verdict(runs[0]!)]);
+        table.rows.push([c.name, n, evaluation, summaryText(s), round(ms.p50), round(ms.max), verdict(runs[0]!)]);
         if (runs.some((r) => r.error.includes('budget'))) worst[evaluation]!.push(ms.max);
         io.partial(res);
         // Do not grow a history on which one decision already takes seconds.
@@ -201,7 +202,7 @@ function ruleLimit(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
         if (r.allowed) allow++; else if (r.error) errors++; else deny++;
       }
       const p = driver.plan().summary;
-      return { s: summarize(ms), mix: `${allow} / ${deny} / ${errors}`, plan: `${p.indexed} of ${p.conditions} conditions indexed` };
+      return { s: summarize(ms), mix: `${allow} / ${deny} / ${errors}`, plan: `${p.indexed} of ${p.conditions} conditions indexed${p.enumerating ? `, ${p.enumerating} enumerating` : ''}` };
     };
     const indexed = measure('indexed', sc.quick ? 300 : 2000), rescan = measure('rescan', n >= 5000 ? 50 : 200);
     row.push(indexed.plan, round(indexed.s.p50, 3), round(indexed.s.p99, 3), round(rescan.s.p50, 3), round(rescan.s.p99, 3), indexed.mix);
@@ -400,7 +401,7 @@ function aggregateRules(sc: ProbeScenario, res: ScenarioResult, io: Reporter): v
       io.phase(`aggregate rules: ${rule.kind} ${rule.window}, ${n} events`);
       const driver = buildEngine({ policies: text, schema: cedarSchema(spec), eventSchema: eventSchema(spec), ...UNLIMITED_PER_KEY });
       const s = driver.plan().summary;
-      plan = s.conditions === 0 ? 'no temporal condition' : s.indexed === s.conditions ? 'indexed' : s.rescan > 0 ? 'rescanned' : 'partial';
+      plan = s.conditions === 0 ? 'no temporal condition' : s.indexed === s.conditions ? 'indexed' : s.rescan > 0 ? 'rescanned' : s.partial > 0 ? 'partial' : 'enumerating';
       for (let i = 0; i < n; i++) {
         const out = driver.process(historyEvent(spec, 0, i));
         if (!out.recorded) throw new Error(`a history event was refused at ${i}: ${out.reason}`);
@@ -655,6 +656,7 @@ export function runProbe(sc: ProbeScenario, io: Reporter): ScenarioResult {
   else if (sc.probe === 'rescan-read') rescanRead(sc, res, io);
   else if (sc.probe === 'load-actions') loadActions(sc, res, io);
   else if (sc.probe === 'aggregate-rules') aggregateRules(sc, res, io);
+  else if (sc.probe === 'budget-worst') budgetWorst(sc, res, io);
   else if (sc.probe === 'nesting') nesting(sc, res, io);
   else historyLimit(sc, res, io);
   res.wallMs = Math.round(now() - started);

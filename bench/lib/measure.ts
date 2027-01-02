@@ -33,10 +33,18 @@ export const specParams = (spec: WorkloadSpec, limits: Limits): ScenarioResult['
   evaluation: limits.evaluation ?? 'indexed',
 });
 
+/**
+ * A plan summary in words. `enumerating` is a condition whose loops all read
+ * an index and which holds a count or a sum that reads every matching event
+ * in its window (a count of distinct values): its cost follows the window.
+ */
+export function summaryText(s: ReturnType<Driver['plan']>['summary']): string {
+  return `${s.indexed} indexed, ${s.enumerating} enumerating, ${s.partial} partial, ${s.rescan} rescanned`;
+}
 /** How the engine says it will evaluate the temporal conditions of its policy set. */
 export function planText(driver: Driver): string {
   const s = driver.plan().summary;
-  return `${s.conditions} temporal conditions: ${s.indexed} indexed, ${s.partial} partial, ${s.rescan} rescanned`;
+  return `${s.conditions} temporal conditions: ${summaryText(s)}`;
 }
 
 // ---------------------------------------------------------------- verdicts

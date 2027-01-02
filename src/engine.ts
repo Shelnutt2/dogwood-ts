@@ -1,7 +1,7 @@
 /** The authorizer: load policies once, then `process` events in the order observed. */
 import type { Cond, Expr, NamedArg, Policy, Term } from './ast.ts';
-import { BUDGET_MESSAGE, Budget } from './budget.ts';
-import { evaluate, isIn, type Ctx } from './cedar.ts';
+import { BUDGET_MESSAGE, Budget, ERROR_STEPS } from './budget.ts';
+import { Hierarchy, evaluate, hierarchyOf, type Ctx } from './cedar.ts';
 import { DEFAULT_MACROS } from './default-macros.ts';
 import { CedarEvaluationError, EngineLimitError, messageOf, type LimitCode } from './errors.ts';
 import { HeldGaps } from './held-gaps.ts';
@@ -20,9 +20,10 @@ import { failsClosed, nonconformingDecisionEvent } from './request-conformance.t
 import { checkTemporalValidity } from './temporal-validity.ts';
 import { checkDerivation } from './event-schema.ts';
 import { DEFAULT_EVENT_SCHEMA, conforms, parseEventSchema, namedFieldType, parseSchema, resolve, type ActionDecl, type EventDecl, type EventSchema, type FieldSpec, type Pin, type Schema, type Type } from './schema.ts';
-import { own, ownCopy } from './own.ts';
+import { hasOwn, member, own, ownCopy } from './own.ts';
 import { readEvent, snapshot, valueAt, type RawEvent } from './snapshot.ts';
 import { DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, MemoryStore, STORE_WIDE, partitionKey, type HistoryGap, type HistoryStore, type HistoryWindow, type PruneResult, type RecordResult, type Retention } from './store.ts';
+import { assertsIncremental } from './internal/assert-incremental.ts';
 import { validationIsOff } from './internal/unvalidated.ts';
 import { Monitor, field, requestEnv } from './temporal.ts';
 import type { EntityData, Event } from './trace.ts';
@@ -171,7 +172,7 @@ export interface Outcome {
 
 const OPTION_KEYS = ['policies', 'schema', 'eventSchema', 'macros', 'onPolicyError', 'monotonicTime', 'historyLimit', 'maxEventBytes', 'maxWindowBytes', 'store', 'stepBudget', 'providers',
   'maxPendingPerKey', 'maxPending', 'onHistoryGap', 'onRefused', 'experimentalArithmetic', 'incremental'] as const satisfies readonly (keyof Options)[];
-const PROVIDER_KEYS = ['declarations', 'implementations', 'timeoutMs', 'evaluation'] as const satisfies readonly (keyof ProviderOptions)[];
+const PROVIDER_KEYS = ['declarations', 'implementations', 'timeoutMs', 'evaluation', 'version'] as const satisfies readonly (keyof ProviderOptions)[];
 
 /** A count or byte limit from the options: a non-negative integer or Infinity. */
 function limitOf(v: unknown, fallback: number, name: string): number {
@@ -198,7 +199,7 @@ const ONE_KEY = partitionKey([]);
 /** The window of a decision that has to wait: a stretch of an array shared by every waiting decision of the key. */
 interface Shared { events: Event[]; waiters: number }
 /** `index`, when the store kept one, with the position in it of the event at `at`. */
-interface View { shared: Shared; start: number; at: number; index?: KeyIndex; indexAt?: number }
+interface View { shared: Shared; start: number; at: number; index: KeyIndex | undefined; indexAt: number | undefined }
 /** The window of a decision that waited, with the position of its event in the store's index. */
 interface Kept extends HistoryWindow { indexAt?: number }
 
@@ -254,7 +255,7 @@ export class Engine {
       maxEventBytes: limitOf(o.maxEventBytes, DEFAULT_MAX_EVENT_BYTES, 'maxEventBytes'),
       maxWindowBytes: limitOf(o.maxWindowBytes, DEFAULT_MAX_WINDOW_BYTES, 'maxWindowBytes'),
     });
-    const declared: Declarations = providerOptions ? parseDeclarations(providerOptions.declarations) : { providers: new Map(), enums: new Map() };
+    const declared: Declarations = providerOptions ? parseDeclarations(providerOptions.declarations) : { providers: new Map(), enums: new Map(), enumAnnotations: undefined };
     const file = parse(o.policies);
     const resolved = resolveProviders(expandPolicies(file, o.macros ?? DEFAULT_MACROS));
     const names = exportEnums(this.schema, declared, resolved.sites);
@@ -262,6 +263,8 @@ export class Engine {
     const timeoutMs = providerOptions?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     if (!(timeoutMs > 0)) throw new DogwoodError('providers.timeoutMs must be a positive number');
     const mode = oneOf(providerOptions?.evaluation, ['all', 'reached'], 'all', 'providers.evaluation');
+    const providersVersion = providerOptions?.version;
+    if (providersVersion !== undefined && typeof providersVersion !== 'string') throw new DogwoodError('providers.version must be a string');
     this.providers = { decls: declared, names, sites: resolved.sites, implementations: loadImplementations(providerOptions, declared), timeoutMs, mode };
     // Validation is skipped only inside this repository's own conformance tests (`internal/unvalidated.ts`).
     // In the published build that module is an inert stub and this is always true.
@@ -288,13 +291,16 @@ export class Engine {
       events: this.events,
       partition: this.partition,
       retention: this.retention,
-      ...(indexer ? { indexer } : {}),
+      indexer,
       gapMode: this.gapMode,
       onRefused: this.onRefused,
       maxPendingPerKey: limitOf(o.maxPendingPerKey, 1000, 'maxPendingPerKey'),
       maxPending: limitOf(o.maxPending, 10_000, 'maxPending'),
       verdictOptions: JSON.stringify([o.policies, o.schema, o.eventSchema ?? DEFAULT_EVENT_SCHEMA, o.macros ?? DEFAULT_MACROS, this.skipErrors, this.gapMode, o.stepBudget ?? null,
-        providerOptions ? (typeof providerOptions.declarations === 'string' ? providerOptions.declarations : JSON.stringify(providerOptions.declarations)) : null, mode, timeoutMs, o.experimentalArithmetic === true]),
+        providerOptions ? (typeof providerOptions.declarations === 'string' ? providerOptions.declarations : JSON.stringify(providerOptions.declarations)) : null, mode, timeoutMs, o.experimentalArithmetic === true,
+        // Which providers have an implementation, and the caller's name for the implementations and their data:
+        // the engine cannot see a function's code change, so that much of a verdict's identity is the caller's to version.
+        [...this.providers.implementations.keys()].sort(), providersVersion ?? null]),
       admit: (ev, stamp) => this.admit(ev, stamp),
       decide: (window, ev, gap) => this.decideAsync(window, ev, gap),
     });
@@ -324,7 +330,7 @@ export class Engine {
       incremental: inc !== null,
       conditions,
       indexes: inc ? [...inc.indexer.specs] : [],
-      summary: { conditions: conditions.length, indexed: n('indexed'), partial: n('partial'), rescan: n('rescan') },
+      summary: { conditions: conditions.length, indexed: n('indexed'), enumerating: n('enumerating'), partial: n('partial'), rescan: n('rescan') },
       policies: this.policyIndex.shape,
     });
   }
@@ -333,7 +339,7 @@ export class Engine {
     if (Array.isArray(node)) return node.map((x) => this.pin(x)) as T;
     if (!node || typeof node !== 'object' || Object.getPrototypeOf(node) !== Object.prototype) return node;
     const out = Object.fromEntries(Object.entries(node).map(([k, v]) => [k, this.pin(v)])) as Record<string, unknown>;
-    if (out['c'] === 'pred') {
+    if (own(out, 'c') === 'pred') {
       const p = out as unknown as Extract<Cond, { c: 'pred' }>;
       const extra: NamedArg[] = (this.events.kinds.get(p.kind)?.pins ?? []).map((pin) => ({
         path: pin.path,
@@ -377,8 +383,8 @@ export class Engine {
         // event no field, so what an event logs under that name is not checked, and its absence is no fault.
         if (a && resolve(this.schema, a.type).k === 'record') walk(a.type, [name], !a.optional);
       } else if (f.type === 'principal' || f.type === 'resource') {
-        out.push({ path: [...prefix, f.name], type: { k: 'ref', name: '*' + f.type, ns: '' }, required: false });
-      } else if ('fields' in f.type) for (const leaf of this.leaves(ns, action, f.type.fields, [...prefix, f.name])) out.push(leaf);
+        out.push({ path: [...prefix, f.name], type: { k: 'ref', name: '*' + f.type, ns: '', resolved: undefined }, required: false });
+      } else if (hasOwn(f.type, 'fields')) for (const leaf of this.leaves(ns, action, f.type.fields, [...prefix, f.name])) out.push(leaf);
       else {
         const path = [...prefix, f.name];
         // A field the event schema writes out under `input` / `output` that the action's context also declares
@@ -386,7 +392,7 @@ export class Engine {
         const spliced = contextAt(path);
         if (spliced) { out.push({ path, ...spliced }); continue; }
         // Otherwise the type the reference reads the field's text as, in the action's namespace; the validator reads it the same way.
-        const t = namedFieldType(this.schema.cedar, ns, f as { type: Type; written?: string });
+        const t = namedFieldType(this.schema.cedar, ns, f as { type: Type; written: string | undefined });
         out.push({ path, type: t.k === 'any' ? null : t.k === 'prim' ? t : { k: 'ref', name: t.name, ns: '', resolved: true }, required: false });
       }
     }
@@ -426,7 +432,7 @@ export class Engine {
     const mirrors: { path: string[]; want: Value | undefined }[] = [];
     const side = (ref: Pin['ref']): Value | undefined => {
       if (ref.root === 'context') return field({ ...ev, logged: ev.context }, ref.path);
-      const e = ev[ref.root];
+      const e = own(ev, ref.root);
       return e && entity(e.type, e.id);
     };
     for (const pin of decl.pins) {
@@ -531,8 +537,9 @@ export class Engine {
   private refused(given: unknown, outcome: Outcome, gap?: GapRequest): Outcome {
     if (gap && this.gapMode === 'deny') {
       try {
-        if (typeof this.store.openGap !== 'function') throw new DogwoodError('the history store does not track gaps');
-        outcome.gap = this.store.openGap(gap.key, gap.cause, gap.at, this.retention);
+        const openGap = member(this.store, 'openGap');
+        if (typeof openGap !== 'function') throw new DogwoodError('the history store does not track gaps');
+        outcome.gap = openGap.call(this.store, gap.key, gap.cause, gap.at, this.retention);
       } catch (e) {
         // The store cannot keep the gap, so this engine does: the loss denies here all the same.
         outcome.gapError = { key: this.held.open(gap.key, gap.cause).key, cause: gap.cause, error: messageOf(e), held: true };
@@ -563,7 +570,7 @@ export class Engine {
    */
   process(ev: Event): Outcome {
     const a = this.admit(ev);
-    if ('refused' in a) return this.refused(ev, a.refused, a.gap);
+    if (hasOwn(a, 'refused')) return this.refused(ev, a.refused, own(a, 'gap'));
     const gap = (cause: string): GapRequest | undefined => (a.decision ? undefined : { key: a.key, cause, at: a.event.ts });
     try {
       const r = answered(this.store.record({
@@ -571,9 +578,10 @@ export class Engine {
         decide: a.decision ? (window, e, open) => this.decide(window, e, open ?? this.heldOver(a.key, e)) : null,
         ...this.indexing(),
       }));
-      if (!r.recorded) return this.refused(ev, a.reject(r.reason, r.nonconforming), gap(r.reason));
+      if (!r.recorded) return this.refused(ev, a.reject(r.reason, own(r, 'nonconforming')), gap(r.reason));
       if (this.held.size > 0) this.held.recorded(a.key, a.event.ts, this.retention);
-      return r.decision ? { recorded: true, decision: r.decision } : { recorded: true };
+      const decision = own(r, 'decision');
+      return decision ? { recorded: true, decision } : { recorded: true };
     } catch (e) {
       const reason = messageOf(e);
       return this.refused(ev, a.reject(reason), gap(reason));
@@ -606,11 +614,11 @@ export class Engine {
    */
   processAsync(ev: Event): Promise<Outcome> {
     const a = this.admit(ev);
-    if ('refused' in a) return Promise.resolve(this.refused(ev, a.refused, a.gap));
+    if (hasOwn(a, 'refused')) return Promise.resolve(this.refused(ev, a.refused, own(a, 'gap')));
     const gap = (cause: string): GapRequest | undefined => (a.decision ? undefined : { key: a.key, cause, at: a.event.ts });
     try {
       // Set by `decide` when the verdict has to wait: what reaching it later needs.
-      let waiting: { view: View; run?: ProviderRun; pending?: Promise<void> } | undefined;
+      let waiting: { view: View; run: ProviderRun | undefined; pending: Promise<void> | undefined } | undefined;
       const busy = this.queue.busy(a.key);
       const decide = (window: HistoryWindow, event: Event, given?: HistoryGap): Decision => {
         const open = given ?? this.heldOver(a.key, event);
@@ -622,7 +630,7 @@ export class Engine {
         if (busy) {
           const denied = full();
           if (denied) return denied;
-          waiting = { view: this.keep(a.key, window) };
+          waiting = { view: this.keep(a.key, window), run: undefined, pending: undefined };
           return pendingVerdict();
         }
         try {
@@ -639,13 +647,14 @@ export class Engine {
         }
       };
       const r = answered(this.store.record({ key: a.key, event: a.event, bytes: a.bytes, owned: true, retention: this.retention, decide: a.decision ? decide : null, ...this.indexing() }));
-      if (!r.recorded) return Promise.resolve(this.refused(ev, a.reject(r.reason, r.nonconforming), gap(r.reason)));
+      if (!r.recorded) return Promise.resolve(this.refused(ev, a.reject(r.reason, own(r, 'nonconforming')), gap(r.reason)));
       if (this.held.size > 0) this.held.recorded(a.key, a.event.ts, this.retention);
-      if (!waiting) return Promise.resolve(r.decision ? { recorded: true, decision: r.decision } : { recorded: true });
+      const decided = own(r, 'decision');
+      if (!waiting) return Promise.resolve(decided ? { recorded: true, decision: decided } : { recorded: true });
       const { view, run, pending } = waiting;
       // The store's index lives on after the store's arrays are gone, and says itself (`indexOf`) whether
       // it still covers this window when the decision is reached.
-      const window: Kept = { events: view.shared.events, start: view.start, ...(view.index ? { index: view.index, indexAt: view.indexAt! } : {}) };
+      const window: Kept = { events: view.shared.events, start: view.start, index: view.index, indexAt: view.indexAt };
       const event = view.shared.events[view.at]!;
       // `decide` made sure the queue has room, in this same turn, and the task cannot throw: this promise does not reject.
       return this.queue.run(a.key, async (): Promise<Outcome> => {
@@ -672,7 +681,8 @@ export class Engine {
    */
   private keep(key: string, window: HistoryWindow): View {
     const view = this.kept(key, window);
-    if (window.index instanceof KeyIndex) { view.index = window.index; view.indexAt = window.index.next - 1; }
+    const index = own(window, 'index');
+    if (index instanceof KeyIndex) { view.index = index; view.indexAt = index.next - 1; }
     return view;
   }
   private kept(key: string, window: HistoryWindow): View {
@@ -683,7 +693,7 @@ export class Engine {
     if (!s) {
       s = { events: window.events.slice(window.start), waiters: 1 };
       this.shared.set(key, s);
-      return { shared: s, start: 0, at: s.events.length - 1 };
+      return { shared: s, start: 0, at: s.events.length - 1, index: undefined, indexAt: undefined };
     }
     // Append what the store has recorded since: everything after the last event the copy holds.
     const held = s.events[s.events.length - 1];
@@ -692,7 +702,7 @@ export class Engine {
     for (let j = i + 1; j < window.events.length; j++) s.events.push(window.events[j]!);
     s.waiters++;
     const at = s.events.length - 1;
-    return { shared: s, start: at - (live - 1), at };
+    return { shared: s, start: at - (live - 1), at, index: undefined, indexAt: undefined };
   }
   private release(key: string, s: Shared): void {
     if (--s.waiters <= 0 && this.shared.get(key) === s) this.shared.delete(key);
@@ -757,7 +767,7 @@ export class Engine {
     }
     // With `incremental` off nothing is read from an index: not history, and not the policies.
     const decision = this.verdict(window, at, ev, run, this.incremental !== null);
-    if (!ASSERT_INCREMENTAL || this.incremental === null) return decision;
+    if (!assertsIncremental() || this.incremental === null) return decision;
     // Debug mode: every decision is reached both ways, and a difference is a deny that says so.
     const rescanned = this.verdict(window, at, ev, run, false);
     const same = (a: Decision, b: Decision) => a.allowed === b.allowed && a.rules.join() === b.rules.join() && a.errors.join('\n') === b.errors.join('\n');
@@ -765,7 +775,7 @@ export class Engine {
     // did not, or in more policies: then there is nothing to compare with. The reverse is a mismatch.
     if (same(decision, rescanned) || rescanned.errors.some((e) => e.endsWith(BUDGET_MESSAGE))) return decision;
     const show = (d: Decision) => JSON.stringify({ allowed: d.allowed, rules: d.rules, errors: d.errors });
-    return { allowed: false, rules: [], errors: [`INCREMENTAL EVALUATION MISMATCH (DOGWOOD_ASSERT_INCREMENTAL): incremental ${show(decision)}, rescanning ${show(rescanned)}`] };
+    return { allowed: false, rules: [], errors: [`INCREMENTAL EVALUATION MISMATCH (assert mode): incremental ${show(decision)}, rescanning ${show(rescanned)}`] };
   }
 
   /**
@@ -775,9 +785,10 @@ export class Engine {
    * window it came with.
    */
   private indexOf(window: HistoryWindow, at: number): { index: KeyIndex; at: number } | null {
-    const inc = this.incremental, index = window.index;
+    const inc = this.incremental, index = own(window, 'index');
     if (!inc?.size || !(index instanceof KeyIndex) || index.signature !== inc.indexer.signature) return null;
-    const indexAt = (window as Kept).indexAt;
+    // Only a window this engine kept for a waiting decision has an `indexAt`; a store's own window has none.
+    const indexAt = own(window as Kept, 'indexAt');
     if (indexAt === undefined) {
       if (index.broken !== undefined) throw new DogwoodError(`history index disagrees with history (${index.broken}); refusing to decide from it`);
       if (index.size !== at + 1 - window.start) throw new DogwoodError('history index disagrees with history (it does not hold as many events); refusing to decide from it');
@@ -807,12 +818,12 @@ export class Engine {
     const entities: Map<string, EntityData> = ev.entities;
     const parents = (id: string) => this.schema.actions.get(id)?.parents ?? (entities.get(id)?.parents ?? []).map(uid);
     const cx: Ctx = {
-      event: ev, entities, parents, budget,
+      event: ev, entities, parents, budget, hierarchy: new Hierarchy(parents, budget),
       temporal: (e: Extract<Expr, { t: 'temporal' }>) => {
         const plan = indexed && plans!.planOf(e);
         return plan ? indexed.holds(plan) : monitor.holds(at, env, e.cond);
       },
-      ...(run ? { provider: (call) => run.value(call) } : {}),
+      provider: run ? (call) => run.value(call) : undefined,
     };
     const decision = authorize(this.policies, cx, this.skipErrors, incremental ? this.policyIndex.candidates(ev) : null);
     // A failed provider that evaluation reached denies, whatever `onPolicyError` says about other errors.
@@ -825,7 +836,7 @@ export class Engine {
   /** The canonical partition key `ev` would be filed under. Throws if the event does not conform. */
   keyOf(ev: Event): string {
     const a = this.admit(ev);
-    if ('refused' in a) throw new DogwoodError(a.refused.reason ?? 'event refused');
+    if (hasOwn(a, 'refused')) throw new DogwoodError(own(a.refused, 'reason') ?? 'event refused');
     return a.key;
   }
 
@@ -845,13 +856,15 @@ export class Engine {
    * because the store could not.
    */
   gaps(): HistoryGap[] {
-    const stored = typeof this.store.gaps === 'function' ? this.store.gaps() : [];
+    const gaps = member(this.store, 'gaps');
+    const stored = typeof gaps === 'function' ? gaps.call(this.store) : [];
     return this.held.size > 0 ? [...stored, ...this.held.list()] : stored;
   }
 
   /** The open gap of one partition key (`keyOf`), or null. */
   gap(key: string): HistoryGap | null {
-    const stored = typeof this.store.gap === 'function' ? this.store.gap(key) : typeof this.store.gaps === 'function' ? this.store.gaps().find((g) => g.key === key) ?? null : null;
+    const gap = member(this.store, 'gap'), gaps = member(this.store, 'gaps');
+    const stored = typeof gap === 'function' ? gap.call(this.store, key) : typeof gaps === 'function' ? gaps.call(this.store).find((g) => g.key === key) ?? null : null;
     return stored ?? this.held.get(key);
   }
 
@@ -864,7 +877,8 @@ export class Engine {
    */
   acknowledgeGap(key: string): HistoryGap | null {
     const held = this.held.acknowledge(key);
-    return (typeof this.store.acknowledgeGap === 'function' ? this.store.acknowledgeGap(key) : null) ?? held;
+    const acknowledgeGap = member(this.store, 'acknowledgeGap');
+    return (typeof acknowledgeGap === 'function' ? acknowledgeGap.call(this.store, key) : null) ?? held;
   }
 
   /**
@@ -876,19 +890,13 @@ export class Engine {
    * no `prune`.
    */
   prune(now: number, options?: { dropEmptyKeys?: boolean }): PruneResult {
-    const result = typeof this.store.prune === 'function' ? this.store.prune(now, this.retention, options) : { events: 0, keys: 0 };
+    const prune = member(this.store, 'prune');
+    const result = typeof prune === 'function' ? prune.call(this.store, now, this.retention, options) : { events: 0, keys: 0 };
     // After the store, which refuses a `now` that is not a time: the gaps this engine holds itself age as a store's do.
     this.held.prune(now, this.retention);
     return result;
   }
 }
-
-/**
- * Debug switch, not part of the API: with `DOGWOOD_ASSERT_INCREMENTAL=1` in
- * the environment every decision is evaluated incrementally and by
- * rescanning, and a difference between the two is a deny with a loud reason.
- */
-const ASSERT_INCREMENTAL = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.['DOGWOOD_ASSERT_INCREMENTAL'] === '1';
 
 /** A store's answer, if it is one. A promise (an asynchronous store passed as `store`) or anything else is a refusal. */
 function answered(r: RecordResult): RecordResult {
@@ -915,12 +923,13 @@ const pendingVerdict = (): Decision => ({ allowed: false, rules: [], errors: ['t
  * and no provider is asked.
  */
 export function gapDenial(gap: HistoryGap): Decision {
-  const when = gap.at === undefined ? '' : ` at ${gap.at}`;
-  const until = gap.clearsAt === undefined
+  const at = own(gap, 'at'), clearsAt = own(gap, 'clearsAt');
+  const when = at === undefined ? '' : ` at ${at}`;
+  const until = clearsAt === undefined
     ? 'until the gap is acknowledged (acknowledgeGap)'
-    : `until the key's clock reaches ${gap.clearsAt} or the gap is acknowledged (acknowledgeGap)`;
+    : `until the key's clock reaches ${clearsAt} or the gap is acknowledged (acknowledgeGap)`;
   const lost = gap.count === 1 ? 'a history event was refused' : `${gap.count} history events were refused, the latest`;
-  const where = gap.storeWide === true
+  const where = own(gap, 'storeWide') === true
     ? `the history store has a store-wide gap, which covers this partition key: ${lost}${when} and the store had no room to record on which key (${gap.cause}); decisions on every key it covers are denied`
     : `the history of this partition key has a gap: ${lost}${when} (${gap.cause}); decisions on the key are denied`;
   return { allowed: false, rules: [], errors: [`${where} ${until}`], code: 'history-gap' };
@@ -929,11 +938,11 @@ export function gapDenial(gap: HistoryGap): Decision {
 /** Call `onRefused` for a refused event. What it throws is ignored: a callback cannot change an outcome. */
 export function notifyRefused(onRefused: Options['onRefused'], given: unknown, outcome: Outcome): void {
   if (!onRefused) return;
-  const lost = outcome.gapError;
+  const lost = own(outcome, 'gapError');
   const where = lost?.key === STORE_WIDE ? 'the history store (as a store-wide gap: there was no room to keep another key pending)' : `partition key ${lost?.key}`;
-  const reason = (outcome.reason ?? 'refused') + (!lost ? ''
-    : lost.held === true ? `; the history store could not record the gap this leaves on ${lost.key === STORE_WIDE ? 'the history store (as a store-wide gap: this engine had no room to keep another key)' : `partition key ${lost.key}`} (${lost.error}): this engine is keeping it in memory and denies decisions on its account; no other engine on the store does, and it is gone when the process ends`
-    : lost.pending === true ? `; the gap this leaves on ${where} could NOT be recorded yet (${lost.error}): it is pending in this engine, which denies decisions on its account and keeps trying to record it; no other engine on the store is denying on its account until it is recorded`
+  const reason = (own(outcome, 'reason') ?? 'refused') + (!lost ? ''
+    : own(lost, 'held') === true ? `; the history store could not record the gap this leaves on ${lost.key === STORE_WIDE ? 'the history store (as a store-wide gap: this engine had no room to keep another key)' : `partition key ${lost.key}`} (${lost.error}): this engine is keeping it in memory and denies decisions on its account; no other engine on the store does, and it is gone when the process ends`
+    : own(lost, 'pending') === true ? `; the gap this leaves on ${where} could NOT be recorded yet (${lost.error}): it is pending in this engine, which denies decisions on its account and keeps trying to record it; no other engine on the store is denying on its account until it is recorded`
     : `; the gap this leaves on partition key ${lost.key} could NOT be recorded (${lost.error}): decisions on that key are not being denied`);
   try { onRefused(given as Event, reason, outcome); } catch { /* ignored */ }
 }
@@ -971,7 +980,7 @@ export interface EngineCore {
   readonly partition: readonly Pin[];
   readonly retention: Retention;
   /** What a store should index for this engine's decisions; absent when nothing is evaluated from an index. */
-  readonly indexer?: HistoryIndexer;
+  readonly indexer: HistoryIndexer | undefined;
   readonly gapMode: 'deny' | 'report';
   readonly onRefused: Options['onRefused'];
   readonly maxPendingPerKey: number;
@@ -995,6 +1004,14 @@ export function engineCore(engine: Engine): EngineCore {
   return core;
 }
 
+/** The uid text of a scope's target entity, made once for each target of a loaded policy. */
+const TARGET_IDS = new WeakMap<object, string>();
+function targetId(t: { type: string; id: string }): string {
+  let id = TARGET_IDS.get(t);
+  if (id === undefined) TARGET_IDS.set(t, id = uid(t));
+  return id;
+}
+
 /**
  * Cedar's decision rule over already-loaded policies: any satisfied `forbid`
  * denies, otherwise any satisfied `permit` allows, otherwise deny.
@@ -1002,23 +1019,29 @@ export function engineCore(engine: Engine): EngineCore {
  * A policy whose evaluation ends in an error has no verdict. With
  * `skipErrors` a Cedar evaluation error leaves it at that, as Cedar does;
  * any other error (one of the engine's limits, a failed provider, anything
- * unexpected) denies the request whatever `skipErrors` says.
+ * unexpected) denies the request whatever `skipErrors` says. One of the
+ * engine's limits also ends the decision there: the policies after it are
+ * not considered, and `errors` names the policy that met the limit.
  */
 export function authorize(policies: Policy[], cx: Ctx, skipErrors: boolean, candidates: readonly number[] | null = null): Decision {
-  const ev = cx.event, parents = cx.parents, budget = cx.budget;
+  const ev = cx.event, budget = cx.budget, hierarchy = hierarchyOf(cx);
   const permits: number[] = [], forbids: number[] = [], errors: string[] = [];
-  let fatal = false;
+  let fatal = false, over = false;
   let code: LimitCode | undefined;
   const actionId = uid({ type: ev.ns, id: ev.action });
+  const principal = own(ev, 'principal'), resource = own(ev, 'resource');
+  const subject = { principal, resource };
+  const scopeIds = { principal: principal ? uid(principal) : '', resource: resource ? uid(resource) : '' };
   const consider = (p: Policy, i: number): void => {
     try {
-      // One step for each policy considered, and one for each edge of the hierarchy its scope walks.
+      // One step for each policy considered. An `in` in its scope is a lookup in what the hierarchy
+      // already knows of the entity (a step); the walk that finds that out is charged once per decision.
       budget?.charge(1);
-      if (p.action.op !== 'any' && !p.action.targets.some((t) => (p.action.op === '==' ? actionId === uid(t) : isIn(actionId, uid(t), parents, budget)))) return;
+      if (p.action.op !== 'any' && !p.action.targets.some((t) => (p.action.op === '==' ? actionId === targetId(t) : hierarchy.isIn(actionId, targetId(t))))) return;
       for (const s of ['principal', 'resource'] as const) {
-        const c = p[s], v = ev[s]!;
+        const c = p[s], v = subject[s]!;
         if (c.is && v.type !== c.is) return;
-        if (c.target && !(c.op === '==' ? uid(v) === uid(c.target) : isIn(uid(v), uid(c.target), parents, budget))) return;
+        if (c.target && !(c.op === '==' ? scopeIds[s] === targetId(c.target) : hierarchy.isIn(scopeIds[s], targetId(c.target)))) return;
       }
       for (const c of p.conditions) {
         const v = evaluate(c.expr, cx);
@@ -1028,16 +1051,23 @@ export function authorize(policies: Policy[], cx: Ctx, skipErrors: boolean, cand
       (p.effect === 'permit' ? permits : forbids).push(i);
     } catch (e) {
       if (e instanceof ProviderSuspend) throw e;
-      errors.push(`policy ${i}: ${messageOf(e)}`);
-      if (!(e instanceof CedarEvaluationError)) {
-        fatal = true;
-        if (e instanceof EngineLimitError) code ??= e.code;
-      }
+      failed(i, e);
+      // Raising and reporting an error is work too, and far more than a step's: a request that makes every
+      // policy of a large set fail pays for each, and runs out of steps like any other that does too much.
+      if (!over && budget) { try { budget.charge(ERROR_STEPS); } catch (out) { failed(i, out); } }
     }
   };
+  const failed = (i: number, e: unknown): void => {
+    errors.push(`policy ${i}: ${messageOf(e)}`);
+    if (e instanceof CedarEvaluationError) return;
+    fatal = true;
+    // One of the engine's limits ends the decision: it is a deny whatever the policies after this one
+    // say, and each of them would only fail the same way (out of steps, every charge fails).
+    if (e instanceof EngineLimitError) { code ??= e.code; over = true; }
+  };
   // `candidates` (ascending) leaves out only policies whose scope cannot match; each one given is still checked in full.
-  if (candidates) for (const i of candidates) consider(policies[i]!, i);
-  else policies.forEach(consider);
+  if (candidates) for (const i of candidates) { if (over) break; consider(policies[i]!, i); }
+  else for (let i = 0; i < policies.length && !over; i++) consider(policies[i]!, i);
   if (errors.length && (fatal || !skipErrors)) return code === undefined ? { allowed: false, rules: [], errors } : { allowed: false, rules: [], errors, code };
   if (forbids.length) return { allowed: false, rules: forbids, errors };
   return { allowed: permits.length > 0, rules: permits, errors };

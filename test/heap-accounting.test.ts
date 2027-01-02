@@ -39,10 +39,10 @@ const OVER_EVENT = 2.25, OVER_STORE = 2.5, OVER_DECODED = 2.5;
 
 function measure(flags: string[], args: string[]): Promise<Record<string, unknown>[]> {
   return new Promise((done, failed) => {
-    // What is measured is the heap a store holds. DOGWOOD_ASSERT_INCREMENTAL would have every decision of the fill made twice, once by
-    // rescanning a key of tens of thousands of events: it is not passed on.
+    // What is measured is the heap a store holds. Assert mode (test/assert-incremental.ts, loaded through NODE_OPTIONS, which a child
+    // inherits) would have every decision of the fill made twice, once by rescanning a key of tens of thousands of events: it is not passed on.
     const env = { ...process.env };
-    delete env['DOGWOOD_ASSERT_INCREMENTAL'];
+    delete env['NODE_OPTIONS'];
     const child = spawn(process.execPath, [...flags, resolve(here, 'heap-accounting.ts'), ...args], { stdio: ['ignore', 'pipe', 'pipe'], env });
     let text = '', errors = '';
     child.stdout.on('data', (d: Buffer) => { text += d.toString(); });

@@ -14,8 +14,10 @@ import { DogwoodError } from './lexer.ts';
  * Why the engine itself refused to go on. Stable: a caller may branch on
  * these (`Decision.code`), and so may the engine.
  *
- * - `step-budget`: temporal evaluation used up `stepBudget`.
- * - `hierarchy-budget`: an entity-hierarchy walk (`in`) was longer than the engine allows.
+ * - `step-budget`: the decision used up `stepBudget` (whatever it spent it on: policies, expressions,
+ *   the entity hierarchy, comparing values, conditions over history).
+ * - `hierarchy-budget`: following a hierarchy took more than `MAX_HIERARCHY_STEPS`: at load, the entity
+ *   types and action groups the policies name; in a decision made without a step budget, the entities above one.
  * - `history-gap`: the key has an open gap in its history (`onHistoryGap: 'deny'`).
  * - `queue-full`: too many decisions are waiting (`maxPendingPerKey`, `maxPending`).
  * - `stale-replay`: an idempotency-key replay found a stored allow it may not
@@ -24,6 +26,21 @@ import { DogwoodError } from './lexer.ts';
 export type LimitCode = 'step-budget' | 'hierarchy-budget' | 'history-gap' | 'queue-full' | 'stale-replay';
 /** Every `LimitCode`. */
 export const LIMIT_CODES: readonly LimitCode[] = ['step-budget', 'hierarchy-budget', 'history-gap', 'queue-full', 'stale-replay'];
+
+/**
+ * Most steps along a hierarchy before the engine gives up, with `hierarchy-budget`.
+ *
+ * No hierarchy is closed whole. What is above or below a node is worked out the first time something
+ * asks (iteratively, every node visited once, so a cycle ends the walk), kept, and looked up afterwards:
+ * - at load, the members of an entity type or an action group, when a scope or a type check first names
+ *   it (cedar-schema.ts, `descendantsIn`). The steps of one schema are counted together against this limit;
+ * - in a decision, what an entity is a descendant of, when an `in` first asks (cedar.ts, `Hierarchy`).
+ *   Every edge is charged to the decision's step budget, which is the smaller bound by default; this
+ *   limit is what bounds one walk made with no budget.
+ * An event holds at most 100,000 values, its entities and their parents included, so no request the
+ * engine admits comes near it.
+ */
+export const MAX_HIERARCHY_STEPS = 1_000_000;
 
 /** One of the engine's own limits was reached. Always a deny; never skipped by `onPolicyError: 'skip'`. */
 export class EngineLimitError extends DogwoodError {

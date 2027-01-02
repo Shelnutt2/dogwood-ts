@@ -10,6 +10,7 @@
  * their own stack, so a deep tree cannot overflow the call stack.
  */
 import type { Cond, Expr, MacroArg, ProviderArgExpr, Term } from './ast.ts';
+import { own } from './own.ts';
 
 /** The budget Dogwood gives one policy set (`DEFAULT_MAX_NODES`). */
 export const MAX_NODES = 1_000_000;
@@ -54,7 +55,7 @@ function size(root: Node): number {
       const e = node.n;
       switch (e.t) {
         // A folded extension literal is the constructor and its string.
-        case 'lit': if (e.ext) total++; break;
+        case 'lit': if (own(e, 'ext')) total++; break;
         case 'var':
         case 'slot': break;
         case 'or':

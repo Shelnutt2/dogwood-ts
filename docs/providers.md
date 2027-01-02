@@ -120,6 +120,7 @@ interface ProviderOptions {
   implementations?: Record<string, ProviderImplementation | ProviderFunction>;
   timeoutMs?: number;                         // per call; default 5000
   evaluation?: 'all' | 'reached';             // default 'all'; see below
+  version?: string;                           // yours: see "Versions and replays"
 }
 
 interface Options { /* … */ providers?: ProviderOptions }
@@ -130,6 +131,24 @@ class Engine {
 }
 function decimal(text: string): ProviderDecimal;
 ```
+
+### Versions and replays
+
+The Postgres store replays a stored allow for a repeated idempotency key only
+under the policies it was decided under: a hash of them is stored with every
+decision (docs/stores.md, "Idempotent retry"). That hash covers the provider
+declarations, the names of the providers that have an implementation, the
+`evaluation` mode and `version`. It cannot cover what an implementation
+*does*: a function has no identity the engine can hash, and neither has the
+service or the table behind it. `version` is where the caller says so. Give
+it a new value whenever a provider's code or the data it answers from changes
+in a way that should not be papered over by a retry (`'risk-model-2024-07'`,
+a build id, a data snapshot id), and a replay of an allow decided under the
+old value is then a deny with `code: 'stale-replay'`. Without it, or between
+two changes of it, a replay within `maxReplayAgeSeconds` (300 by default)
+returns the stored allow whatever the provider would now say (security
+review G-39). `version` changes nothing else: it is not passed to providers
+and no decision reads it.
 
 ### Values across the boundary
 

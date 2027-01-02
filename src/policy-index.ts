@@ -14,6 +14,7 @@
  * entity, an entity type, or nothing). A request for action A looks under A,
  * under every group A is in, and under "any".
  */
+import { own } from './own.ts';
 import type { EntityScope, Policy } from './ast.ts';
 import type { Schema } from './schema.ts';
 import type { Event } from './trace.ts';
@@ -100,7 +101,7 @@ export class PolicyIndex {
    * every policy has to be checked.
    */
   candidates(ev: Event): number[] | null {
-    const p = ev.principal, r = ev.resource;
+    const p = own(ev, 'principal'), r = own(ev, 'resource');
     // Without both, the scope check itself is what fails, per policy: leave it to run on all of them.
     if (!p || !r) return null;
     const action = uid({ type: ev.ns, id: ev.action });

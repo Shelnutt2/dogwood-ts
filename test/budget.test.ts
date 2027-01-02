@@ -6,11 +6,12 @@
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BUDGET_MESSAGE, Budget, DEFAULT_STEP_BUDGET } from '../src/budget.ts';
-import { CedarEvaluationError, DogwoodError, Engine, EngineLimitError, parseTraceLine, type Event, type Options, type Outcome, type Value } from '../src/index.ts';
-import { equals, extension, memberKey, valueKey } from '../src/values.ts';
+import { BUDGET_MESSAGE, Budget, DEFAULT_STEP_BUDGET, ERROR_STEPS, ROW_STEPS } from '../src/budget.ts';
+import { Hierarchy, isIn } from '../src/cedar.ts';
+import { CedarEvaluationError, DogwoodError, Engine, EngineLimitError, MemoryStore, parseTraceLine, type Event, type Options, type Outcome, type Value } from '../src/index.ts';
+import { LIKE_CHARS_PER_STEP, equals, extension, likeMatcher, memberKey, valueKey } from '../src/values.ts';
 
-const BUDGET = /temporal evaluation budget exceeded$/;
+const BUDGET = /evaluation step budget exceeded$/;
 /** Run `f` and say how long it took: generous bounds, since the machine may be busy (without the fix these take many seconds to minutes). */
 function timed<T>(limitMs: number, what: string, f: () => T): T {
   const t0 = performance.now();
@@ -237,4 +238,192 @@ test('extension values from very long digit runs are refused as before, without 
   assert.deepEqual(extension('duration', '9223372036854775807ms'), { k: 'duration', v: 2n ** 63n - 1n });
   assert.throws(() => extension('duration', '9223372036854775808ms'), /invalid duration/);
   assert.throws(() => timed(2000, 'a duration of 300000 digits', () => extension('duration', `${'9'.repeat(300_000)}s`)), /invalid duration/);
+});
+
+// --- the second pass of the security review: G-29 and G-39 -------------------------------------------
+
+const roles = `namespace App { entity Group in [Group]; entity User in [Group]; entity Doc;
+ action "Read", "Write" appliesTo { principal: [User], resource: [Doc], context: { input: { s: String } } };
+ action "Any"; action "Edit" in ["Any"] appliesTo { principal: [User], resource: [Doc], context: { input: { s: String } } }; }`;
+const asked = (s = 'x', action = 'Read'): Event =>
+  parseTraceLine(`@5 scope(principal: App::User::"m", resource: App::Doc::"d") request_context(input: { s: "${s}" }) App::Action::"${action}"::request(input: { s: "${s}" }, callerPrincipal: App::User::"m", callerResource: App::Doc::"d", requestId: "r", sessionId: "s")`);
+const inGroups = (ev: Event, groups: string[]): Event => {
+  ev.entities.set('App::User::"m"', { attrs: new Map(), parents: groups.map((id) => ({ type: 'App::Group', id })) });
+  return ev;
+};
+const many = (n: number, policy: (i: number) => string): string => Array.from({ length: n }, (_, i) => policy(i)).join('\n');
+
+test('G-29: what an entity is a descendant of is worked out once a decision, whatever the number of `in` tests', () => {
+  // The reviewer's shape: every policy asks `principal in` another role, and the principal is in many groups.
+  const policies = many(2000, (i) => `permit (principal in App::Group::"role${i}", action, resource);`);
+  const groups = [...Array.from({ length: 999 }, (_, i) => `team${i}`), 'role1999'];
+  const engine = (stepBudget: number) => new Engine({ schema: roles, policies, stepBudget });
+  // 2,000 policies, 2,000 lookups and the 1,000 edges above the principal, once: 5,000 steps, not 2,000,000.
+  assert.deepEqual(engine(5000).process(inGroups(asked(), groups)).decision, { allowed: true, rules: [1999], errors: [] });
+  assert.ok(outOfSteps(engine(4999).process(inGroups(asked(), groups))));
+  // The same in a condition, and for a set of candidates: one lookup each.
+  const inWhen = many(500, (i) => `permit (principal, action, resource) when { principal in App::Group::"role${i}" || principal in [App::Group::"a${i}", App::Group::"role1999"] };`);
+  const conditions = new Engine({ schema: roles, policies: inWhen });
+  const d = timed(1000, '500 policies with two `in` tests each', () => conditions.process(inGroups(asked(), groups)).decision!);
+  assert.deepEqual([d.allowed, d.rules.length, d.errors], [true, 500, []]);
+  // The defaults admit the role sets the reviewer found denied, each in well under a second.
+  for (const [nPolicies, nGroups] of [[5000, 100], [10_000, 50], [2000, 250], [10_000, 1000]] as const) {
+    const set = new Engine({ schema: roles, policies: many(nPolicies, (i) => `permit (principal in App::Group::"role${i}", action, resource);`) });
+    const ev = inGroups(asked(), [...Array.from({ length: nGroups - 1 }, (_, i) => `team${i}`), `role${nPolicies - 1}`]);
+    assert.deepEqual(timed(1000, `${nPolicies} policies, ${nGroups} groups`, () => set.process(ev)).decision, { allowed: true, rules: [nPolicies - 1], errors: [] });
+  }
+});
+
+test('G-29: `in` through the remembered hierarchy is `in` by a walk, for every pair: cycles, entities nobody supplied, many parents', () => {
+  const r = rand(29);
+  for (let round = 0; round < 60; round++) {
+    const n = 2 + Math.floor(r() * 14);
+    const ids = Array.from({ length: n }, (_, i) => `e${i}`);
+    // Parents at random, cycles and self-loops included; some entities name parents that are not in the data at all.
+    const parents = new Map<string, string[]>();
+    for (const id of ids) if (r() < 0.8) parents.set(id, Array.from({ length: Math.floor(r() * 4) }, () => (r() < 0.15 ? `ghost${Math.floor(r() * 3)}` : ids[Math.floor(r() * n)]!)));
+    const up = (id: string): readonly string[] => parents.get(id) ?? [];
+    const walk = (child: string, ancestor: string): boolean => {
+      const seen = new Set([child]), todo = [child];
+      while (todo.length) { const at = todo.pop()!; if (at === ancestor) return true; for (const p of up(at)) if (!seen.has(p)) { seen.add(p); todo.push(p); } }
+      return false;
+    };
+    const budget = new Budget(1e9);
+    const hierarchy = new Hierarchy(up, budget);
+    const all = [...ids, 'ghost0', 'ghost1', 'ghost2', 'nobody'];
+    for (const a of all) for (const b of all) assert.equal(hierarchy.isIn(a, b), walk(a, b), `${a} in ${b}, round ${round}`);
+    // Asked again, every answer is a lookup: one step each (none when the two are the same entity), and no edge is followed twice.
+    const before = budget.steps;
+    for (const a of all) for (const b of all) hierarchy.isIn(a, b);
+    assert.equal(budget.steps - before, all.length * (all.length - 1));
+    // The one-question form, for a caller outside a decision, answers the same.
+    for (const a of all) { const b = all[Math.floor(r() * all.length)]!; assert.equal(isIn(a, b, up), walk(a, b), `${a} in ${b}, asked alone`); }
+  }
+});
+
+test('G-29: the engine answers `in` as before for action groups, for the entity itself and for entities the request did not supply', () => {
+  const decide = (policies: string, ev: Event) => new Engine({ schema: roles, policies }).process(ev).decision!;
+  const permit = (scope: string, when = '') => `permit (${scope})${when};`;
+  // An action is in its group through the schema; a request supplies no entity for either.
+  assert.deepEqual(decide(permit('principal, action in App::Action::"Any", resource'), asked('x', 'Edit')), { allowed: true, rules: [0], errors: [] });
+  assert.deepEqual(decide(permit('principal, action in [App::Action::"Any", App::Action::"Write"], resource'), asked('x', 'Edit')), { allowed: true, rules: [0], errors: [] });
+  assert.deepEqual(decide(`${permit('principal, action in App::Action::"Any", resource')}\n${permit('principal, action in [App::Action::"Read"], resource')}`, asked('x', 'Read')), { allowed: true, rules: [1], errors: [] });
+  assert.deepEqual(decide(permit('principal, action, resource', ' when { action in App::Action::"Any" }'), asked('x', 'Edit')), { allowed: true, rules: [0], errors: [] });
+  // The principal was not supplied: it is in itself and in nothing else.
+  const alone = `${permit('principal in App::Group::"g"', '')}\n${permit('principal, action, resource', ' when { principal in principal && !(principal in App::Group::"g") && !(App::Group::"g" in principal) }')}`;
+  assert.deepEqual(decide(alone, asked()), { allowed: true, rules: [1], errors: [] });
+  // Supplied, in a group that is in a group nobody supplied. (A cycle in the supplied entities never reaches
+  // a policy: the request is refused for it, as Cedar refuses it. The test above walks cycles.)
+  const ev = inGroups(asked(), ['g']);
+  ev.entities.set('App::Group::"g"', { attrs: new Map(), parents: [{ type: 'App::Group', id: 'top' }] });
+  const cyclic = inGroups(asked(), ['g']);
+  cyclic.entities.set('App::Group::"g"', { attrs: new Map(), parents: [{ type: 'App::Group', id: 'g' }] });
+  assert.deepEqual(decide(permit('principal in App::Group::"g"'), cyclic), { allowed: false, rules: [], errors: ['entity conformance: transitive closure computation/enforcement error'] });
+  assert.deepEqual(decide(`${permit('principal in App::Group::"top"')}\n${permit('principal in App::Group::"g"')}\n${permit('principal in App::Group::"other"')}\n${permit('principal == App::User::"m"')}`, ev), { allowed: true, rules: [0, 1, 3], errors: [] });
+});
+
+test('G-29: `like` is charged for what the match reads, and a long search runs out of steps in proportion', () => {
+  const policies = (pattern: string, n = 1) => `permit (principal, action, resource);\n${many(n, (i) => `forbid (principal, action, resource) when { context.input.s like "${pattern}" && context.input.s == "p${i}" };`)}`;
+  const long = 'a'.repeat(400_000);
+  // The reviewer's patterns do not match, and no longer take pattern x input turns to say so.
+  for (const pattern of [`*${'a'.repeat(50)}b`, `*${'a'.repeat(300)}b`, `*${'a'.repeat(2000)}b`, `*${'a'.repeat(300)}b*`]) {
+    assert.deepEqual(timed(1000, pattern.slice(0, 12), () => new Engine({ schema: roles, policies: policies(pattern) }).process(asked(long))).decision, { allowed: true, rules: [0], errors: [] });
+  }
+  // One search between two wildcards reads the input once: a step for every 32 characters it reads, and one for every 256 of the input.
+  const matcher = likeMatcher(`*${'a'.repeat(300)}b*`, []);
+  const budget = new Budget(1e9);
+  assert.equal(matcher(long, budget), false);
+  assert.ok(budget.steps >= Math.floor(long.length / LIKE_CHARS_PER_STEP) && budget.steps <= Math.floor(long.length / LIKE_CHARS_PER_STEP) + Math.floor(long.length / 256) + 4, `${budget.steps} steps`);
+  // However many pieces the pattern has, they are found left to right: the input is still read about once.
+  const pieces = new Budget(1e9);
+  assert.equal(likeMatcher(`*${'a*'.repeat(500)}b*`, [])(long, pieces), false);
+  assert.ok(pieces.steps <= 2 * Math.floor(long.length / LIKE_CHARS_PER_STEP), `${pieces.steps} steps`);
+  // So enough policies that each search a long input run out of steps, promptly.
+  const searching = new Engine({ schema: roles, policies: policies(`*${'a'.repeat(300)}b*`, 200) });
+  const question = asked(long);
+  assert.ok(outOfSteps(timed(1500, '200 searches of 400,000 characters', () => searching.process(question))));
+});
+
+test('G-29: ordering the keys of a set of sets is charged, so comparing them cannot run long on one step a member', () => {
+  const shared = 'p'.repeat(120);
+  const set = (n: number): Value => ({ k: 'set', items: Array.from({ length: n }, (_, i) => `${shared}${i}`) });
+  const budget = new Budget(1e9);
+  valueKey(set(180), budget);
+  // 180 members; 180 keys of about 125 characters, ordered: 8 comparisons deep, each reading both keys.
+  assert.ok(budget.steps >= 180 + Math.floor(180 * 122 / 256) * 8, `${budget.steps} steps`);
+  // A key of short members costs what it did: a step a member.
+  const small = new Budget(1e9);
+  valueKey({ k: 'set', items: [1n, 2n, 3n].map((v) => ({ k: 'long', v })) }, small);
+  assert.equal(small.steps, 3);
+});
+
+test('G-29: a limit ends the decision at the policy that met it, and a policy that ends in an error is charged for it', () => {
+  // 3,000 policies after one that runs out of steps: one error, not 3,001, and no time spent raising them.
+  const after = `forbid (principal, action, resource) when { context.input.s like "*${'a'.repeat(300)}b*" };\n${many(3000, (i) => `permit (principal, action, resource) when { context.input.s == "p${i}" };`)}`;
+  const limited = new Engine({ schema: roles, policies: after, stepBudget: 1000 });
+  const d = timed(1000, 'the policies after the limit', () => limited.process(asked('a'.repeat(400_000)))).decision!;
+  assert.deepEqual([d.allowed, d.rules, d.code, d.errors], [false, [], 'step-budget', [`policy 0: ${BUDGET_MESSAGE}`]]);
+  // Every policy overflows. Each costs its few nodes and ERROR_STEPS more.
+  const failing = (n: number) => `permit (principal, action, resource);\n${many(n, (i) => `forbid (principal, action, resource) when { ${i + 1} + 9223372036854775807 > 0 };`)}`;
+  for (const onPolicyError of ['deny', 'skip'] as const) {
+    const few = new Engine({ schema: roles, policies: failing(10), onPolicyError }).process(asked()).decision!;
+    assert.deepEqual([few.allowed, few.rules, few.code, few.errors.length], onPolicyError === 'skip' ? [true, [0], undefined, 10] : [false, [], undefined, 10]);
+    // 10 failing policies fit in 1 + 10 * (6 + ERROR_STEPS) steps and not in fewer than 10 * ERROR_STEPS.
+    assert.equal(new Engine({ schema: roles, policies: failing(10), onPolicyError, stepBudget: 1 + 10 * (6 + ERROR_STEPS) }).process(asked()).decision!.code, undefined);
+    const short = new Engine({ schema: roles, policies: failing(10), onPolicyError, stepBudget: 10 * ERROR_STEPS }).process(asked()).decision!;
+    assert.deepEqual([short.allowed, short.rules, short.code], [false, [], 'step-budget']);
+    assert.equal(short.errors.at(-1)!.endsWith(BUDGET_MESSAGE), true);
+    // Under the default budget a request that makes 20,000 policies fail is out of steps, whatever `onPolicyError` says, and soon.
+    const engine = new Engine({ schema: roles, policies: failing(20_000), onPolicyError });
+    const all = timed(2000, '20,000 failing policies', () => engine.process(asked())).decision!;
+    assert.deepEqual([all.allowed, all.rules, all.code], [false, [], 'step-budget']);
+    assert.ok(all.errors.length < 20_000);
+  }
+});
+
+test('G-39: the budget error says what ran out, for a decision with no temporal condition too, and keeps its code', () => {
+  const d = new Engine({ schema: roles, policies: many(50, (i) => `permit (principal in App::Group::"role${i}", action, resource);`), stepBudget: 20 }).process(inGroups(asked(), ['team'])).decision!;
+  assert.deepEqual([d.allowed, d.rules, d.code], [false, [], 'step-budget']);
+  assert.equal(d.errors.length, 1);
+  assert.match(d.errors[0]!, /^policy \d+: evaluation step budget exceeded$/);
+  assert.doesNotMatch(d.errors[0]!, /temporal/);
+  assert.equal(BUDGET_MESSAGE, 'evaluation step budget exceeded');
+});
+
+// --- what the benchmark found: a count of distinct values costs what its window holds ----------------
+
+test('a count of distinct values is reported as enumerating, and each row it collects is charged, by both evaluators', () => {
+  const P = 'App::Action::"Read"::request';
+  const permit = 'permit (principal, action, resource);';
+  const distinct = `${permit}\nforbid (principal, action == App::Action::"Write", resource) when temporal { count_distinct_within(k, 1h, ${P}{ input.document: k }) > 1000000 };`;
+  const calls = `${permit}\nforbid (principal, action == App::Action::"Write", resource) when temporal { count_within(1h, ${P}{ }) > 1000000 };`;
+  // The plan says which is which: a count of calls is read off the index, a count of distinct values reads its window.
+  const plan = (policies: string) => new Engine({ schema: docs, policies }).plan();
+  assert.deepEqual(plan(calls).summary, { conditions: 1, indexed: 1, enumerating: 0, partial: 0, rescan: 0 });
+  assert.deepEqual(plan(calls).conditions[0]!.operators.map((o) => o.access), ['range-count']);
+  assert.deepEqual(plan(distinct).summary, { conditions: 1, indexed: 0, enumerating: 1, partial: 0, rescan: 0 });
+  const enumerating = plan(distinct).conditions[0]!;
+  assert.deepEqual([enumerating.mode, enumerating.operators.map((o) => o.access)], ['enumerating', ['seek', 'enumerate']]);
+  assert.match(enumerating.reason, /one aggregate reads all of it that is in the window: a count of distinct values reads every matching event in its window/);
+
+  // 2,000 reads of 50 documents in the window. Each is a row: its node and ROW_STEPS more, whoever collects it.
+  const N = 2000;
+  const steps = (policies: string, options: Partial<Options>): number => {
+    let least = 0, most = 2_000_000;
+    const store = new MemoryStore();
+    const loader = new Engine({ schema: docs, policies, ...options, store });
+    for (let i = 0; i < N; i++) loader.process(request(i, 'Read', `doc${i % 50}`));
+    // The fewest steps the decision fits in, by bisection. (Each try records its Write: one more event the rescan looks at.)
+    while (most - least > 1) {
+      const mid = (least + most) >> 1;
+      if (outOfSteps(new Engine({ schema: docs, policies, ...options, stepBudget: mid, store }).process(request(N, 'Write', 'x')))) least = mid; else most = mid;
+    }
+    return most;
+  };
+  const indexed = steps(distinct, {}), rescanned = steps(distinct, { incremental: false });
+  assert.ok(indexed >= N * (1 + ROW_STEPS) && indexed <= N * (1 + ROW_STEPS) + 20, `${indexed} steps from the index`);
+  // The rescan also looks at each event once to see that the window is in order.
+  assert.ok(rescanned >= indexed && rescanned <= indexed + N + 60, `${rescanned} steps rescanning`);
+  // The count of calls from the index does not depend on the window.
+  assert.ok(steps(calls, {}) <= 10);
 });

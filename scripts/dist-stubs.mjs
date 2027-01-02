@@ -1,4 +1,4 @@
-// What the published package has in place of the two test-only modules in
+// What the published package has in place of the test-only modules in
 // src/internal/. scripts/build.mjs writes these files into dist/ over what
 // tsc emitted; scripts/pack-check.mjs requires the tarball to hold exactly
 // these bytes, and then proves from the installed package, importing the
@@ -7,7 +7,9 @@
 // In the repository, src/internal/unvalidated.ts lets the conformance tests
 // load a policy set the validator rejects, and src/internal/test-hooks.ts
 // lets the Postgres tests supply a clock, replace a key hash, inject a
-// failure and leave the key lock out. A published build can do none of that:
+// failure and leave the key lock out, and src/internal/assert-incremental.ts
+// lets the tests have every decision evaluated twice and compared. A
+// published build can do none of that:
 // the stubs hold no state and export no way to set any.
 
 /** Path in dist/ -> the whole file. */
@@ -21,6 +23,16 @@ export const validationIsOff = () => false;
 `,
   'internal/unvalidated.d.ts': `/** Published build: always false. Validation cannot be turned off. */
 export declare const validationIsOff: () => boolean;
+`,
+  'internal/assert-incremental.js': `/**
+ * Published build: a decision is reached once. In the repository this module
+ * lets the tests have every decision checked against the rescanning
+ * evaluator; here there is no such switch, and nothing to set.
+ */
+export const assertsIncremental = () => false;
+`,
+  'internal/assert-incremental.d.ts': `/** Published build: always false. Decisions are not evaluated twice. */
+export declare const assertsIncremental: () => boolean;
 `,
   'internal/test-hooks.js': `/**
  * Published build: a store has no test hooks. In the repository this module
@@ -41,6 +53,7 @@ export declare function testHooks(store: object): Readonly<Record<string, undefi
 /** What each stub exports: the only names another shipped file may import from it. */
 export const STUB_EXPORTS = Object.freeze({
   'internal/unvalidated.js': ['validationIsOff'],
+  'internal/assert-incremental.js': ['assertsIncremental'],
   'internal/test-hooks.js': ['testHooks'],
 });
 
@@ -48,4 +61,4 @@ export const STUB_EXPORTS = Object.freeze({
  * Identifiers that exist only in the repository's own versions of those
  * modules. No shipped file may contain one, in code or in a comment.
  */
-export const REPOSITORY_ONLY = Object.freeze(['unsafeSetTestHooks', 'UNVALIDATED', 'unvalidated(']);
+export const REPOSITORY_ONLY = Object.freeze(['unsafeSetTestHooks', 'unsafeAssertIncremental', 'UNVALIDATED', 'unvalidated(']);

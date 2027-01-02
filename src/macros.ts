@@ -8,7 +8,8 @@ import { DogwoodError } from './lexer.ts';
 import { MAX_NODES, conditionSize, exprSize, termSize } from './node-size.ts';
 import { checkTreeDepth } from './limits.ts';
 import { RESERVED_CALL_NAMES, parse } from './parser.ts';
-import type { Binder, Cond, Expr, Macro, MacroArg, NamedArg, Policy, PolicyFile, Term, Window } from './ast.ts';
+import type { Binder, Cond, Expr, Macro, MacroArg, NamedArg, Policy, PolicyFile, Sigil, Term, Window } from './ast.ts';
+import { hasOwn } from './own.ts';
 
 /** `?principal` and `?resource` are Cedar template slots, never macro parameters, in a Cedar expression. */
 const TEMPLATE_SLOTS: readonly string[] = ['principal', 'resource'];
@@ -17,7 +18,7 @@ const TEMPLATE_SLOTS: readonly string[] = ['principal', 'resource'];
 const ONLY_WHITE_SPACE = /^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/;
 
 type Body = { k: 'cedar'; expr: Expr } | { k: 'condition'; cond: Cond } | { k: 'value'; term: Term };
-type Slot = { name: string; sigil?: '?' | '$' };
+type Slot = { name: string; sigil: Sigil };
 /** A call-site argument after its own calls are expanded. */
 type Arg = { k: 'cond'; cond: Cond } | { k: 'term'; term: Term } | { k: 'window'; w: Window };
 
@@ -107,7 +108,7 @@ function checkDef(m: Macro): void {
     else if (!s.sigil) plain(s.name);
   }
   function window(w: Window): void {
-    if ('param' in w) param(w.param);
+    if (hasOwn(w, 'param')) param(w.param);
   }
   const cond = guarded((c: Cond): void => {
     switch (c.c) {
@@ -125,7 +126,7 @@ function checkDef(m: Macro): void {
       case 'call': return nested();
     }
   });
-  function aggregate(t: Term & { t: 'count' | 'sum' | 'aggcall' }): void {
+  function aggregate(t: Extract<Term, { t: 'count' | 'sum' | 'aggcall' }>): void {
     if (t.t === 'aggcall') return nested();
     if (t.t === 'sum') slot(t.v);
     for (const b of t.for) slot(b);
@@ -282,7 +283,7 @@ export function expandPolicies(file: PolicyFile, library: string): Policy[] {
     throw new DogwoodError(`stray macro binder reference \`$${name}\` in a ${position} position outside a macro body`);
   };
   function concreteWindow(w: Window): void {
-    if ('param' in w) strayParam(w.param);
+    if (hasOwn(w, 'param')) strayParam(w.param);
   }
   function concreteSlot(s: Slot): void {
     if (s.sigil === '?') strayParam(s.name);
@@ -399,19 +400,19 @@ export function expandPolicies(file: PolicyFile, library: string): Policy[] {
     const paste = (name: string) => charge(nodes.get(name) ?? 0);
 
     function window(w: Window): Window {
-      if (!('param' in w)) return w;
+      if (!(hasOwn(w, 'param'))) return w;
       const a = argFor(w.param);
       if (a.k !== 'window') throw new DogwoodError(`?${w.param} must be a time interval`);
       return a.w;
     }
-    function slot(s: Slot): { name: string } {
-      if (s.sigil === '$') return { name: gensym(s.name) };
+    function slot(s: Slot): Slot {
+      if (s.sigil === '$') return { name: gensym(s.name), sigil: undefined };
       if (s.sigil === '?') {
         const a = argFor(s.name);
         if (a.k !== 'term' || a.term.t !== 'var') throw new DogwoodError(`?${s.name} must be a bare name`);
-        return { name: a.term.name };
+        return { name: a.term.name, sigil: undefined };
       }
-      return { name: s.name };
+      return { name: s.name, sigil: undefined };
     }
     const binder = (b: Binder): Binder => ({ ...slot(b), type: b.type });
     const named = (fields: NamedArg[]): NamedArg[] => fields.map((n) => ({ path: n.path, value: term(n.value) }));
@@ -463,7 +464,7 @@ export function expandPolicies(file: PolicyFile, library: string): Policy[] {
     if (s.sigil) residue(`unsubstituted reference \`${s.sigil}${s.name}\` in a binder position`);
   }
   function residueWindow(w: Window): void {
-    if ('param' in w) residue(`unsubstituted reference \`?${w.param}\` in a \`within\` position`);
+    if (hasOwn(w, 'param')) residue(`unsubstituted reference \`?${w.param}\` in a \`within\` position`);
   }
   const residueTerm = guarded((t: Term): void => {
     switch (t.t) {

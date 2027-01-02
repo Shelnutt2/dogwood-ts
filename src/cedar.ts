@@ -1,7 +1,8 @@
 /** Evaluator for the Cedar expression language. Type errors throw. */
 import type { Expr, ProviderCall } from './ast.ts';
-import { CedarEvaluationError, EngineLimitError } from './errors.ts';
+import { CedarEvaluationError, EngineLimitError, MAX_HIERARCHY_STEPS } from './errors.ts';
 import { TEXT_PER_STEP, type Budget } from './budget.ts';
+import { own } from './own.ts';
 import { DogwoodError } from './lexer.ts';
 import type { EntityData, Event } from './trace.ts';
 import { entity, equals, extension, ipInRange, kindOf, long, memberKey, memberKeys, uid, type Value } from './values.ts';
@@ -11,11 +12,18 @@ export interface Ctx {
   entities: Map<string, EntityData>;
   /** Parent uids of an entity or action. */
   parents: (id: string) => string[];
+  /**
+   * The decision's view of the entity hierarchy: what each entity is a
+   * descendant of, worked out once. The engine makes one for every
+   * evaluation; given `undefined`, `evaluate` and `authorize` make one from
+   * `parents` on first use and keep it here.
+   */
+  hierarchy: Hierarchy | undefined;
   temporal: (c: Extract<Expr, { t: 'temporal' }>) => boolean;
-  /** The value of an information-provider call (see providers.ts). Absent when providers are not in use. */
-  provider?: (call: ProviderCall) => Value;
+  /** The value of an information-provider call (see providers.ts). Undefined when providers are not in use. */
+  provider: ((call: ProviderCall) => Value) | undefined;
   /** The decision's step budget: every expression node, member compared and hierarchy edge walked is charged to it. */
-  budget?: Budget;
+  budget: Budget | undefined;
 }
 /** A Cedar evaluation error: the only kind `onPolicyError: 'skip'` may skip. */
 const fail = (m: string): never => { throw new CedarEvaluationError(m); };
@@ -43,65 +51,91 @@ const text = (v: Value): string => (typeof v === 'string' ? v : fail(`expected a
 const i64 = (n: bigint): bigint => (n >= -(2n ** 63n) && n < 2n ** 63n ? n : fail('overflow'));
 const checked = (n: bigint): Value => (n >= -(2n ** 63n) && n < 2n ** 63n ? long(n) : fail('integer overflow'));
 
-/**
- * Most hierarchy edges one `in` test may follow. An event holds at most
- * 100,000 values (entities and their parents included), so no request the
- * engine admits comes near it; a walk that does is not evaluated, and that
- * is a deny whatever `onPolicyError` says. Inside a decision every edge is
- * also charged to the step budget, which is the smaller bound by default;
- * this one is what bounds a walk made with no budget.
- */
-export const MAX_HIERARCHY_STEPS = 1_000_000;
+export { MAX_HIERARCHY_STEPS };
 
 /**
- * Is `child` equal to, or a descendant of, `ancestor`? An iterative walk
- * that visits each entity once, so a cycle ends it and no number of parents
- * can overflow the stack. One step of `budget` per edge followed.
+ * The entity hierarchy as one decision sees it. Cedar works out, for every
+ * entity, everything it is a descendant of before it evaluates a policy, and
+ * `in` is then a lookup; this does the same on demand: the first `in` asked
+ * of an entity walks the hierarchy above it once (iteratively, each entity
+ * visited once, so a cycle ends the walk and no number of parents can
+ * overflow the stack) and keeps the set, and every later `in` on that entity
+ * is one lookup. However many policies ask, the walk is paid for once.
+ *
+ * Charged to the budget: one step for every edge followed when a set is
+ * built (and one for every 256 characters of a long parent uid), and one
+ * step for every lookup.
  */
-export function isIn(child: string, ancestor: string, parents: (id: string) => string[], budget?: Budget): boolean {
-  if (child === ancestor) return true;
-  const seen = new Set<string>([child]);
-  const todo = [child];
-  let steps = 0;
-  while (todo.length) {
-    const up = parents(todo.pop()!);
-    for (let i = 0; i < up.length; i++) {
-      if (++steps > MAX_HIERARCHY_STEPS) throw new EngineLimitError('hierarchy-budget', `an entity hierarchy walk followed more than ${MAX_HIERARCHY_STEPS} edges`);
-      budget?.charge(1);
-      const x = up[i]!;
-      if (x === ancestor) return true;
-      if (!seen.has(x)) { seen.add(x); todo.push(x); }
-    }
+export class Hierarchy {
+  private readonly parents: (id: string) => readonly string[];
+  private readonly budget: Budget | undefined;
+  /** Entity uid to the uids of everything it is a descendant of, itself included. Made at the first `in`: most decisions ask none. */
+  private closures: Map<string, Set<string>> | undefined = undefined;
+  /** Entity uid to its parents' uids, as `parents` gave them the first time. */
+  private ups: Map<string, readonly string[]> | undefined = undefined;
+
+  constructor(parents: (id: string) => readonly string[], budget?: Budget) {
+    this.parents = parents;
+    this.budget = budget;
   }
-  return false;
+
+  /** `id` and everything it is a descendant of. Built on first use. */
+  above(id: string): Set<string> {
+    const closures = this.closures ??= new Map<string, Set<string>>(), ups = this.ups ??= new Map<string, readonly string[]>();
+    const known = closures.get(id);
+    if (known) return known;
+    const budget = this.budget, parents = this.parents;
+    const seen = new Set<string>([id]);
+    const todo = [id];
+    let steps = 0;
+    while (todo.length) {
+      const at = todo.pop()!;
+      let up = ups.get(at);
+      if (!up) ups.set(at, up = parents(at));
+      if ((steps += up.length) > MAX_HIERARCHY_STEPS) throw new EngineLimitError('hierarchy-budget', `an entity hierarchy walk followed more than ${MAX_HIERARCHY_STEPS} edges`);
+      budget?.charge(up.length);
+      for (let i = 0; i < up.length; i++) {
+        const x = up[i]!;
+        if (budget && x.length > TEXT_PER_STEP) budget.charge(Math.floor(x.length / TEXT_PER_STEP));
+        if (!seen.has(x)) { seen.add(x); todo.push(x); }
+      }
+    }
+    closures.set(id, seen);
+    return seen;
+  }
+
+  /** Is `child` equal to, or a descendant of, `ancestor`? */
+  isIn(child: string, ancestor: string): boolean {
+    if (child === ancestor) return true;
+    this.budget?.charge(1);
+    return this.above(child).has(ancestor);
+  }
 }
-/** `id` and everything it is a descendant of. One step per edge walked. */
-function ancestry(id: string, parents: (id: string) => string[], budget: Budget | undefined): Set<string> {
-  const seen = new Set<string>([id]);
-  const todo = [id];
-  let steps = 0;
-  while (todo.length) {
-    const up = parents(todo.pop()!);
-    for (let i = 0; i < up.length; i++) {
-      if (++steps > MAX_HIERARCHY_STEPS) throw new EngineLimitError('hierarchy-budget', `an entity hierarchy walk followed more than ${MAX_HIERARCHY_STEPS} edges`);
-      budget?.charge(1);
-      const x = up[i]!;
-      if (!seen.has(x)) { seen.add(x); todo.push(x); }
-    }
-  }
-  return seen;
+
+/** The hierarchy of the decision `cx` belongs to: the one it was given, or one made from its `parents` and kept. */
+export function hierarchyOf(cx: Ctx): Hierarchy {
+  return cx.hierarchy ?? (cx.hierarchy = new Hierarchy(cx.parents, cx.budget));
+}
+
+/**
+ * Is `child` equal to, or a descendant of, `ancestor`? For a caller outside
+ * a decision: the hierarchy above `child` is walked once for this question.
+ * Inside a decision the engine asks its `Hierarchy`, which remembers.
+ */
+export function isIn(child: string, ancestor: string, parents: (id: string) => readonly string[], budget?: Budget): boolean {
+  return new Hierarchy(parents, budget).isIn(child, ancestor);
 }
 
 export function evaluate(e: Expr, cx: Ctx): Value {
   const go = (x: Expr) => evaluate(x, cx);
-  const parents = cx.parents, budget = cx.budget;
+  const budget = cx.budget;
   budget?.charge(1);
   switch (e.t) {
     case 'lit': return e.v;
     case 'var': {
       if (e.name === 'context') return { k: 'record', fields: cx.event.context };
       if (e.name === 'action') return entity(cx.event.ns, cx.event.action);
-      const v = cx.event[e.name];
+      const v = own(cx.event, e.name);
       return v ? entity(v.type, v.id) : fail(`the request has no ${e.name}`);
     }
     case 'or': return bool(go(e.l)) || bool(go(e.r));
@@ -132,13 +166,13 @@ export function evaluate(e: Expr, cx: Ctx): Value {
     case 'is': {
       const o = as(go(e.e), 'entity');
       if (o.type !== e.type) return false;
-      return e.in ? inValue(o, go(e.in), parents, budget) : true;
+      return e.in ? inValue(o, go(e.in), hierarchyOf(cx), budget) : true;
     }
     case 'bin': {
       const l = go(e.l), r = go(e.r);
       if (e.op === '==') return equals(l, r, budget);
       if (e.op === '!=') return !equals(l, r, budget);
-      if (e.op === 'in') return inValue(as(l, 'entity'), r, parents, budget);
+      if (e.op === 'in') return inValue(as(l, 'entity'), r, hierarchyOf(cx), budget);
       if (e.op === '+' || e.op === '-' || e.op === '*') {
         const a = num(l, 'long'), b = num(r, 'long');
         return checked(e.op === '+' ? a + b : e.op === '-' ? a - b : a * b);
@@ -150,7 +184,7 @@ export function evaluate(e: Expr, cx: Ctx): Value {
     }
     case 'method': {
       if (e.name === 'hasTag' || e.name === 'getTag') {
-        const tags = cx.entities.get(uid(as(go(e.e), 'entity')))?.tags;
+        const tags = own(cx.entities.get(uid(as(go(e.e), 'entity'))), 'tags');
         if (e.args.length !== 1) fail(`${e.name} takes 1 argument`);
         const key = text(go(e.args[0]!));
         return e.name === 'hasTag' ? Boolean(tags?.has(key)) : tags?.get(key) ?? fail(`no tag '${key}'`);
@@ -171,14 +205,14 @@ export function evaluate(e: Expr, cx: Ctx): Value {
 }
 const order = (op: string, a: bigint, b: bigint): boolean => (op === '<' ? a < b : op === '<=' ? a <= b : op === '>' ? a > b : a >= b);
 
-function inValue(l: Extract<Obj, { k: 'entity' }>, r: Value, parents: (id: string) => string[], budget: Budget | undefined): boolean {
+function inValue(l: Extract<Obj, { k: 'entity' }>, r: Value, hierarchy: Hierarchy, budget: Budget | undefined): boolean {
   const targets = typeof r === 'object' && r.k === 'set' ? r.items : [r];
   budget?.charge(targets.length);
   const ids = targets.map((t) => uid(as(t, 'entity')));
   if (ids.length === 0) return false;
-  if (ids.length === 1) return isIn(uid(l), ids[0]!, parents, budget);
-  // Against many targets the hierarchy above `l` is walked once, not once for each.
-  const above = ancestry(uid(l), parents, budget);
+  const child = uid(l);
+  if (ids.length === 1) return hierarchy.isIn(child, ids[0]!);
+  const above = hierarchy.above(child);
   return ids.some((t) => above.has(t));
 }
 

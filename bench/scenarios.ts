@@ -148,6 +148,7 @@ function worstCases(quick: boolean): Scenario[] {
     ({ kind: 'probe', id: `probe-${name}`, group: GROUPS.worst, title, probe: name, quick, budgetMs: budgetS * S });
   return [
     probe('step-budget', 'How long a decision that runs out of steps takes to come back', quick ? 60 : 600),
+    probe('budget-worst', 'The slowest decision the default options allow, and the ordinary workloads the default budget admits', quick ? 120 : 600),
     probe('rule-limit', 'How many temporal rules a pinned event schema admits, and what a decision costs under them', quick ? 60 : 420),
     probe('rescan-read', 'What the rescanning evaluator pays for each stored event', quick ? 60 : 300),
     probe('load-actions', 'Policy load time against the number of actions', quick ? 60 : 300),

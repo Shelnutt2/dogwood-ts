@@ -18,6 +18,7 @@ import { DogwoodError } from './lexer.ts';
 import { MAX_NODES, conditionSize, termSize } from './node-size.ts';
 import type { EventSchema, Pin, Schema } from './schema.ts';
 import { uid } from './values.ts';
+import { hasOwn } from './own.ts';
 
 /** The names bound around a node, innermost first, and whether each is a `Timepoint`. */
 type Scope = { name: string; timepoint: boolean; outer: Scope } | null;
@@ -137,7 +138,7 @@ export function leafCosts(leaves: Cond[], schema: Schema, events: EventSchema): 
       if (copies > MAX_NODES) { charged = OVER; return; }
       let size = 1;
       let extra = 0;
-      if ('t' in at) {
+      if (hasOwn(at, 't')) {
         const t = at.t;
         if (t.t === 'arith') todo.push({ t: t.l, scope, copies }, { t: t.r, scope, copies });
         else if (t.t === 'count' || t.t === 'sum') {

@@ -49,7 +49,7 @@ npm run differential -- --seed 1 --cases 2000 --mode mutate         # mutants of
 npm run differential -- --seed 1 --cases 5000 --mode mutate-schema  # the same cases with the schemas mutated
 npm run differential -- --mode corpus                               # the corpus cases as they are
 npm run differential -- --replay <reproducer directory>             # one case again
-DOGWOOD_ASSERT_INCREMENTAL=1 npm run differential -- --seed 1 --cases 5000 --mode gen   # and every decision by the rescan too
+node --import ./test/assert-incremental.ts test/differential/run.ts --seed 1 --cases 5000 --mode gen   # and every decision by the rescan too
 ```
 
 (`npm run differential` is `node test/differential/run.ts`.) Other flags:
@@ -123,8 +123,9 @@ Backwards timestamps are allowed in the comparison only when the generated
 trace has them (`monotonicTime: false`), since the CLI accepts any order.
 
 Every run uses the engine as it ships, so decisions are reached by the
-incremental evaluator wherever it applies. With `DOGWOOD_ASSERT_INCREMENTAL=1`
-every decision is also reached by the rescan, and a difference between the two
+incremental evaluator wherever it applies. With `test/assert-incremental.ts`
+loaded first (`node --import ./test/assert-incremental.ts ...`; the engine
+reads no environment variable) every decision is also reached by the rescan, and a difference between the two
 is a deny with an error, which then differs from the reference and is
 reported like any disagreement.
 
@@ -137,7 +138,7 @@ determining policies, whether it reported an evaluation error) and the events
 it refused. `test/differential/recorded.test.ts` regenerates the cases,
 checks a digest of them against the recording, and compares all three runs
 with it, on every `npm test`; CI runs it a second time with
-`DOGWOOD_ASSERT_INCREMENTAL=1`. After a change to the generator:
+`--import ./test/assert-incremental.ts`. After a change to the generator:
 
 ```
 DOGWOOD_BIN=... node test/differential/run.ts --seed 1 --cases 1000 --mode gen --record
@@ -304,6 +305,10 @@ the entry in `compare.ts` and the paragraph here.
   the key's history. It needs input that both the reference's live authorizer
   and dogwood-ts's default refuse, and cannot arise with `monotonicTime` on
   (README, "Time is per partition key, and never runs backwards on a key").
+  `test/reference-differential.ts` holds the hand-written side of it: 180
+  cases named `unordered:` (three operators, six pin layouts, ten orders),
+  recorded from the reference, of which exactly 40 differ, each named with
+  the reference's verdict (security review G-33).
 
 The third run's differences are by design too, and are counted rather than
 classed: under the default `onHistoryGap: 'deny'`, a decision after a refused

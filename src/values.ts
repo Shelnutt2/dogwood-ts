@@ -163,8 +163,25 @@ function sameMembers(xs: readonly Value[], ys: readonly Value[], budget: Budget 
 }
 
 /**
+ * Sort the keys of a set's members or a record's fields, which is what makes
+ * the key of the whole the same in whatever order they were given. A sort
+ * makes about n log n comparisons, and each may read two keys to their end
+ * (keys that share a long prefix are the expensive ones), so that is what is
+ * charged: a step for every 256 characters of key, log2 n times over.
+ */
+function sorted(keys: string[], budget: Budget | undefined): string[] {
+  if (budget && keys.length > 1) {
+    let chars = 0;
+    for (const k of keys) chars += k.length;
+    if (chars > TEXT_PER_STEP) budget.charge(Math.floor(chars / TEXT_PER_STEP) * Math.ceil(Math.log2(keys.length)));
+  }
+  return keys.sort();
+}
+
+/**
  * A text that two values share exactly when `equals` holds for them. Charges
- * one step per set member and record field, and for long strings.
+ * one step per set member and record field, for long strings, and for the
+ * sort that puts members and fields in one order.
  */
 export function valueKey(v: Value, budget?: Budget): string {
   if (typeof v !== 'object') {
@@ -177,11 +194,11 @@ export function valueKey(v: Value, budget?: Budget): string {
       return `e${v.type}::${JSON.stringify(v.id)}`;
     case 'set': {
       budget?.charge(v.items.length);
-      return `[${[...new Set(v.items.map((x) => valueKey(x, budget)))].sort().join(',')}]`;
+      return `[${sorted([...new Set(v.items.map((x) => valueKey(x, budget)))], budget).join(',')}]`;
     }
     case 'record': {
       budget?.charge(v.fields.size);
-      return `{${[...v.fields].map(([k, x]) => `${JSON.stringify(k)}:${valueKey(x, budget)}`).sort().join(',')}}`;
+      return `{${sorted([...v.fields].map(([k, x]) => `${JSON.stringify(k)}:${valueKey(x, budget)}`), budget).join(',')}}`;
     }
     case 'ip': return `i${v.bits}:${v.v}/${v.prefix}`;
     default: return `${v.k}${v.v}`;
@@ -202,6 +219,16 @@ export function memberKeys(items: readonly Value[], budget?: Budget): Set<string
 }
 
 /**
+ * Characters a `like` search reads for one step. A power of two. A search
+ * reads a character in 5 to 15 ns (measured; it follows the pattern's failure
+ * table as it goes), where comparing two strings outright (`TEXT_PER_STEP`)
+ * takes a small fraction of one: a step is about the same time either way
+ * (test/incremental/measure.ts, `--only worst`).
+ */
+export const LIKE_CHARS_PER_STEP = 32;
+const LIKE_SHIFT = 5;
+
+/**
  * Cedar `like`: `*` matches any run of characters; `literalStars` are offsets
  * of `\\*` escapes. The pattern is cut at its wildcards: the first piece must
  * start the input, the last must end it, and the pieces between are found left
@@ -209,44 +236,54 @@ export function memberKeys(items: readonly Value[], budget?: Budget): Set<string
  * O(pattern + input) whatever the two are, with no regular expression and no
  * backtracking for hostile input to exploit. (Retrying from the last wildcard,
  * the usual loop, takes pattern x input steps on `*a*a*a...b` against `aaaa...`.)
- * With a `budget`, the text read is charged to it: one step per 256 characters.
+ *
+ * With a `budget`, what the match reads is charged to it, in proportion to
+ * the work: a step for every 256 characters of the pattern and the input
+ * (the two ends are compared outright), and a step for every
+ * `LIKE_CHARS_PER_STEP` characters a search between two wildcards reads,
+ * charged search by search.
  */
 export function likeMatcher(pattern: string, literalStars: number[]): (s: string, budget?: Budget) => boolean {
   const literal = new Set(literalStars);
   const pieces: string[] = [];
   let from = 0;
   for (let i = 0; i < pattern.length; i++) {
-    if (pattern[i] === '*' && !literal.has(i)) { pieces.push(pattern.slice(from, i)); from = i + 1; }
+    if (pattern.charCodeAt(i) === 42 && !literal.has(i)) { pieces.push(pattern.slice(from, i)); from = i + 1; }
   }
   pieces.push(pattern.slice(from));
   const charge = (s: string, budget: Budget | undefined): void => budget?.charge((pattern.length + s.length) >>> 8);
   if (pieces.length === 1) return (s, budget) => { charge(s, budget); return s === pattern; };
   const first = pieces[0]!, last = pieces[pieces.length - 1]!;
-  // The pieces strictly between two wildcards, with their KMP failure tables.
+  // The pieces strictly between two wildcards: their characters, and their KMP failure tables.
   const middle = pieces.slice(1, -1).filter((p) => p.length > 0).map((p) => {
-    const fail = new Int32Array(p.length);
+    const codes = new Uint16Array(p.length), fail = new Int32Array(p.length);
+    for (let i = 0; i < p.length; i++) codes[i] = p.charCodeAt(i);
     for (let i = 1, k = 0; i < p.length; i++) {
-      while (k > 0 && p[i] !== p[k]) k = fail[k - 1]!;
-      if (p[i] === p[k]) k++;
+      while (k > 0 && codes[i] !== codes[k]) k = fail[k - 1]!;
+      if (codes[i] === codes[k]) k++;
       fail[i] = k;
     }
-    return { p, fail };
+    return { codes, fail };
   });
   return (s, budget) => {
     charge(s, budget);
     if (s.length < first.length + last.length || !s.startsWith(first) || !s.endsWith(last)) return false;
-    let at = first.length;
+    let at = first.length, read = 0;
     const end = s.length - last.length;
-    for (const { p, fail } of middle) {
+    for (const { codes, fail } of middle) {
       // The leftmost occurrence at or after `at` that ends by `end`: taking it leaves the most room for the rest.
-      let k = 0, found = -1;
-      for (let i = at; i < end; i++) {
-        while (k > 0 && s[i] !== p[k]) k = fail[k - 1]!;
-        if (s[i] === p[k]) k++;
-        if (k === p.length) { found = i + 1; break; }
+      const m = codes.length;
+      let k = 0, i = at;
+      for (; i < end; i++) {
+        const c = s.charCodeAt(i);
+        while (k > 0 && c !== codes[k]) k = fail[k - 1]!;
+        if (c === codes[k]) k++;
+        if (k === m) break;
       }
-      if (found < 0) return false;
-      at = found;
+      // What this search read, less what is carried to the next (under a step's worth).
+      if (budget) { read += Math.min(i + 1, end) - at; if (read >= LIKE_CHARS_PER_STEP) { budget.charge(read >>> LIKE_SHIFT); read &= LIKE_CHARS_PER_STEP - 1; } }
+      if (k !== m) return false;
+      at = i + 1;
     }
     return true;
   };

@@ -16,6 +16,7 @@
  */
 import type { Cond, Expr, MacroArg, ProviderArgExpr, Term } from './ast.ts';
 import { DogwoodError } from './lexer.ts';
+import { own } from './own.ts';
 
 /** `dogwood_syntax::DEFAULT_MAX_DEPTH`. */
 export const MAX_DEPTH = 32;
@@ -153,7 +154,7 @@ export function treeDepth(root: Expr | Cond | Term, kind: 'expr' | 'cond' | 'ter
     if (at.k === 'expr') {
       const e = at.n;
       switch (e.t) {
-        case 'lit': if (e.ext) leaf(depth + 1); break;
+        case 'lit': if (own(e, 'ext')) leaf(depth + 1); break;
         case 'var':
         case 'slot': break;
         case 'or':

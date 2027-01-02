@@ -120,11 +120,10 @@ jobs:
       # 1,000 generated cases is recorded in the repository
       # (test/fixtures/differential-reference.json), and the unit tests above
       # have compared every decision with it. This compares them again with
-      # every decision also reached by the rescan.
+      # every decision also reached by the rescan: test/assert-incremental.ts,
+      # loaded first, is what turns that on (the engine reads no environment).
       - name: Generated differential against the recorded reference verdicts, with the incremental assertion
-        env:
-          DOGWOOD_ASSERT_INCREMENTAL: '1'
-        run: node --test test/differential/recorded.test.ts
+        run: node --import ./test/assert-incremental.ts --test test/differential/recorded.test.ts
 
       # Crashes, hangs and super-linear parsing: any finding fails the job.
       # The reference corpora are read as seeds, as data.

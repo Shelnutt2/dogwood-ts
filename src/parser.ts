@@ -1,5 +1,6 @@
 import { Cursor, DogwoodError, lex } from './lexer.ts';
-import type { ActionScope, Binder, Cond, EntityScope, Expr, Macro, MacroArg, NamedArg, Policy, PolicyFile, Term, Window } from './ast.ts';
+import { own } from './own.ts';
+import type { ActionScope, Binder, Cond, EntityScope, Expr, Macro, MacroArg, NamedArg, Policy, PolicyFile, Sigil, Term, Window } from './ast.ts';
 import { entity, extension, likeMatcher, long } from './values.ts';
 import { POLICY_KEYWORDS, TEMPORAL_KEYWORDS, checkNesting, checkTreeDepth } from './limits.ts';
 
@@ -15,7 +16,7 @@ function intLit(c: Cursor, negative: boolean): bigint {
 }
 function str(c: Cursor): string {
   if (c.peek().k !== 'string') c.fail('expected a string');
-  if (c.peek().stars) c.fail('`\\*` is only a valid escape in a `like` pattern');
+  if (own(c.peek(), 'stars')) c.fail('`\\*` is only a valid escape in a `like` pattern');
   return c.next().v;
 }
 
@@ -68,14 +69,13 @@ function rel(c: Cursor): Expr {
   if (c.eat('like')) {
     if (c.peek().k !== 'string') c.fail('expected a pattern');
     const p = c.next();
-    return { t: 'like', e: l, matches: likeMatcher(p.v, p.stars ?? []), pattern: p.v, stars: p.stars ?? [] };
+    const stars = own(p, 'stars') ?? [];
+    return { t: 'like', e: l, matches: likeMatcher(p.v, stars), pattern: p.v, stars };
   }
   if (c.eat('is')) {
     const parts = [c.ident()];
     while (c.eat('::')) parts.push(c.ident());
-    const node: Expr = { t: 'is', e: l, type: parts.join('::') };
-    if (c.eat('in')) node.in = add(c);
-    return node;
+    return { t: 'is', e: l, type: parts.join('::'), in: c.eat('in') ? add(c) : undefined };
   }
   for (const op of ['==', '!=', '<=', '>=', '<', '>', 'in']) {
     if (c.eat(op)) return { t: 'bin', op, l, r: add(c) };
@@ -264,8 +264,8 @@ function interval(c: Cursor): { seconds: number } {
   }
   const unit = c.ident();
   // A unit is one of the four letters: `constructor` and the like are names `UNITS` has only by inheritance.
-  if (!Object.hasOwn(UNITS, unit)) c.fail('bad time interval');
-  const mult = UNITS[unit]!;
+  const mult = own(UNITS, unit);
+  if (mult === undefined) return c.fail('bad time interval');
   // Only a count the reference's 64-bit integer cannot hold is refused here, as it refuses it
   // (`integer literal ... is out of range`).
   if (digits.length > 19 || BigInt(digits) > (negative ? 2n ** 63n : 2n ** 63n - 1n)) c.fail('bad time interval');
@@ -274,11 +274,11 @@ function interval(c: Cursor): { seconds: number } {
   if (negative) return { seconds: -Math.min(n * mult, Number.MAX_SAFE_INTEGER) };
   return { seconds: n * mult };
 }
-function slot(c: Cursor): { name: string; sigil?: '?' | '$' } {
+function slot(c: Cursor): { name: string; sigil: Sigil } {
   const t = c.peek();
   if (t.k === 'param') { c.next(); return { name: t.v, sigil: '?' }; }
   if (t.k === 'binder') { c.next(); return { name: t.v, sigil: '$' }; }
-  return { name: c.ident() };
+  return { name: c.ident(), sigil: undefined };
 }
 function binder(c: Cursor): Binder {
   c.expect('(');
@@ -314,7 +314,7 @@ function comparison(c: Cursor): Cond {
  */
 const failedAt = new WeakMap<DogwoodError, number>();
 /** The failure that read the most input: the one to report when no alternative parses. */
-interface Farthest { e?: DogwoodError; at: number }
+interface Farthest { e: DogwoodError | undefined; at: number }
 /** `attempt`, keeping the failure in `far` if it got at least as far as the ones before it (the later alternative is the more specific one). */
 function alternative<T>(c: Cursor, far: Farthest, f: () => T): T | null {
   const save = c.i;
@@ -377,7 +377,7 @@ function call(c: Cursor): Cond {
  */
 function atom(c: Cursor): Cond {
   const t = c.peek();
-  const far: Farthest = { at: c.i };
+  const far: Farthest = { e: undefined, at: c.i };
   const cmp = alternative(c, far, (): Cond => {
     const l = arith(c);
     const op = CMP.find((o) => c.eat(o));
@@ -410,7 +410,7 @@ function atom(c: Cursor): Cond {
  */
 function operand(c: Cursor): Cond {
   const t = c.peek();
-  const far: Farthest = { at: c.i };
+  const far: Farthest = { e: undefined, at: c.i };
   let r: Cond | null = null;
   if (c.is('(')) r = alternative(c, far, () => { c.next(); const inner = condition(c); c.expect(')'); return inner; });
   else if (t.k === 'ident' && t.v === 'tp' && c.is('(', 1)) r = alternative(c, far, () => tpOp(c));
@@ -454,15 +454,15 @@ function macroArgsOnce(c: Cursor): MacroArg[] {
   const ends = () => c.is(',') || c.is(')');
   while (!c.eat(')')) {
     const int = signedInterval(c) ? 1 : 0;
-    if (c.peek(int).k === 'int' && c.peek(int + 1).k === 'ident' && c.peek(int + 1).v in UNITS) out.push({ window: interval(c) });
+    if (c.peek(int).k === 'int' && c.peek(int + 1).k === 'ident' && own(UNITS, c.peek(int + 1).v) !== undefined) out.push({ window: interval(c), cond: undefined, term: undefined });
     else {
-      const far: Farthest = { at: c.i };
+      const far: Farthest = { e: undefined, at: c.i };
       const cond = alternative(c, far, () => { const x = condition(c); if (!ends()) c.fail(`expected ',' or ')'`); return x; });
       // `?x` is ambiguous until expansion: keep it as both.
       if (cond?.c === 'sigil') out.push({ cond, term: { t: 'param', name: cond.name }, window: { param: cond.name } });
-      else if (cond?.c === 'call') out.push({ cond, term: { t: 'aggcall', name: cond.name, args: cond.args } });
-      else if (cond) out.push({ cond });
-      else out.push({ term: alternative(c, far, () => { const x = term(c); if (!ends()) c.fail(`expected ',' or ')'`); return x; }) ?? noAlternative(c, far, 'expected a term') });
+      else if (cond?.c === 'call') out.push({ window: undefined, cond, term: { t: 'aggcall', name: cond.name, args: cond.args } });
+      else if (cond) out.push({ window: undefined, cond, term: undefined });
+      else out.push({ window: undefined, cond: undefined, term: alternative(c, far, () => { const x = term(c); if (!ends()) c.fail(`expected ',' or ')'`); return x; }) ?? noAlternative(c, far, 'expected a term') });
     }
     if (!c.is(')')) { c.expect(','); if (c.is(')')) c.fail('expected an argument'); }
   }
@@ -553,7 +553,7 @@ function termOnce(c: Cursor): Term {
 
 // ---------------------------------------------------------------- policies
 
-interface Scope { principal?: EntityScope; action?: ActionScope; resource?: EntityScope }
+interface Scope { principal: EntityScope | undefined; action: ActionScope | undefined; resource: EntityScope | undefined }
 const SCOPE_OPS = ['<=', '>=', '!=', '==', '<', '>', 'in', '='];
 /** A scope error, at the offset of the scope variable it is about. */
 function scopeError(message: string, at: number): never { throw new DogwoodError(`${message} at offset ${at}`); }
@@ -609,11 +609,12 @@ function scopeVariable(c: Cursor, scope: Scope, late: DogwoodError[]): void {
     else scope.action = { op: 'in', targets: (operand.t === 'set' ? operand.items : [operand]).map((e) => scopeEntity(e, name, at, late)) };
     return;
   }
-  const s: EntityScope = {};
-  if (is !== undefined) s.is = is;
-  if (operand) { s.op = op === '==' ? '==' : 'in'; s.target = scopeEntity(operand, name, at, late); }
-  scope[name] = s;
+  scope[name] = operand
+    ? { is, op: op === '==' ? '==' : 'in', target: scopeEntity(operand, name, at, late) }
+    : { is, op: undefined, target: undefined };
 }
+/** The scope of a variable the policy does not constrain. */
+const anyEntity = (): EntityScope => ({ is: undefined, op: undefined, target: undefined });
 function policy(c: Cursor, late: DogwoodError[]): Policy {
   const annotations: Record<string, string> = {};
   while (c.peek().k === 'annot' || c.is('@')) {
@@ -627,17 +628,17 @@ function policy(c: Cursor, late: DogwoodError[]): Policy {
   if (effect !== 'permit' && effect !== 'forbid') c.fail(`expected 'permit' or 'forbid'`);
   c.expect('(');
   // Any of the three variables, in any order, separated by commas, with one optional trailing comma.
-  const scope: Scope = {};
+  const scope: Scope = { principal: undefined, action: undefined, resource: undefined };
   const slots: DogwoodError[] = [];
   if (!c.is(')') && !c.is(',')) {
     scopeVariable(c, scope, slots);
     while (c.is(',') && !c.is(')', 1)) { c.next(); scopeVariable(c, scope, slots); }
   }
   c.eat(','); c.expect(')');
-  if (slots[0]) late.push(slots[0]);
-  const principal = scope.principal ?? {};
+  if (slots.length) late.push(slots[0]!);
+  const principal = scope.principal ?? anyEntity();
   const action: ActionScope = scope.action ?? { op: 'any' };
-  const resource = scope.resource ?? {};
+  const resource = scope.resource ?? anyEntity();
   const conditions: Policy['conditions'] = [];
   while (!c.eat(';')) {
     const kw = c.ident();
@@ -669,7 +670,7 @@ function macro(c: Cursor): Macro {
     if (!c.is(')')) { c.expect(','); if (c.peek().k !== 'param') c.fail('expected a ?parameter'); }
   }
   c.expect('{');
-  const m: Macro = { dialect, name, params };
+  const m: Macro = { dialect, name, params, cond: undefined, expr: undefined };
   if (dialect === 'temporal') {
     // As the reference reads a body: a value when all of it is arithmetic over at least one aggregation
     // (a macro call is one), else a condition; a value with no aggregation that is no condition either is refused.
@@ -703,6 +704,6 @@ export function parse(source: string): PolicyFile {
     if (c.is('def')) out.macros.push(macro(c));
     else out.policies.push(policy(c, late));
   }
-  if (late[0]) throw late[0];
+  if (late.length) throw late[0]!;
   return out;
 }

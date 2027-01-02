@@ -14,9 +14,11 @@
  * Most cases end with a request whose verdict shows whether the event before
  * it entered history: a `forbid` that fires only if it did.
  *
- * Two more groups: `time:` (events out of order in time, within a key and
- * across keys) and `trace:` (59 spellings of one trace line, to hold the
- * trace reader to the reference's).
+ * Three more groups: `time:` (events out of order in time, within a key and
+ * across keys), `unordered:` (`previous`, `since` and `formerly` over a key
+ * whose own timestamps go backwards, under each pin layout; only
+ * `monotonicTime: false` takes such a trace) and `trace:` (59 spellings of
+ * one trace line, to hold the trace reader to the reference's).
  */
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -38,6 +40,12 @@ export interface Case {
    * is still recorded, and the two must differ in exactly this way.
    */
   differsByDesign?: { output: string; why: string };
+  /**
+   * Engine options the case needs, on our side only. `monotonicTime: false` is how a trace whose
+   * timestamps go backwards on one key is taken at all: the reference's `replay` checks no order.
+   * A case with options is decided twice, from the index and by rescanning, and the two must agree.
+   */
+  options?: { monotonicTime?: boolean };
 }
 
 // ---------------------------------------------------------------- fail-closed decisions
@@ -299,6 +307,105 @@ const TIME: Case[] = [
   timed('another key stamped a year ahead', [at(10 + 365 * 86400, 'Read', 'request', 'mallory'), at(11, 'Read', 'response'), at(13, 'Write', 'request')]),
   timed('the window boundary', [at(0, 'Read', 'response'), at(3600, 'Write', 'request'), at(3601, 'Write', 'request')]),
 ];
+
+// ---------------------------------------------------------------- a key whose own timestamps go backwards
+
+const ORDERED = `namespace App { entity User; entity Doc;
+ type In = { doc: String, n: Long };
+ action "Read", "Write", "Pay" appliesTo { principal: [User], resource: [Doc], context: { input: In } };
+}`;
+const LOGGED = 'requestId: String, sessionId: String,';
+const eventKinds = (request: string, others = request): string =>
+  `decision event <A>::request {\n    ...inputs(A),\n    ${request}\n}\nevent <A>::response {\n    ...inputs(A), ...outputs(A),\n    ${others}\n}\nevent <A>::error {\n    ...inputs(A),\n    ${others}\n}\n`;
+/** How the events are pinned. The first four make the pin the partition key; the last two leave one history for all. */
+const PIN_LAYOUTS: [name: string, eventSchema: string | undefined][] = [
+  ['principal pin', undefined],
+  ['resource pin', eventKinds(`callerPrincipal: principalType(A), pin callerResource: resourceType(A) = resource, ${LOGGED}`)],
+  ['principal and resource pins', eventKinds(`pin callerPrincipal: principalType(A) = principal, pin callerResource: resourceType(A) = resource, ${LOGGED}`)],
+  ['context pin', eventKinds('callerPrincipal: principalType(A), callerResource: resourceType(A), pin sessionId: String = context.input.doc, requestId: String,')],
+  ['no pin', eventKinds(`callerPrincipal: principalType(A), callerResource: resourceType(A), ${LOGGED}`)],
+  ['principal pin on requests only', eventKinds(`pin callerPrincipal: principalType(A) = principal, callerResource: resourceType(A), ${LOGGED}`, `callerPrincipal: principalType(A), callerResource: resourceType(A), ${LOGGED}`)],
+];
+const FORBID_WRITE = (condition: string): string => `forbid (principal, action == App::Action::"Write", resource) when temporal { ${condition} };`;
+const OVER_HISTORY: [name: string, policies: string][] = [
+  ['previous', `permit (principal, action, resource);\n${FORBID_WRITE('previous within 5s App::Action::"Read"::request{ }')}`],
+  ['since', `permit (principal, action, resource);\n${FORBID_WRITE('App::Action::"Write"::request{ } since within 5s App::Action::"Read"::request{ }')}\n${FORBID_WRITE('!App::Action::"Pay"::request{ } since within 5s App::Action::"Read"::request{ }')}`],
+  ['formerly', `permit (principal, action, resource);\n${FORBID_WRITE('formerly within 5s App::Action::"Read"::request{ }')}`],
+];
+const did = (ts: number, action: string, who = 'bob', doc = 'd1'): string =>
+  `@${ts} scope(principal: App::User::"${who}", resource: App::Doc::"${doc}") request_context(input: { doc: "a", n: 1 }) App::Action::"${action}"::request(input: { doc: "a", n: 1 }, callerPrincipal: App::User::"${who}", callerResource: App::Doc::"${doc}", requestId: "r", sessionId: "a")`;
+const ORDERS: [name: string, trace: string[]][] = [
+  ['Read @36, Pay @41, Write @40', [did(36, 'Read'), did(41, 'Pay'), did(40, 'Write')]],
+  ['Read @36, Pay @1000, Write @40', [did(36, 'Read'), did(1000, 'Pay'), did(40, 'Write')]],
+  ['Read @36, Pay @0, Write @40', [did(36, 'Read'), did(0, 'Pay'), did(40, 'Write')]],
+  ['Read @36, Write @40, Write @38', [did(36, 'Read'), did(40, 'Write'), did(38, 'Write')]],
+  ['Read @50, Write @40', [did(50, 'Read'), did(40, 'Write')]],
+  ['in order, Read @36, Pay @39, Write @40', [did(36, 'Read'), did(39, 'Pay'), did(40, 'Write')]],
+  ['in order, Read @36, Write @38, Write @40', [did(36, 'Read'), did(38, 'Write'), did(40, 'Write')]],
+  ['another principal between, Read @36, alice Pay @41, Write @40', [did(36, 'Read'), did(41, 'Pay', 'alice'), did(40, 'Write')]],
+  ['another principal between, Read @36, alice Pay @0, Write @40', [did(36, 'Read'), did(0, 'Pay', 'alice'), did(40, 'Write')]],
+  ['another resource between, Read @36, Pay on d2 @0, Write @40', [did(36, 'Read'), did(0, 'Pay', 'bob', 'd2'), did(40, 'Write')]],
+];
+const POSITIONAL = 'Outside the contract of both implementations: the reference\'s live authorizer refuses a timestamp that goes backwards, as this engine does by default, and its documents leave such a trace undefined (dogwood-lean/REFERENCE.md: "Key-local semantics with out-of-order timestamps"; dogwood-language/tests/trace_monotonicity.rs). Its `replay` checks no order, and under `monotonicTime: false` neither does this engine; the two then read a pinned history differently. The reference\'s default mode evaluates a formula rewritten over one history for all keys, in which `previous within W` is the key\'s most recent event inside the time window and `since` counts the key\'s events inside it, so an event of the key stamped outside the window is not there at all. This engine takes the key\'s events in the order they arrived, as the reference\'s own partitioned mode and its specification do: `previous` is the event before this one, and `since` looks at every event after the anchor. The two readings are the same whenever a key\'s timestamps never decrease (the reference proves its rewriting for that case only, dogwood-lean/Dogwood/Frontend/LeafPasses/Semantics.lean), and `formerly`, an unpinned schema, and a pin that is not on every kind never differ.';
+/**
+ * The cases of the group where the two readings differ (40 of the 180), with what this engine decides
+ * at each decision (`A0`: allowed by rule 0; `D1`: denied by rule 1). In every one the reference denies
+ * the last Write by rule 1 and this engine allows it: the key's event just before it, or one since the
+ * Read, is stamped outside the window.
+ */
+const POSITIONAL_VERDICTS: Record<string, string> = {
+'previous, principal pin: Read @36, Pay @41, Write @40': 'A0 A0 A0',
+  'previous, principal pin: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
+  'previous, principal pin: Read @36, Pay @0, Write @40': 'A0 A0 A0',
+  'previous, principal pin: Read @36, Write @40, Write @38': 'A0 D1 A0',
+  'previous, principal pin: another resource between, Read @36, Pay on d2 @0, Write @40': 'A0 A0 A0',
+  'previous, resource pin: Read @36, Pay @41, Write @40': 'A0 A0 A0',
+  'previous, resource pin: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
+  'previous, resource pin: Read @36, Pay @0, Write @40': 'A0 A0 A0',
+  'previous, resource pin: Read @36, Write @40, Write @38': 'A0 D1 A0',
+  'previous, resource pin: another principal between, Read @36, alice Pay @41, Write @40': 'A0 A0 A0',
+  'previous, resource pin: another principal between, Read @36, alice Pay @0, Write @40': 'A0 A0 A0',
+  'previous, principal and resource pins: Read @36, Pay @41, Write @40': 'A0 A0 A0',
+  'previous, principal and resource pins: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
+  'previous, principal and resource pins: Read @36, Pay @0, Write @40': 'A0 A0 A0',
+  'previous, principal and resource pins: Read @36, Write @40, Write @38': 'A0 D1 A0',
+  'previous, context pin: Read @36, Pay @41, Write @40': 'A0 A0 A0',
+  'previous, context pin: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
+  'previous, context pin: Read @36, Pay @0, Write @40': 'A0 A0 A0',
+  'previous, context pin: Read @36, Write @40, Write @38': 'A0 D1 A0',
+  'previous, context pin: another principal between, Read @36, alice Pay @41, Write @40': 'A0 A0 A0',
+  'previous, context pin: another principal between, Read @36, alice Pay @0, Write @40': 'A0 A0 A0',
+  'previous, context pin: another resource between, Read @36, Pay on d2 @0, Write @40': 'A0 A0 A0',
+  'since, principal pin: Read @36, Pay @41, Write @40': 'A0 A0 A0',
+  'since, principal pin: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
+  'since, principal pin: Read @36, Pay @0, Write @40': 'A0 A0 A0',
+  'since, principal pin: another resource between, Read @36, Pay on d2 @0, Write @40': 'A0 A0 A0',
+  'since, resource pin: Read @36, Pay @41, Write @40': 'A0 A0 A0',
+  'since, resource pin: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
+  'since, resource pin: Read @36, Pay @0, Write @40': 'A0 A0 A0',
+  'since, resource pin: another principal between, Read @36, alice Pay @41, Write @40': 'A0 A0 A0',
+  'since, resource pin: another principal between, Read @36, alice Pay @0, Write @40': 'A0 A0 A0',
+  'since, principal and resource pins: Read @36, Pay @41, Write @40': 'A0 A0 A0',
+  'since, principal and resource pins: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
+  'since, principal and resource pins: Read @36, Pay @0, Write @40': 'A0 A0 A0',
+  'since, context pin: Read @36, Pay @41, Write @40': 'A0 A0 A0',
+  'since, context pin: Read @36, Pay @1000, Write @40': 'A0 A0 A0',
+  'since, context pin: Read @36, Pay @0, Write @40': 'A0 A0 A0',
+  'since, context pin: another principal between, Read @36, alice Pay @41, Write @40': 'A0 A0 A0',
+  'since, context pin: another principal between, Read @36, alice Pay @0, Write @40': 'A0 A0 A0',
+  'since, context pin: another resource between, Read @36, Pay on d2 @0, Write @40': 'A0 A0 A0',
+};
+const verdictLines = (trace: string[], verdicts: string): string =>
+  verdicts.split(' ').map((v, i) => `${trace[i]!.split(' ')[0]} (time point ${i}): ${v[0] === 'A' ? 'ALLOW' : 'DENY'}  [rules: ${v.slice(1).split('+').join(', ')}]`).join('\n');
+const UNORDERED: Case[] = OVER_HISTORY.flatMap(([operator, policies]) => PIN_LAYOUTS.flatMap(([layout, eventSchema]) => ORDERS.map(([order, trace]): Case => {
+  const name = `${operator}, ${layout}: ${order}`;
+  const verdicts = POSITIONAL_VERDICTS[name];
+  return {
+    name: `unordered: ${name}`, schema: ORDERED, policies, trace, options: { monotonicTime: false },
+    ...(eventSchema === undefined ? {} : { eventSchema }),
+    ...(verdicts === undefined ? {} : { differsByDesign: { output: verdictLines(trace, verdicts), why: POSITIONAL } }),
+  };
+})));
 
 // ---------------------------------------------------------------- how a trace line is read
 
@@ -577,16 +684,22 @@ const EVENT_TYPES: Case[] = [
   })),
 ];
 
-export const CASES: Case[] = [...FAIL_CLOSED, ...NAMES, ...TIME, ...SPELLED, ...UNREADABLE, ...POLICY_SPELLINGS, ...EVENT_TYPES];
+export const CASES: Case[] = [...FAIL_CLOSED, ...NAMES, ...TIME, ...UNORDERED, ...SPELLED, ...UNREADABLE, ...POLICY_SPELLINGS, ...EVENT_TYPES];
 
 // ---------------------------------------------------------------- running and comparing
 
 /** What the engine prints for a case, in the reference CLI's layout. */
 export function ours(c: Case): string {
+  const indexed = decided(c, {});
+  if (c.options === undefined) return indexed;
+  const rescanned = decided(c, { incremental: false });
+  return indexed === rescanned ? indexed : `FAILED: the incremental and the rescanning evaluator differ\nincremental:\n${indexed}\nrescanning:\n${rescanned}`;
+}
+function decided(c: Case, more: { incremental?: boolean }): string {
   const lines: string[] = [];
   let engine: Engine;
   try {
-    engine = new Engine({ policies: c.policies, schema: c.schema, ...(c.eventSchema === undefined ? {} : { eventSchema: c.eventSchema }) });
+    engine = new Engine({ policies: c.policies, schema: c.schema, ...(c.eventSchema === undefined ? {} : { eventSchema: c.eventSchema }), ...c.options, ...more });
   } catch (e) { return `FAILED: ${(e as Error).message}`; }
   let n = 0;
   let events;

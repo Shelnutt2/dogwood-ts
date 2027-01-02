@@ -7,9 +7,10 @@
 import type { EntityScope, Expr, Policy, ProviderArgExpr, ProviderCall } from './ast.ts';
 import { actionUid, type RawType } from './cedar-schema.ts';
 import { DogwoodError } from './lexer.ts';
-import { CEDAR_METHODS, actionNamespace, escapeDebug, fallbackWarnings, joinPath, referencedEntityTypes, type MethodDecl, type ParamType, type ProviderDecl, type ProviderSet } from './providers.ts';
+import { CEDAR_METHODS, STRING_PARAM, actionNamespace, escapeDebug, fallbackWarnings, joinPath, referencedEntityTypes, type MethodDecl, type ParamType, type ProviderDecl, type ProviderSet } from './providers.ts';
 import { resolve, type ActionDecl, type Schema, type Type } from './schema.ts';
 import { graftTargets } from './typecheck.ts';
+import { hasOwn } from './own.ts';
 
 const fail = (m: string): never => { throw new DogwoodError(m); };
 
@@ -118,8 +119,10 @@ const accepts = (declared: string, actual: string): boolean =>
 /** `<rule>__temporal_<n>` and `providers`: names the reference reserves in a context, so no path resolves through one. */
 const isHoistedName = (name: string): boolean => name === 'providers' || /__temporal_\d+$/.test(name);
 
-type Narrow = { is?: string; uid?: string; membership?: boolean };
-const narrowing = (s: EntityScope): Narrow => (s.is ? { is: s.is } : s.target ? { uid: s.target.type, membership: s.op === 'in' } : {});
+type Narrow = { is: string | undefined; uid: string | undefined; membership: boolean | undefined };
+const narrowing = (s: EntityScope): Narrow => (s.is
+  ? { is: s.is, uid: undefined, membership: undefined }
+  : s.target ? { is: undefined, uid: s.target.type, membership: s.op === 'in' } : { is: undefined, uid: undefined, membership: undefined });
 
 interface Env { action: string; decl: ActionDecl; principal: string; resource: string }
 
@@ -177,7 +180,7 @@ class Scope {
   contextType(d: ActionDecl, path: string[]): CType | null | undefined {
     if (!path.length || isHoistedName(path[0]!) || !d.context) return undefined;
     const r = this.descend(d.context, path);
-    return 'type' in r ? schemaCType(this.schema, r.type) : undefined;
+    return hasOwn(r, 'type') ? schemaCType(this.schema, r.type) : undefined;
   }
   /** Why `path` does not resolve on the entity type `type`, or its type there. */
   attribute(type: string, path: string[]): { type: Type } | { missing: string } | { nonRecord: string } | { unknown: true } {
@@ -190,7 +193,7 @@ class Scope {
   }
   attributeType(type: string, path: string[]): CType | null | undefined {
     const r = this.attribute(type, path);
-    return 'type' in r ? schemaCType(this.schema, r.type) : undefined;
+    return hasOwn(r, 'type') ? schemaCType(this.schema, r.type) : undefined;
   }
   /** The reference's `resolve_scope_path`, for the entity types `root` can have under this action. */
   scopePath(root: 'principal' | 'resource', d: ActionDecl, path: string[]): { missing: string } | { nonRecord: string } | { ambiguous: string[] } | null {
@@ -198,8 +201,8 @@ class Scope {
     const types: (CType | null)[] = [];
     for (const type of this.types(root, d)) {
       const r = this.attribute(type, path);
-      if ('unknown' in r) return null;
-      if ('type' in r) types.push(schemaCType(this.schema, r.type));
+      if (hasOwn(r, 'unknown')) return null;
+      if (hasOwn(r, 'type')) types.push(schemaCType(this.schema, r.type));
       else failures.push(r);
     }
     if (failures.length) return failures[0]!;
@@ -272,7 +275,7 @@ function checkPaths(key: string, arg: ProviderArgExpr, scope: Scope): void {
       if (scope.contextType(d, arg.path) === undefined) fail(`provider \`${key}\`: argument \`${joinPath(['context', ...arg.path])}\` is not present in the context of action \`${actionDisplay(action)}\``);
     } else {
       const r = scope.scopePath(arg.root, d, arg.path);
-      const segment = !r ? undefined : 'missing' in r ? r.missing : 'nonRecord' in r ? r.nonRecord : undefined;
+      const segment = !r ? undefined : hasOwn(r, 'missing') ? r.missing : hasOwn(r, 'nonRecord') ? r.nonRecord : undefined;
       if (segment !== undefined) fail(`provider \`${key}\`: argument \`${joinPath([arg.root, ...arg.path])}\` is not present on the \`${arg.root}\` of action \`${actionDisplay(action)}\` (no attribute \`${segment}\`)`);
     }
   }
@@ -302,7 +305,7 @@ function checkArgType(key: string, arg: ProviderArgExpr, declared: ParamType, to
   };
   if (arg.a === 'set') {
     if (want.k === 'set') {
-      const element: ParamType = declared.items ?? { paramType: 'string', fields: new Map(), required: [] };
+      const element: ParamType = declared.items ?? STRING_PARAM;
       for (const item of arg.items) checkArgType(key, item, element, false, scope, envs, names);
     } else if (!top && envs[0]) report('Set', envs[0]);
     return;
@@ -313,7 +316,7 @@ function checkArgType(key: string, arg: ProviderArgExpr, declared: ParamType, to
   if (arg.a === 'path' && arg.root !== 'context' && arg.path.length) {
     for (const env of envs) {
       const r = scope.scopePath(arg.root, env.decl, arg.path);
-      if (r && 'ambiguous' in r) {
+      if (r && hasOwn(r, 'ambiguous')) {
         fail(`provider \`${key}\`: argument \`${joinPath([arg.root, ...arg.path])}\` has a different type on each \`${arg.root}\` type the rule admits (\`${r.ambiguous.join('`, `')}\`), so it cannot match the declared argument type \`${displayParam(declared)}\``);
       }
     }

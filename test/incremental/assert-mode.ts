@@ -1,6 +1,6 @@
 /**
- * Run by incremental.test.ts, once with DOGWOOD_ASSERT_INCREMENTAL=1 and once
- * without: one decision from an index that is wrong in a way the evaluator
+ * Run by incremental.test.ts, once in assert mode (test/assert-incremental.ts
+ * loaded first) and once without: one decision from an index that is wrong in a way the evaluator
  * cannot see (it is the index of a history in which the approval was for
  * another invoice; the same kinds of events at the same positions). Prints
  * the outcome.

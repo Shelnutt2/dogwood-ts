@@ -1,4 +1,7 @@
+import { own } from './own.ts';
+
 export type TokKind = 'ident' | 'int' | 'string' | 'punct' | 'param' | 'binder' | 'annot' | 'eof';
+/** `stars` is written only on a string with a `\\*` escape, and read with `own`. */
 export interface Tok { k: TokKind; v: string; pos: number; /** Offsets in `v` of `\\*` escapes (legal only in `like` patterns). */ stars?: number[] }
 
 const PUNCT = ['::', '==', '!=', '<=', '>=', '&&', '||', '{', '}', '(', ')', '[', ']', ',', ';', ':', '.', '<', '>', '!', '+', '-', '*', '/', '%', '='];
@@ -58,7 +61,7 @@ export function lex(src: string): Tok[] {
           s += String.fromCharCode(parseInt(hex, 16));
           i += 2;
         } else if (e === '*') { stars.push(s.length); s += '*'; }
-        else if (e !== undefined && e in simple) s += simple[e];
+        else if (e !== undefined && Object.hasOwn(simple, e)) s += own(simple, e);
         else throw new DogwoodError(`bad escape at ${i}`);
       }
       out.push(stars.length ? { k: 'string', v: s, pos, stars } : { k: 'string', v: s, pos });

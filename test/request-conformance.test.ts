@@ -16,13 +16,45 @@ test('the reference and this implementation decide the recorded fail-closed and 
       byDesign.push(c.name);
     }
   }
-  assert.deepEqual(byDesign, [
+  // The `unordered:` group is a key whose own timestamps go backwards, which only `monotonicTime: false` takes.
+  const unordered = byDesign.filter((name) => name.startsWith('unordered: '));
+  assert.deepEqual(byDesign.filter((name) => !name.startsWith('unordered: ')), [
     'names: where the built-in of that name is then not accepted',
     'time: a response stamped one second behind its own key\'s last event',
     'trace: ts 2^53',
     'trace: ts 2^53+1',
     'unreadable: a response that logs unreadable text is refused',
   ]);
+  // There the two differ only for `previous` and `since`, only where every kind is pinned (so the pin is
+  // the partition key), and never on a trace in time order: 40 of the group's 180 cases.
+  assert.equal(CASES.filter((c) => c.name.startsWith('unordered: ')).length, 180);
+  assert.equal(unordered.length, 40);
+  for (const name of unordered) {
+    assert.match(name, /^unordered: (previous|since), (principal pin|resource pin|principal and resource pins|context pin): /, name);
+    assert.doesNotMatch(name, /in order/, name);
+  }
+  // Under the defaults none of it arises. An event stamped behind its key's last is refused (a deny, and it
+  // is not in history, so what follows it is no longer the reference's trace); a trace with no such event
+  // is decided as the reference decides it, out of order across keys or not.
+  let whole = 0, refusing = 0;
+  for (const c of CASES.filter((x) => x.name.startsWith('unordered: '))) {
+    const engine = new Engine({ policies: c.policies, schema: c.schema, ...(c.eventSchema === undefined ? {} : { eventSchema: c.eventSchema }) });
+    const reference = [...want.outputs[c.name]!.matchAll(/\(time point \d+\): (ALLOW|DENY)/g)].map((m) => m[1]);
+    const events = parseTrace(c.trace.join('\n'));
+    assert.equal(reference.length, events.length, c.name);
+    let refused = false;
+    events.forEach((ev, n) => {
+      if (refused) return;
+      const o = engine.process(ev);
+      if (o.recorded) return assert.equal(o.decision!.allowed ? 'ALLOW' : 'DENY', reference[n], `${c.name}: event at ${ev.ts}`);
+      refused = true;
+      assert.equal(o.decision!.allowed, false);
+      assert.match(o.reason!, /timestamp went backwards/, c.name);
+    });
+    if (refused) refusing++; else whole++;
+    if (c.differsByDesign) assert.ok(refused, `${c.name}: differs from the reference only on a trace the defaults refuse`);
+  }
+  assert.deepEqual([whole, refusing], [54, 126]);
 });
 
 const schema = `

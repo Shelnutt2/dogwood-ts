@@ -12,16 +12,20 @@
  * Not modelled, and rejected by name instead of being skipped: `external`
  * declarations (RFC 116) and the JSON schema format.
  */
-import { EngineLimitError } from './errors.ts';
+import { EngineLimitError, MAX_HIERARCHY_STEPS } from './errors.ts';
 import { DogwoodError, lex } from './lexer.ts';
 import { MAX_SCHEMA_NESTING, schemaNestingViolation } from './limits.ts';
+import { hasOwn, own } from './own.ts';
 
-/** A Cedar validator type. `bool.v` is the singleton `True`/`False` type when set. */
+/**
+ * A Cedar validator type. `bool.v` is the singleton `True`/`False` type when set; `set.of` is undefined for the empty
+ * set literal's type. Both are always present: no member of a type is optional, so none is ever read off a prototype.
+ */
 export type Ty =
   | { k: 'never' | 'long' | 'string' | 'anyEntity' }
-  | { k: 'bool'; v?: boolean }
+  | { k: 'bool'; v: boolean | undefined }
   | { k: 'entity'; name: string }
-  | { k: 'set'; of?: Ty }
+  | { k: 'set'; of: Ty | undefined }
   | { k: 'record'; attrs: Map<string, Attr>; open: boolean }
   | { k: 'ext'; name: ExtName };
 export type ExtName = 'ipaddr' | 'decimal' | 'datetime' | 'duration';
@@ -35,13 +39,13 @@ export interface Descendants extends Iterable<string> {
 export interface EntityTypeInfo {
   name: string;
   attrs: Map<string, Attr>;
-  /** The entity types its `in` list names, resolved. Absent for a type added after parsing. */
-  parents?: string[];
+  /** The entity types its `in` list names, resolved. Undefined for a type added after parsing. */
+  parents: string[] | undefined;
   /** Every entity type that can be a member (transitively) of this one. */
   descendants: Descendants;
-  tags?: Ty;
+  tags: Ty | undefined;
   /** The permitted ids, for an enumerated entity type. */
-  enum?: string[];
+  enum: string[] | undefined;
 }
 export interface ActionInfo {
   uid: string;
@@ -64,8 +68,8 @@ export interface CedarSchema {
   actions: Map<string, ActionInfo>;
   /** Every common type, by qualified name, resolved. */
   commonTypes: Map<string, Ty>;
-  /** The declarations as written. Absent for a schema that was not parsed from text. */
-  written?: WrittenSchema;
+  /** The declarations as written. Undefined for a schema that was not parsed from text. */
+  written: WrittenSchema | undefined;
 }
 /** A type as the schema spells it, names unresolved. */
 export type RawType =
@@ -81,11 +85,11 @@ export type RawType =
 export interface WrittenSchema {
   commonTypes: { ns: string; name: string; def: RawType; annotations: Map<string, string> }[];
   entityTypes: { ns: string; name: string; annotations: Map<string, string> }[];
-  /** `parents`: each entry of the `in` list; `type` is absent for a bare name or string. */
-  actions: { ns: string; id: string; context?: RawType; parents: { type?: string[]; id: string }[] }[];
+  /** `parents`: each entry of the `in` list; `type` is undefined for a bare name or string. */
+  actions: { ns: string; id: string; context: RawType | undefined; parents: { type: string[] | undefined; id: string }[] }[];
 }
 
-export const BOOL: Ty = { k: 'bool' };
+export const BOOL: Ty = { k: 'bool', v: undefined };
 export const LONG: Ty = { k: 'long' };
 export const STRING: Ty = { k: 'string' };
 export const actionUid = (type: string, id: string): string => `${type}::${JSON.stringify(id)}`;
@@ -149,7 +153,7 @@ function tokenize(src: string): Tok[] {
     else if ((m = quoted())) {
       // Same escape grammar as policy strings; `\*` is only legal in a `like` pattern.
       const t = lex(m)[0]!;
-      if (t.k !== 'string' || t.stars) fail(`invalid string literal at offset ${pos}`);
+      if (t.k !== 'string' || own(t, 'stars')) fail(`invalid string literal at offset ${pos}`);
       out.push({ k: 'str', v: t.v, pos });
     } else if ((m = PUNCT.find((p) => src.startsWith(p, i)) ?? null)) out.push({ k: 'punct', v: m, pos });
     else return fail(`unexpected character ${JSON.stringify(src[i])} at offset ${pos}`);
@@ -161,11 +165,11 @@ function tokenize(src: string): Tok[] {
 
 // ---------------------------------------------------------------- syntax tree
 
-interface RawEntity { ns: string; name: string; annotations: Map<string, string>; memberOf: string[][]; attrs: RawType; tags?: RawType; enum?: string[] }
+interface RawEntity { ns: string; name: string; annotations: Map<string, string>; memberOf: string[][]; attrs: RawType; tags: RawType | undefined; enum: string[] | undefined }
 interface RawAction {
   ns: string; id: string;
-  parents: { type?: string[]; id: string }[];
-  applies?: { principals: string[][]; resources: string[][]; context?: RawType };
+  parents: { type: string[] | undefined; id: string }[];
+  applies: { principals: string[][]; resources: string[][]; context: RawType | undefined } | undefined;
 }
 interface RawCommon { ns: string; name: string; annotations: Map<string, string>; def: RawType }
 
@@ -247,7 +251,7 @@ class Parser {
     if (this.eat('entity')) {
       const names = [this.ident()];
       while (this.eat(',')) names.push(this.ident());
-      const e: Omit<RawEntity, 'name'> = { ns, annotations, memberOf: [], attrs: { t: 'record', attrs: [] } };
+      const e: Omit<RawEntity, 'name'> = { ns, annotations, memberOf: [], attrs: { t: 'record', attrs: [] }, tags: undefined, enum: undefined };
       if (this.eat('enum')) {
         this.expect('[');
         e.enum = [this.str()];
@@ -265,17 +269,17 @@ class Parser {
     if (this.eat('action')) {
       const ids = [this.name()];
       while (this.eat(',')) ids.push(this.name());
-      const a: Omit<RawAction, 'id'> = { ns, parents: [] };
+      const a: Omit<RawAction, 'id'> = { ns, parents: [], applies: undefined };
       if (this.eat('in')) {
-        const one = (): { type?: string[]; id: string } => {
-          if (this.peek().k === 'str') return { id: this.str() };
+        const one = (): { type: string[] | undefined; id: string } => {
+          if (this.peek().k === 'str') return { type: undefined, id: this.str() };
           const parts = [this.ident()];
           while (this.eat('::')) {
             if (this.peek().k === 'str') return { type: parts, id: this.str() };
             parts.push(this.ident());
           }
           if (parts.length > 1) this.bad('expected an action id');
-          return { id: parts[0]! };
+          return { type: undefined, id: parts[0]! };
         };
         if (this.eat('[')) {
           a.parents.push(one());
@@ -391,7 +395,7 @@ export function parseCedarSchema(src: string): CedarSchema {
   /** A built-in type, by `__cedar::Name` or by a bare name no declaration in the empty namespace has taken. */
   const builtin = (path: string[]): Ty | undefined => {
     const name = path.length === 2 && path[0] === '__cedar' ? path[1]! : path.length === 1 && !entityDecls.has(path[0]!) ? path[0]! : undefined;
-    return name !== undefined && Object.hasOwn(BUILTINS, name) ? BUILTINS[name] : undefined;
+    return name !== undefined ? own(BUILTINS, name) : undefined;
   };
   const entityRef = (path: string[], ns: string): string => {
     const name = path.join('::');
@@ -415,7 +419,7 @@ export function parseCedarSchema(src: string): CedarSchema {
       else if (t.t === 'record') for (let i = t.attrs.length - 1; i >= 0; i--) todo.push(t.attrs[i]![1].type);
       else {
         const hit = lookup(t.path, c.ns);
-        if (hit && 'common' in hit) found.push(hit.common);
+        if (hit && hasOwn(hit, 'common')) found.push(hit.common);
         else if (!hit && !builtin(t.path)) fail(`failed to resolve type: ${t.path.join('::')}`);
       }
     }
@@ -429,7 +433,7 @@ export function parseCedarSchema(src: string): CedarSchema {
     state.set(start, 1);
     while (stack.length) {
       const top = stack.at(-1)!;
-      const next = references.get(top[0])![top[1]++];
+      const next = references.get(top[0])!.at(top[1]++); // `at`: an index past the end is not looked up
       if (next === undefined) { state.set(top[0], 2); order.push(top[0]); stack.pop(); continue; }
       if (state.get(next) === 1) fail(`cycle in common type references containing \`${next}\``);
       if (!state.has(next)) { state.set(next, 1); stack.push([next, 0]); }
@@ -451,7 +455,7 @@ export function parseCedarSchema(src: string): CedarSchema {
       return { k: 'record', open: false, attrs: new Map(t.attrs.map(([n, a]) => [n, { ty: type(a.type, ns, depth + 1), required: a.required }])) };
     }
     const hit = lookup(t.path, ns);
-    if (hit && 'common' in hit) {
+    if (hit && hasOwn(hit, 'common')) {
       at(depth + height.get(hit.common)!);
       return resolved.get(hit.common)!;
     }
@@ -484,7 +488,7 @@ export function parseCedarSchema(src: string): CedarSchema {
     written: {
       commonTypes: p.commons,
       entityTypes: p.entities,
-      actions: p.actions.map((a) => ({ ns: a.ns, id: a.id, parents: a.parents, ...(a.applies?.context ? { context: a.applies.context } : {}) })),
+      actions: p.actions.map((a) => ({ ns: a.ns, id: a.id, parents: a.parents, context: a.applies?.context })),
     },
   };
   const parents = new Map<string, string[]>();
@@ -492,7 +496,7 @@ export function parseCedarSchema(src: string): CedarSchema {
   for (const [q, e] of entityDecls) {
     const attrs = type(e.attrs, e.ns, 1);
     if (attrs.k !== 'record') return fail(`the shape of \`${q}\` is not a record`);
-    const info: EntityTypeInfo = { name: q, attrs: attrs.attrs, descendants: entitiesUnder(q) };
+    const info: EntityTypeInfo = { name: q, attrs: attrs.attrs, parents: undefined, descendants: entitiesUnder(q), tags: undefined, enum: undefined };
     if (e.tags) info.tags = type(e.tags, e.ns, 1);
     if (e.enum) {
       info.enum = e.enum;
@@ -537,9 +541,9 @@ export function parseCedarSchema(src: string): CedarSchema {
  * How many steps down its hierarchies one schema may take before it is refused. The members of a node
  * are found when a policy first needs them, so a chain of 100,000 action groups costs nothing until a
  * scope names one; what is bounded is the sets a policy set makes us build (naming every group of a
- * chain of n builds n^2 / 2 members).
+ * chain of n builds n^2 / 2 members). The one number for both hierarchies the engine follows: errors.ts.
  */
-export const MAX_SCHEMA_HIERARCHY_STEPS = 1_000_000;
+export const MAX_SCHEMA_HIERARCHY_STEPS = MAX_HIERARCHY_STEPS;
 /**
  * The transitive descendants of each node of a hierarchy given as child -> parents (`parents` may
  * still be filled in after this call). A node is not its own descendant, even on a cycle of entity types.
@@ -574,7 +578,7 @@ export function descendantsIn(parents: Map<string, string[]>): (node: string) =>
   return (node) => {
     let found: Set<string> | undefined;
     const all = () => (found ??= below(node));
-    return { has: (name) => all().has(name), get size() { return all().size; }, [Symbol.iterator]: () => all()[Symbol.iterator]() };
+    return { has: (name) => all().has(name), get size() { return all().size; }, [Symbol.iterator]: () => all().values() };
   };
 }
 function hasCycle(parents: Map<string, string[]>): boolean {
@@ -585,7 +589,7 @@ function hasCycle(parents: Map<string, string[]>): boolean {
     state.set(start, 1);
     while (stack.length) {
       const top = stack.at(-1)!;
-      const next = parents.get(top[0])![top[1]++];
+      const next = parents.get(top[0])!.at(top[1]++); // `at`: an index past the end is not looked up
       if (next === undefined) { state.set(top[0], 2); stack.pop(); continue; }
       if (state.get(next) === 1) return true;
       if (!state.has(next)) { state.set(next, 1); stack.push([next, 0]); }

@@ -1,6 +1,7 @@
 /** Per-key serialization of asynchronous work inside one process. */
 import { EngineLimitError } from './errors.ts';
 import { DogwoodError } from './lexer.ts';
+import { own } from './own.ts';
 
 export interface KeyedQueueLimits {
   /** Most tasks running or waiting for one key. Default: no limit. */
@@ -22,8 +23,8 @@ export class KeyedQueue {
   private maxTotal: number;
 
   constructor(limits: KeyedQueueLimits = {}) {
-    this.maxPerKey = limits.maxPerKey ?? Infinity;
-    this.maxTotal = limits.maxTotal ?? Infinity;
+    this.maxPerKey = own(limits, 'maxPerKey') ?? Infinity;
+    this.maxTotal = own(limits, 'maxTotal') ?? Infinity;
   }
 
   /** Keys with a task running or waiting. */

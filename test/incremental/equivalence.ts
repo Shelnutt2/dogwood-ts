@@ -97,9 +97,9 @@ async function corpora(repo: string, postgres: boolean): Promise<number> {
     for (const d of t.differ.slice(0, Number(process.env['SHOW'] ?? 6))) console.log(`    DIFFERS ${d}`.slice(0, 900));
     for (const n of t.notLoaded.slice(0, 6)) console.log(`    not loaded: ${n}`);
     bad += t.differ.length + t.notLoaded.length;
-    for (const k of ['conditions', 'indexed', 'partial', 'rescan'] as const) all[k] += t.plans[k];
+    for (const k of ['conditions', 'indexed', 'enumerating', 'partial', 'rescan'] as const) all[k] += t.plans[k];
   }
-  console.log(`all corpora: ${planLine(all)}; not rescanning: ${percent(all.indexed + all.partial, all.conditions)}`);
+  console.log(`all corpora: ${planLine(all)}; not rescanning: ${percent(all.indexed + all.enumerating + all.partial, all.conditions)}`);
   if (cacheLine) console.log(cacheLine);
   for (const [name, m] of Object.entries(most)) {
     console.log(`most steps one decision took, ${name}: ${m.steps} of the default budget of ${DEFAULT_STEP_BUDGET} (1/${Math.floor(DEFAULT_STEP_BUDGET / Math.max(m.steps, 1))}), at ${m.at}`);
