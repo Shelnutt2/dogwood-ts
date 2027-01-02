@@ -63,18 +63,6 @@ jobs:
       - name: Type-check
         run: npm run typecheck
 
-      - name: Unit tests
-        run: npm test
-
-      - name: Build
-        run: npm run build
-
-      - name: Check the package tarball
-        run: npm run pack:check
-
-      - name: Dry-run publish
-        run: npm publish --dry-run --ignore-scripts
-
       - name: Fetch the Dogwood reference at the pinned commit (data only)
         env:
           DOGWOOD_DIR: ${{ runner.temp }}/dogwood
@@ -90,6 +78,28 @@ jobs:
             echo "::error::Dogwood reference is at $actual, expected $DOGWOOD_SHA"
             exit 1
           fi
+
+      # With the reference checked out, so that the test that reads it runs too.
+      # A skipped test is a failure here: the summary must say none was. Its
+      # line is "# skipped 0" or, with the newer reporter, a symbol in place
+      # of the "#"; LC_ALL=C so that the symbol is read as bytes.
+      - name: Unit tests (none skipped)
+        env:
+          DOGWOOD_REPO: ${{ runner.temp }}/dogwood
+        run: |
+          set -euo pipefail
+          npm test 2>&1 | tee "$RUNNER_TEMP/unit-tests.txt"
+          LC_ALL=C grep -Eq '^[^ ]+ skipped 0$' "$RUNNER_TEMP/unit-tests.txt" \
+            || { echo "::error::a unit test was skipped, or the test runner printed no summary"; exit 1; }
+
+      - name: Build
+        run: npm run build
+
+      - name: Check the package tarball
+        run: npm run pack:check
+
+      - name: Dry-run publish
+        run: npm publish --dry-run --ignore-scripts
 
       - name: Conformance against every reference corpus
         env:
@@ -125,6 +135,30 @@ jobs:
         with:
           node-version: 22.0.0
           package-manager-cache: false
+
+      # What was installed, by content: a version string is only what a binary says
+      # about itself. The digests are TOOLCHAINS in scripts/check-workflows.mjs.
+      - name: Check the content of the installed Node and npm
+        env:
+          EXPECTED_NODE: v22.0.0
+          EXPECTED_NPM: 10.5.1
+          EXPECTED_NODE_SHA256: 0570891fc6e07540b25f18b753445fc16d4428b8a894cca5cf9805c2feee230f
+          EXPECTED_NPM_SHA256: e0a237fd3e2e9d35b5f58fcdc811c1f4d06e1dadaf4c7520ddee8496cdd6bcff
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          node_bin="$(readlink -f "$(command -v node)")"
+          npm_dir="$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")"
+          [ "$npm_dir" = "$(dirname "$(dirname "$node_bin")")/lib/node_modules/npm" ] || fail "npm at $npm_dir is not the npm that ships next to $node_bin"
+          [ -z "$(find "$npm_dir" ! -type f ! -type d -print -quit)" ] || fail "$npm_dir holds something that is neither a file nor a directory"
+          node_sha256="$(sha256sum "$node_bin" | cut -d " " -f 1)"
+          npm_sha256="$(cd "$npm_dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d " " -f 1)"
+          echo "node $node_bin: sha256 $node_sha256"
+          echo "npm  $npm_dir: sha256 $npm_sha256 (of the sha256sum of every file, sorted by path)"
+          [ "$node_sha256" = "$EXPECTED_NODE_SHA256" ] || fail "the node binary is not the one pinned for $EXPECTED_NODE (sha256 $EXPECTED_NODE_SHA256)"
+          [ "$npm_sha256" = "$EXPECTED_NPM_SHA256" ] || fail "the npm directory is not the one pinned for npm $EXPECTED_NPM (digest $EXPECTED_NPM_SHA256)"
+          [ "$(node --version)" = "$EXPECTED_NODE" ] || fail "Node is $(node --version), and this job is pinned to $EXPECTED_NODE"
+          [ "$(npm --version)" = "$EXPECTED_NPM" ] || fail "npm is $(npm --version), and this job is pinned to $EXPECTED_NPM"
 
       - name: Install dev dependencies from the lockfile, without lifecycle scripts
         run: npm ci --ignore-scripts
@@ -166,6 +200,30 @@ jobs:
         with:
           node-version: 24.24.0
           package-manager-cache: false
+
+      # What was installed, by content: a version string is only what a binary says
+      # about itself. The digests are TOOLCHAINS in scripts/check-workflows.mjs.
+      - name: Check the content of the installed Node and npm
+        env:
+          EXPECTED_NODE: v24.24.0
+          EXPECTED_NPM: 11.21.3
+          EXPECTED_NODE_SHA256: 33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f
+          EXPECTED_NPM_SHA256: 3ec2d2acf726751b19376ffa725ff434bd72e073feeb35e51969b76c25014c27
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          node_bin="$(readlink -f "$(command -v node)")"
+          npm_dir="$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")"
+          [ "$npm_dir" = "$(dirname "$(dirname "$node_bin")")/lib/node_modules/npm" ] || fail "npm at $npm_dir is not the npm that ships next to $node_bin"
+          [ -z "$(find "$npm_dir" ! -type f ! -type d -print -quit)" ] || fail "$npm_dir holds something that is neither a file nor a directory"
+          node_sha256="$(sha256sum "$node_bin" | cut -d " " -f 1)"
+          npm_sha256="$(cd "$npm_dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d " " -f 1)"
+          echo "node $node_bin: sha256 $node_sha256"
+          echo "npm  $npm_dir: sha256 $npm_sha256 (of the sha256sum of every file, sorted by path)"
+          [ "$node_sha256" = "$EXPECTED_NODE_SHA256" ] || fail "the node binary is not the one pinned for $EXPECTED_NODE (sha256 $EXPECTED_NODE_SHA256)"
+          [ "$npm_sha256" = "$EXPECTED_NPM_SHA256" ] || fail "the npm directory is not the one pinned for npm $EXPECTED_NPM (digest $EXPECTED_NPM_SHA256)"
+          [ "$(node --version)" = "$EXPECTED_NODE" ] || fail "Node is $(node --version), and this job is pinned to $EXPECTED_NODE"
+          [ "$(npm --version)" = "$EXPECTED_NPM" ] || fail "npm is $(npm --version), and this job is pinned to $EXPECTED_NPM"
 
       - name: Install dev dependencies from the lockfile, without lifecycle scripts
         run: npm ci --ignore-scripts
@@ -221,6 +279,30 @@ jobs:
         with:
           node-version: 24.24.0
           package-manager-cache: false
+
+      # What was installed, by content: a version string is only what a binary says
+      # about itself. The digests are TOOLCHAINS in scripts/check-workflows.mjs.
+      - name: Check the content of the installed Node and npm
+        env:
+          EXPECTED_NODE: v24.24.0
+          EXPECTED_NPM: 11.21.3
+          EXPECTED_NODE_SHA256: 33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f
+          EXPECTED_NPM_SHA256: 3ec2d2acf726751b19376ffa725ff434bd72e073feeb35e51969b76c25014c27
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          node_bin="$(readlink -f "$(command -v node)")"
+          npm_dir="$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")"
+          [ "$npm_dir" = "$(dirname "$(dirname "$node_bin")")/lib/node_modules/npm" ] || fail "npm at $npm_dir is not the npm that ships next to $node_bin"
+          [ -z "$(find "$npm_dir" ! -type f ! -type d -print -quit)" ] || fail "$npm_dir holds something that is neither a file nor a directory"
+          node_sha256="$(sha256sum "$node_bin" | cut -d " " -f 1)"
+          npm_sha256="$(cd "$npm_dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d " " -f 1)"
+          echo "node $node_bin: sha256 $node_sha256"
+          echo "npm  $npm_dir: sha256 $npm_sha256 (of the sha256sum of every file, sorted by path)"
+          [ "$node_sha256" = "$EXPECTED_NODE_SHA256" ] || fail "the node binary is not the one pinned for $EXPECTED_NODE (sha256 $EXPECTED_NODE_SHA256)"
+          [ "$npm_sha256" = "$EXPECTED_NPM_SHA256" ] || fail "the npm directory is not the one pinned for npm $EXPECTED_NPM (digest $EXPECTED_NPM_SHA256)"
+          [ "$(node --version)" = "$EXPECTED_NODE" ] || fail "Node is $(node --version), and this job is pinned to $EXPECTED_NODE"
+          [ "$(npm --version)" = "$EXPECTED_NPM" ] || fail "npm is $(npm --version), and this job is pinned to $EXPECTED_NPM"
 
       - name: Install dev dependencies from the lockfile, without lifecycle scripts
         run: npm ci --ignore-scripts

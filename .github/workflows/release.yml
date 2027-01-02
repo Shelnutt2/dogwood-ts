@@ -18,11 +18,16 @@
 #   (scripts/release-verify.mjs). Each installs from the lockfile without
 #   lifecycle scripts and packs the tarball. They use different, exactly
 #   pinned Node and npm versions.
+# - Every job checks the Node and npm it installed by content (the SHA-256 of
+#   the binary and of npm's files) before anything runs on them.
 # - `publish` is the only job in the repository with `id-token: write`. It
 #   waits for approval in the `npm-publish` environment. It does not check out
 #   the repository, install anything or run any repository or dependency
 #   code. It downloads the tarball `build` made, and stages it only if `build`
-#   and `rebuild` reported the same SHA-256 and the downloaded file has it.
+#   and `rebuild` reported the same SHA-256 and the downloaded file has it,
+#   and only if, at that moment, this is the first attempt of the run, the
+#   tag is still the tip of main, and the registry still has nothing the
+#   version does not exceed. A release is never re-run: it is tagged again.
 # - There is no npm token and no signing key anywhere. npm exchanges the job's
 #   short-lived OIDC token (trusted publishing) and signs provenance with it.
 # - Nothing here reads a cache, or an artifact written by another run.
@@ -70,6 +75,30 @@ jobs:
         with:
           node-version: 24.24.0
           package-manager-cache: false
+
+      # What was installed, by content: a version string is only what a binary says
+      # about itself. The digests are TOOLCHAINS in scripts/check-workflows.mjs.
+      - name: Check the content of the installed Node and npm
+        env:
+          EXPECTED_NODE: v24.24.0
+          EXPECTED_NPM: 11.21.3
+          EXPECTED_NODE_SHA256: 33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f
+          EXPECTED_NPM_SHA256: 3ec2d2acf726751b19376ffa725ff434bd72e073feeb35e51969b76c25014c27
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          node_bin="$(readlink -f "$(command -v node)")"
+          npm_dir="$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")"
+          [ "$npm_dir" = "$(dirname "$(dirname "$node_bin")")/lib/node_modules/npm" ] || fail "npm at $npm_dir is not the npm that ships next to $node_bin"
+          [ -z "$(find "$npm_dir" ! -type f ! -type d -print -quit)" ] || fail "$npm_dir holds something that is neither a file nor a directory"
+          node_sha256="$(sha256sum "$node_bin" | cut -d " " -f 1)"
+          npm_sha256="$(cd "$npm_dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d " " -f 1)"
+          echo "node $node_bin: sha256 $node_sha256"
+          echo "npm  $npm_dir: sha256 $npm_sha256 (of the sha256sum of every file, sorted by path)"
+          [ "$node_sha256" = "$EXPECTED_NODE_SHA256" ] || fail "the node binary is not the one pinned for $EXPECTED_NODE (sha256 $EXPECTED_NODE_SHA256)"
+          [ "$npm_sha256" = "$EXPECTED_NPM_SHA256" ] || fail "the npm directory is not the one pinned for npm $EXPECTED_NPM (digest $EXPECTED_NPM_SHA256)"
+          [ "$(node --version)" = "$EXPECTED_NODE" ] || fail "Node is $(node --version), and this job is pinned to $EXPECTED_NODE"
+          [ "$(npm --version)" = "$EXPECTED_NPM" ] || fail "npm is $(npm --version), and this job is pinned to $EXPECTED_NPM"
 
       - name: Verify the toolchain, the tag, the branch, the version and the registry
         env:
@@ -152,6 +181,30 @@ jobs:
           node-version: 22.0.0
           package-manager-cache: false
 
+      # What was installed, by content: a version string is only what a binary says
+      # about itself. The digests are TOOLCHAINS in scripts/check-workflows.mjs.
+      - name: Check the content of the installed Node and npm
+        env:
+          EXPECTED_NODE: v22.0.0
+          EXPECTED_NPM: 10.5.1
+          EXPECTED_NODE_SHA256: 0570891fc6e07540b25f18b753445fc16d4428b8a894cca5cf9805c2feee230f
+          EXPECTED_NPM_SHA256: e0a237fd3e2e9d35b5f58fcdc811c1f4d06e1dadaf4c7520ddee8496cdd6bcff
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          node_bin="$(readlink -f "$(command -v node)")"
+          npm_dir="$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")"
+          [ "$npm_dir" = "$(dirname "$(dirname "$node_bin")")/lib/node_modules/npm" ] || fail "npm at $npm_dir is not the npm that ships next to $node_bin"
+          [ -z "$(find "$npm_dir" ! -type f ! -type d -print -quit)" ] || fail "$npm_dir holds something that is neither a file nor a directory"
+          node_sha256="$(sha256sum "$node_bin" | cut -d " " -f 1)"
+          npm_sha256="$(cd "$npm_dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d " " -f 1)"
+          echo "node $node_bin: sha256 $node_sha256"
+          echo "npm  $npm_dir: sha256 $npm_sha256 (of the sha256sum of every file, sorted by path)"
+          [ "$node_sha256" = "$EXPECTED_NODE_SHA256" ] || fail "the node binary is not the one pinned for $EXPECTED_NODE (sha256 $EXPECTED_NODE_SHA256)"
+          [ "$npm_sha256" = "$EXPECTED_NPM_SHA256" ] || fail "the npm directory is not the one pinned for npm $EXPECTED_NPM (digest $EXPECTED_NPM_SHA256)"
+          [ "$(node --version)" = "$EXPECTED_NODE" ] || fail "Node is $(node --version), and this job is pinned to $EXPECTED_NODE"
+          [ "$(npm --version)" = "$EXPECTED_NPM" ] || fail "npm is $(npm --version), and this job is pinned to $EXPECTED_NPM"
+
       - name: Verify the toolchain, the tag, the branch, the version and the registry
         env:
           EXPECTED_NODE: v22.0.0
@@ -188,6 +241,30 @@ jobs:
         with:
           node-version: 24.24.0
           package-manager-cache: false
+
+      # What was installed, by content: a version string is only what a binary says
+      # about itself. The digests are TOOLCHAINS in scripts/check-workflows.mjs.
+      - name: Check the content of the installed Node and npm
+        env:
+          EXPECTED_NODE: v24.24.0
+          EXPECTED_NPM: 11.21.3
+          EXPECTED_NODE_SHA256: 33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f
+          EXPECTED_NPM_SHA256: 3ec2d2acf726751b19376ffa725ff434bd72e073feeb35e51969b76c25014c27
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          node_bin="$(readlink -f "$(command -v node)")"
+          npm_dir="$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")"
+          [ "$npm_dir" = "$(dirname "$(dirname "$node_bin")")/lib/node_modules/npm" ] || fail "npm at $npm_dir is not the npm that ships next to $node_bin"
+          [ -z "$(find "$npm_dir" ! -type f ! -type d -print -quit)" ] || fail "$npm_dir holds something that is neither a file nor a directory"
+          node_sha256="$(sha256sum "$node_bin" | cut -d " " -f 1)"
+          npm_sha256="$(cd "$npm_dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d " " -f 1)"
+          echo "node $node_bin: sha256 $node_sha256"
+          echo "npm  $npm_dir: sha256 $npm_sha256 (of the sha256sum of every file, sorted by path)"
+          [ "$node_sha256" = "$EXPECTED_NODE_SHA256" ] || fail "the node binary is not the one pinned for $EXPECTED_NODE (sha256 $EXPECTED_NODE_SHA256)"
+          [ "$npm_sha256" = "$EXPECTED_NPM_SHA256" ] || fail "the npm directory is not the one pinned for npm $EXPECTED_NPM (digest $EXPECTED_NPM_SHA256)"
+          [ "$(node --version)" = "$EXPECTED_NODE" ] || fail "Node is $(node --version), and this job is pinned to $EXPECTED_NODE"
+          [ "$(npm --version)" = "$EXPECTED_NPM" ] || fail "npm is $(npm --version), and this job is pinned to $EXPECTED_NPM"
 
       - name: Download the tarball this run built
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -232,6 +309,125 @@ jobs:
             || fail "the tarball's package.json describes \"$described\", but the tag is $GITHUB_REF_NAME and the file is $file"
           echo "Verified $file for $GITHUB_REF_NAME: sha256 $BUILD_SHA256 from both builds, Node $EXPECTED_NODE, npm $EXPECTED_NPM"
 
+      # What `build` and `rebuild` checked when they ran, checked again now:
+      # this job may start days later, after the approval. It needs nothing
+      # but git, curl and the pinned Node: no checkout, no token, and no code
+      # from the repository. Like every check in this file it runs from the
+      # tagged commit, so it catches a release that went stale, not an
+      # attacker who controls that commit (docs/releasing.md).
+      - name: Check again at staging time (first attempt, tip of main, registry order)
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          # 1. Only the first attempt of a run stages. GitHub keeps the outputs of
+          # earlier jobs and the artifact for a re-run, so a re-run would stage an
+          # old build against a registry and a main branch that have moved on.
+          [ "${GITHUB_RUN_ATTEMPT:-}" = "1" ] \
+            || fail "this is attempt ${GITHUB_RUN_ATTEMPT:-unknown} of the run. Only the first attempt of a release run stages. Release again under a new version and a new tag"
+
+          # 2. The tag is still an annotated tag on the tip of main. GitHub is asked
+          # directly, over HTTPS and without credentials; git reads no configuration.
+          tag="$GITHUB_REF_NAME"
+          refs="$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0 \
+            git ls-remote -- "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main "refs/tags/${tag}" "refs/tags/${tag}^{}")"
+          ref_sha() { awk -v ref="$1" '$2 == ref { print $1 }' <<< "$refs"; }
+          main_sha="$(ref_sha refs/heads/main)"
+          tag_object="$(ref_sha "refs/tags/${tag}")"
+          tag_commit="$(ref_sha "refs/tags/${tag}^{}")"
+          grep -Eqx '[0-9a-f]{40}' <<< "$main_sha" || fail "could not read the tip of main from GitHub"
+          grep -Eqx '[0-9a-f]{40}' <<< "$tag_commit" || fail "GitHub has no annotated tag $tag"
+          [ "$GITHUB_SHA" = "$tag_commit" ] || [ "$GITHUB_SHA" = "$tag_object" ] \
+            || fail "this run was started for $GITHUB_SHA, but tag $tag is $tag_commit"
+          [ "$tag_commit" = "$main_sha" ] \
+            || fail "main is now at $main_sha, and tag $tag is $tag_commit. Only the tip of main is released, and main has moved since this tag was built. Release again under a new version and a new tag"
+
+          # 3. The registry, now: the version is not there yet and is greater than
+          # everything on its line, so neither latest nor next moves backwards. The
+          # same rule as scripts/release-verify.mjs, written out here because this
+          # job runs nothing from the repository.
+          shopt -s nullglob dotglob
+          files=(release-artifact/*)
+          [ "${#files[@]}" = "1" ] || fail "expected exactly one file in the artifact"
+          work="$(mktemp -d "$RUNNER_TEMP/staging-time.XXXXXX")"
+          tar -xzOf "${files[0]}" package/package.json > "$work/manifest.json"
+          cat > "$work/order.cjs" <<'ORDER'
+          const fs = require('node:fs');
+          const [mode, manifestFile, packumentFile, status] = process.argv.slice(2);
+          const fail = (message) => { console.log('::error::' + message); process.exit(1); };
+          const NUM = '(?:0|[1-9][0-9]{0,8})';
+          const ID = '(?:0|[1-9][0-9]{0,8}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)';
+          const SEMVER = new RegExp('^(' + NUM + ')\\.(' + NUM + ')\\.(' + NUM + ')(?:-(' + ID + '(?:\\.' + ID + ')*))?$');
+          const parse = (text) => {
+            const m = typeof text === 'string' && text.length <= 64 ? SEMVER.exec(text) : null;
+            return m ? { main: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] === undefined ? [] : m[4].split('.') } : undefined;
+          };
+          const compare = (a, b) => {
+            for (let i = 0; i < 3; i++) if (a.main[i] !== b.main[i]) return a.main[i] < b.main[i] ? -1 : 1;
+            if (a.pre.length === 0 || b.pre.length === 0) return a.pre.length === b.pre.length ? 0 : a.pre.length === 0 ? 1 : -1;
+            for (let i = 0; i < Math.max(a.pre.length, b.pre.length); i++) {
+              const x = a.pre[i];
+              const y = b.pre[i];
+              if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
+              if (x === y) continue;
+              const xn = /^[0-9]+$/.test(x);
+              const yn = /^[0-9]+$/.test(y);
+              if (xn && yn) return Number(x) < Number(y) ? -1 : 1;
+              if (xn !== yn) return xn ? -1 : 1;
+              return x < y ? -1 : 1;
+            }
+            return 0;
+          };
+          const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+          const name = manifest.name;
+          const version = manifest.version;
+          if (typeof name !== 'string' || name.length > 214 || !/^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/.test(name)) fail('the tarball does not carry a valid package name');
+          const mine = parse(version);
+          if (!mine) fail('the tarball does not carry a version of the form major.minor.patch[-prerelease]');
+          if (mode === 'path') {
+            console.log(name.replace('/', '%2f'));
+            process.exit(0);
+          }
+          if (status === '404') {
+            console.log('registry: ' + name + ' does not exist yet');
+            process.exit(0);
+          }
+          if (status !== '200') fail('the registry answered HTTP ' + status + ' for ' + name + '; nothing is staged without a clean answer');
+          const doc = JSON.parse(fs.readFileSync(packumentFile, 'utf8'));
+          if (!doc || typeof doc !== 'object' || doc.name !== name) fail('the registry did not answer for ' + name);
+          if (!doc.versions || typeof doc.versions !== 'object' || Array.isArray(doc.versions)) fail('the registry answer has no versions');
+          const tags = doc['dist-tags'] === undefined ? {} : doc['dist-tags'];
+          if (!tags || typeof tags !== 'object' || Array.isArray(tags)) fail('the registry answer has malformed dist-tags');
+          const release = mine.pre.length === 0;
+          const published = Object.keys(doc.versions);
+          const problems = [];
+          if (published.includes(version)) problems.push(version + ' is already published');
+          for (const other of published) {
+            const parsed = parse(other);
+            if (!parsed) {
+              problems.push('the registry lists ' + JSON.stringify(other) + ', which cannot be compared');
+              continue;
+            }
+            if (other === version || (release && parsed.pre.length > 0)) continue;
+            if (compare(mine, parsed) <= 0) problems.push(version + ' is not greater than ' + other + ', which is already published');
+          }
+          const distTag = release ? 'latest' : 'next';
+          const current = tags[distTag];
+          if (current !== undefined && current !== version) {
+            const parsed = parse(current);
+            if (!parsed) problems.push('the dist-tag ' + distTag + ' is ' + JSON.stringify(current) + ', which cannot be compared');
+            else if (compare(mine, parsed) <= 0) problems.push('staging ' + version + ' would move the dist-tag ' + distTag + ' backwards from ' + current);
+          }
+          if (problems.length > 0) fail(problems.join('; '));
+          console.log('registry: ' + name + ' has ' + published.length + ' version(s); ' + version + ' is greater than all on its line, and ' + distTag + ' is ' + (current === undefined ? 'not set' : current));
+          ORDER
+          path="$(node "$work/order.cjs" path "$work/manifest.json")"
+          status="$(curl --silent --show-error --proto '=https' --tlsv1.2 --max-redirs 0 --max-time 60 --retry 3 \
+            --header 'accept: application/json' --output "$work/packument.json" --write-out '%{http_code}' \
+            "https://registry.npmjs.org/${path}")"
+          node "$work/order.cjs" check "$work/manifest.json" "$work/packument.json" "$status"
+          echo "Staging-time checks passed for $tag: first attempt, tip of main ($main_sha), registry order"
+
       # No token: npm detects GitHub Actions, requests an OIDC token for
       # npm:registry.npmjs.org and exchanges it for a short-lived credential
       # that can stage this package and do nothing else. Staging a tarball
@@ -261,5 +457,5 @@ jobs:
             echo "SHA-256: \`$BUILD_SHA256\` (both build jobs)"
             echo
             echo "To publish it, the owner reviews and approves the staged version on npmjs.com with"
-            echo "two-factor authentication. docs/releasing.md lists what to compare first."
+            echo "two-factor authentication. The release procedure lists what to compare first."
           } >> "$GITHUB_STEP_SUMMARY"

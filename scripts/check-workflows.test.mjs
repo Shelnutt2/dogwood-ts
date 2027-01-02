@@ -1,21 +1,40 @@
 // Self-test for scripts/check-workflows.mjs: every rule has at least one bad
-// fixture that makes it fire, the good fixture and the real workflows are
+// fixture that makes it fire, the good fixture and the real repository are
 // clean, near-misses that are fine stay fine, and each of the nineteen
-// workflows the security review used to get past the old checker now fails
-// for the reason it should. Run by `npm run lint:workflows`.
+// workflows and three overlays the security review used to get past the
+// checks now fails for the reason it should. Run by `npm run lint:workflows`.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  ACTIONS, ENV_NAMES, NODE_PINS, PINNED_JOBS, WORKFLOWS, YamlSubsetError,
-  artifactPathProblem, checkDirectory, checkWorkflow, dumpProblem, inspectExpression, jobDigest, parseYaml, scriptHashes, shapeOf,
+  ACTIONS, ACTION_COMMITS, DEPENDABOT, ENV_NAMES, GIT_ATTRIBUTES, GITHUB_FILES, GUARD_JOBS, GUARD_NOTICE, GUARD_PATHS, LINTER_CONFIGS, NODE_PINS, OWNED_NOTICE, OWNED_PATHS, OWNER, PINNED_JOBS, REPOSITORY_ROOTS,
+  TOOLCHAINS, TOOLCHAIN_SCRIPT, WORKFLOWS, YamlSubsetError,
+  artifactPathProblem, checkCodeowners, checkDependabot, checkDirectory, checkRepository, checkWorkflow, codeownersPatternMayMatch, dumpProblem, inspectExpression, jobDigest, listFiles, parseCodeowners, parseYaml,
+  publishScriptProblems, releasePathChanges, scriptHashes, shapeOf, suppressionsIn, toolchainEnv,
 } from './check-workflows.mjs';
 import { REVIEW_BYPASSES } from './workflow-fixtures/review-bypasses.mjs';
+import { REVIEW_OVERLAYS } from './workflow-fixtures/review-overlays.mjs';
 
+/** Forty hex digits that are no commit of any action: a commit the checker has never been told about. */
 const SHA = '0123456789abcdef0123456789abcdef01234567';
+/** `owner/repo[/path]@<the commit this repository checked> # <its version>`. */
+const pin = (action) => {
+  const [version, sha] = Object.entries(ACTION_COMMITS[action.split('/').slice(0, 2).join('/')])[0];
+  return `${action}@${sha} # ${version}`;
+};
+/** The step that must follow a pinned Node, as YAML. */
+const toolchainStep = (version, script = TOOLCHAIN_SCRIPT, env = toolchainEnv(version)) => [
+  '      - name: Check the content of the installed Node and npm',
+  '        env:',
+  ...Object.entries(env).map(([key, value]) => `          ${key}: ${value}`),
+  '        run: |',
+  ...script.split('\n').map((line) => `          ${line}`),
+  '',
+].join('\n');
 const here = dirname(fileURLToPath(import.meta.url));
 const workflows = join(dirname(here), '.github', 'workflows');
 /** The real workflows: the release checks compare against the committed shape, so their fixtures start from the real file. */
@@ -23,6 +42,9 @@ const RELEASE = readFileSync(join(workflows, 'release.yml'), 'utf8');
 const LINT = readFileSync(join(workflows, 'workflow-lint.yml'), 'utf8');
 const CODEQL = readFileSync(join(workflows, 'codeql.yml'), 'utf8');
 const SCORECARD = readFileSync(join(workflows, 'scorecard.yml'), 'utf8');
+const REAL_CI = readFileSync(join(workflows, 'ci.yml'), 'utf8');
+const REAL_DEPENDABOT = readFileSync(join(dirname(here), '.github', 'dependabot.yml'), 'utf8');
+const REAL_CODEOWNERS = readFileSync(join(dirname(here), '.github', 'CODEOWNERS'), 'utf8');
 
 const CI = `# A workflow that satisfies every rule.
 name: CI
@@ -55,24 +77,24 @@ jobs:
         node: ['22', '24']
     steps:
       - name: Check out
-        uses: actions/checkout@${SHA} # v7.0.1
+        uses: ${pin('actions/checkout')}
         with:
           persist-credentials: false
       - name: Set up Node
-        uses: actions/setup-node@${SHA} # v7.2.0
+        uses: ${pin('actions/setup-node')}
         with:
           node-version: \${{ matrix.node }}
           package-manager-cache: false
       - name: Test
         env:
-          DOGWOOD_TITLE: \${{ github.event.pull_request.title }}
+          DOGWOOD_TITLE: \${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           env NODE_ENV=test npm test
           tar -xzf archive.tar.gz
           echo "$DOGWOOD_TITLE"
       - name: Upload
-        uses: actions/upload-artifact@${SHA} # v7.0.2
+        uses: ${pin('actions/upload-artifact')}
         with:
           name: report
           path: reports/summary.txt
@@ -105,19 +127,56 @@ const lint = (from, to) => swap(LINT, from, to);
 const rules = (file, text, options) => [...new Set(checkWorkflow(file, text, options).map((finding) => finding.rule))].sort();
 
 const RUN = `          echo "$DOGWOOD_TITLE"\n`;
-const CHECKOUT = `uses: actions/checkout@${SHA} # v7.0.1`;
+const CHECKOUT = `uses: ${pin('actions/checkout')}`;
 const TRIGGERS = 'on:\n  pull_request:\n  push:\n    branches:\n      - main\n';
-const TITLE = 'DOGWOOD_TITLE: ${{ github.event.pull_request.title }}';
+const TITLE = 'DOGWOOD_TITLE: ${{ github.event.pull_request.number }}';
 const PUBLISH_AT = RELEASE.indexOf('  publish:\n');
 const STAGE = 'npm stage publish "$file" --provenance --access public --ignore-scripts --tag "$dist_tag" --registry https://registry.npmjs.org/';
-const PUBLISH_SETUP = `      - name: Set up the pinned Node
+const PUBLISH_SETUP = `      # Only for the pinned npm. Staged publishing needs npm 11.15.0 or later.
+      - name: Set up the pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.24.0
           package-manager-cache: false
-
-      - name: Download the tarball this run built
 `;
+const PUBLISH_DOWNLOAD = `      - name: Download the tarball this run built
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarball
+          path: release-artifact
+
+`;
+const STAGING_TIME = '      - name: Check again at staging time (first attempt, tip of main, registry order)\n';
+const STAGE_STEP = '      # No token: npm detects GitHub Actions';
+
+/** [what it does, a line added to the script that stages] Ways for repository content to reach the publish job or to run there. */
+const PUBLISH_INTRUSIONS = [
+  ['runs a script of the repository', 'node scripts/release-verify.mjs tag'],
+  ['runs a script of the repository by another path', 'node ./scripts/release-verify.mjs tag'],
+  ['clones the repository', 'git clone "https://github.com/${GITHUB_REPOSITORY}.git" repo'],
+  ['fetches a commit', 'git -C repo fetch origin "$GITHUB_SHA"'],
+  ['downloads something else', 'curl --silent --output x.sh https://example.com/x.sh'],
+  ['downloads from a host that only starts like the registry', 'curl --silent --output x https://registry.npmjs.org.example.com/x'],
+  ['downloads over another scheme', 'curl --silent --output x http://registry.npmjs.org/x'],
+  ['installs the lockfile', 'npm ci --ignore-scripts'],
+  ['installs the tarball', 'npm install "$file"'],
+  ['runs a package script', 'npm run build'],
+  ['runs a package binary', 'npx --yes some-package'],
+  ['runs a package binary through npm', 'npm exec -- some-package'],
+  ['unpacks the tarball', 'tar -xzf "$file" -C "$RUNNER_TEMP"'],
+  ['unpacks the tarball with long options', 'tar --extract --gzip --file "$file"'],
+  ['runs a file from the tarball', 'node "$RUNNER_TEMP/package/dist/index.js"'],
+  ['runs a file next to the tarball', 'node release-artifact/run.js'],
+  ['names the workspace', 'ls "$GITHUB_WORKSPACE"'],
+  ['reaches outside its directory', 'cat ../../_temp/x'],
+  ['reads a workflow file', 'cat .github/workflows/release.yml'],
+  ['runs a shell script', 'bash "$RUNNER_TEMP/x.sh"'],
+  ['sources a file', 'source "$RUNNER_TEMP/x.sh"'],
+  ['uses the GitHub command line', 'gh api repos/x/y'],
+  ['runs python', 'python3 -c "print(1)"'],
+  ['runs a command in a substitution', 'x="$(npm pack --json)"'],
+  ['runs a command after a variable assignment', 'npm_config_x=1 npm pack'],
+];
 
 /** [what the fixture does wrong, rule that must fire, file name, workflow text] */
 const BAD = [
@@ -398,18 +457,446 @@ const BAD = [
   ['another commit of setup-node in the publish job', 'release-shape', 'release.yml', release(PUBLISH_SETUP, PUBLISH_SETUP.replace('8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce', SHA))],
   ['another version comment in the publish job', 'release-shape', 'release.yml', release(PUBLISH_SETUP, PUBLISH_SETUP.replace('v7.2.0', 'v7.2.1'))],
   ['the publish job downloading another artifact', 'release-shape', 'release.yml', release('          name: npm-tarball\n          path: release-artifact\n', '          name: other\n          path: release-artifact\n')],
-  ['publish steps in another order', 'release-shape', 'release.yml', release(PUBLISH_SETUP, '      - name: Download the tarball this run built\n').replace('          path: release-artifact\n\n      - name: Verify the toolchain, the two builds', `          path: release-artifact\n\n${PUBLISH_SETUP.replace('      - name: Download the tarball this run built\n', '')}      - name: Verify the toolchain, the two builds`)],
+  ['publish steps in another order', 'release-shape', 'release.yml', `${release(PUBLISH_DOWNLOAD, '')}\n${PUBLISH_DOWNLOAD}`],
+  ['a publish job without the staging-time check', 'release-shape', 'release.yml', RELEASE.slice(0, RELEASE.indexOf(STAGING_TIME)) + RELEASE.slice(RELEASE.indexOf(STAGE_STEP))],
+  ['a staging-time check that accepts a re-run', 'release-shape', 'release.yml', release('[ "${GITHUB_RUN_ATTEMPT:-}" = "1" ] \\', '[ "${GITHUB_RUN_ATTEMPT:-}" != "0" ] \\')],
+  ['a staging-time check that asks another registry', 'release-shape', 'release.yml', release('"https://registry.npmjs.org/${path}")"', '"https://registry.example.com/${path}")"')],
+  ['a staging-time check that asks about another repository', 'release-shape', 'release.yml', release('"https://github.com/${GITHUB_REPOSITORY}.git"', '"https://github.com/${GITHUB_REPOSITORY}-fork.git"')],
+  ['a staging-time check with a condition', 'release-shape', 'release.yml', release(STAGING_TIME, `${STAGING_TIME}        if: failure()\n`)],
+  ['a staging-time check with a variable of its own', 'release-shape', 'release.yml', release(STAGING_TIME, `${STAGING_TIME}        env:\n          DOGWOOD_X: y\n`)],
+  ['a publish job whose Node digest was changed', 'release-shape', 'release.yml', RELEASE.slice(0, PUBLISH_AT) + swap(RELEASE.slice(PUBLISH_AT), `EXPECTED_NODE_SHA256: ${TOOLCHAINS['24.24.0'].nodeSha256}`, `EXPECTED_NODE_SHA256: ${'0'.repeat(64)}`)],
+  ['a publish job whose npm digest was changed', 'release-shape', 'release.yml', RELEASE.slice(0, PUBLISH_AT) + swap(RELEASE.slice(PUBLISH_AT), `EXPECTED_NPM_SHA256: ${TOOLCHAINS['24.24.0'].npmSha256}`, `EXPECTED_NPM_SHA256: ${'0'.repeat(64)}`)],
+  ['a publish job without the content check', 'release-shape', 'release.yml', RELEASE.slice(0, PUBLISH_AT) + RELEASE.slice(PUBLISH_AT).replace(/      # What was installed, by content[^]*?\n\n(?=      - name: Download the tarball)/, '')],
   ['a longer timeout for the publish job', 'release-shape', 'release.yml', release('    timeout-minutes: 10\n    environment', '    timeout-minutes: 300\n    environment')],
   ['a release with no publish job', 'release-shape', 'release.yml', RELEASE.slice(0, PUBLISH_AT)],
   ['a release with no rebuild job', 'release-shape', 'release.yml', RELEASE.slice(0, RELEASE.indexOf('  # The same tarball again')) + RELEASE.slice(PUBLISH_AT)],
   ['a build job that skips the tag verification', 'release-shape', 'release.yml', release('        run: node scripts/release-verify.mjs tag\n\n      - name: Install dev dependencies from the lockfile, without lifecycle scripts\n        run: npm ci --ignore-scripts\n\n      - name: Check workflow', '        run: node scripts/release-verify.mjs preflight\n\n      - name: Install dev dependencies from the lockfile, without lifecycle scripts\n        run: npm ci --ignore-scripts\n\n      - name: Check workflow')],
-  ['a build job with other expected versions', 'release-shape', 'release.yml', release('          EXPECTED_NODE: v22.0.0\n', '          EXPECTED_NODE: v22.1.0\n')],
+  ['a build job with other expected versions', 'release-shape', 'release.yml', release('          EXPECTED_NODE: v22.0.0\n          EXPECTED_NPM: 10.5.1\n        run: node scripts/release-verify.mjs tag\n', '          EXPECTED_NODE: v22.1.0\n          EXPECTED_NPM: 10.5.1\n        run: node scripts/release-verify.mjs tag\n')],
   ['a build job that uploads something else', 'release-shape', 'release.yml', release('          path: release-artifact/*.tgz\n', '          path: other/*.tgz\n')],
   ['a build job with a shallow checkout', 'release-shape', 'release.yml', RELEASE.replace('          fetch-depth: 0\n', '          fetch-depth: 1\n')],
   ['a release with another reference commit', 'release-shape', 'release.yml', release('  DOGWOOD_SHA: 51a1647ba86f7d6235d7ec6a8dc417de015abbb6', `  DOGWOOD_SHA: ${SHA}`)],
   ['a release that cancels a run in progress', 'release-shape', 'release.yml', release('  cancel-in-progress: false', '  cancel-in-progress: true')],
   ['a release job with an extra key', 'release-shape', 'release.yml', release('    timeout-minutes: 15\n', '    timeout-minutes: 15\n    if: always()\n')],
+
+  // Nothing of the repository runs in the job that holds id-token: write.
+  ...PUBLISH_INTRUSIONS.map(([what, line]) => [`a publish job that ${what}`, 'publish-job', 'release.yml', release(`          ${STAGE}\n`, `          ${line}\n          ${STAGE}\n`)]),
+
+  // An action's commit is one this repository checked against the action's own tags.
+  ['a commit that is not on the list', 'action-commit', 'ci.yml', ci(CHECKOUT, `uses: actions/checkout@${SHA} # v7.0.1`)],
+  ['the commit of one action under the name of another', 'action-commit', 'ci.yml', ci(CHECKOUT, `uses: actions/checkout@${ACTION_COMMITS['actions/setup-node']['v7.2.0']} # v7.0.1`)],
+  ['a listed commit with another version comment', 'action-commit', 'ci.yml', ci(CHECKOUT, `uses: actions/checkout@${ACTION_COMMITS['actions/checkout']['v7.0.1']} # v7.0.2`)],
+  ['a sub-action at a commit that is not its repository\'s', 'action-commit', 'codeql.yml', swap(CODEQL, `github/codeql-action/init@${ACTION_COMMITS['github/codeql-action']['v4.39.7']}`, `github/codeql-action/init@${SHA}`)],
+  ['another commit of checkout in a pinned job', 'action-commit', 'workflow-lint.yml', LINT.replaceAll(ACTION_COMMITS['actions/checkout']['v7.0.1'], SHA)],
+
+  // A pinned Node is checked by content in the step after it is installed.
+  ['a pinned Node without the content check', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}', `          node-version: ${NODE_PINS[0]}`)],
+  ['a pinned Node as the last step of a job', 'toolchain', 'ci.yml', `${CI}      - uses: ${pin('actions/setup-node')}\n        with:\n          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n`],
+  ['a content check with another digest', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[0], TOOLCHAIN_SCRIPT, { ...toolchainEnv(NODE_PINS[0]), EXPECTED_NODE_SHA256: '0'.repeat(64) })}`)],
+  ['a content check with the digests of the other pinned version', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[1])}`)],
+  ['a content check with one changed character', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[0], TOOLCHAIN_SCRIPT.replace('= "$EXPECTED_NODE_SHA256" ]', '!= "$EXPECTED_NODE_SHA256" ]'))}`)],
+  ['a content check that does not stop the job', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[0], TOOLCHAIN_SCRIPT.replace('exit 1', 'true'))}`)],
+  ['a content check behind a condition', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[0]).replace('        env:\n', '        if: failure()\n        env:\n')}`)],
+  ['a content check after another step', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n      - run: echo first\n${toolchainStep(NODE_PINS[0])}`)],
+  ['the real tarball job without its content check', 'toolchain', 'ci.yml', REAL_CI.replace(/      # What was installed, by content[^]*?\n\n/, '')],
+
+  // Text an outsider writes never reaches a job; a condition is one whole expression.
+  ['a pull request title', 'expression', 'ci.yml', ci(TITLE, 'DOGWOOD_TITLE: ${{ github.event.pull_request.title }}')],
+  ['a branch name', 'expression', 'ci.yml', ci(TITLE, 'DOGWOOD_TITLE: ${{ github.head_ref }}')],
+  ['a commit message', 'expression', 'ci.yml', ci(TITLE, 'DOGWOOD_TITLE: ${{ github.event.head_commit.message }}')],
+  ['the name of whoever opened the pull request', 'expression', 'ci.yml', ci(TITLE, 'DOGWOOD_TITLE: ${{ github.actor }}')],
+  ['a condition that is part expression, part text (always true)', 'expression', 'ci.yml', ci('        if: ${{ !cancelled() }}\n', "        if: contains('refs/heads/main', github.ref) && ${{ github.event_name == 'push' }}\n")],
+  ['a condition with text after the expression', 'expression', 'ci.yml', ci('        if: ${{ !cancelled() }}\n', '        if: ${{ failure() }} || true\n')],
+  ['a condition of two expressions', 'expression', 'ci.yml', ci('        if: ${{ !cancelled() }}\n', '        if: ${{ failure() }}${{ always() }}\n')],
+  ['a job condition that is part expression', 'expression', 'ci.yml', ci('    if: always()\n', '    if: always() && ${{ true }}\n')],
+
+  // The lint jobs guard the others: each is pinned whole.
+  ['zizmor allowed to read a configuration file', 'pinned-job', 'workflow-lint.yml', lint('--no-progress --no-config --no-ignores ', '--no-progress --no-ignores ')],
+  ['zizmor allowed to honour ignore comments', 'pinned-job', 'workflow-lint.yml', lint('--no-progress --no-config --no-ignores ', '--no-progress --no-config ')],
+  ['zizmor without pedantic', 'pinned-job', 'workflow-lint.yml', lint('zizmor" --pedantic --no-progress', 'zizmor" --no-progress')],
+  ['zizmor allowed to skip a file it cannot parse', 'pinned-job', 'workflow-lint.yml', lint(' --strict-collection --collect=all', ' --collect=all')],
+  ['zizmor pointed at a configuration file by a variable', 'env-name', 'workflow-lint.yml', lint("        env:\n          GH_TOKEN: ${{ github.token }}\n", "        env:\n          GH_TOKEN: ${{ github.token }}\n          ZIZMOR_CONFIG: .github/zizmor.yml\n")],
+  ['actionlint allowed to read a configuration file', 'pinned-job', 'workflow-lint.yml', lint('actionlint" -config-file /dev/null', 'actionlint"')],
+  ['actionlint told to ignore a finding', 'pinned-job', 'workflow-lint.yml', lint('actionlint" -config-file /dev/null', "actionlint\" -config-file /dev/null -ignore '.*'")],
+  ['actionlint without the check for shellcheck directives', 'pinned-job', 'workflow-lint.yml', lint("          if grep -rnE '#.*shellcheck[[:space:]]+[a-z-]+=' .github/; then\n", '          if false; then\n')],
+  ['actionlint with shellcheck switched off by a variable', 'env-name', 'workflow-lint.yml', lint('      - name: Run actionlint\n', '      - name: Run actionlint\n        env:\n          SHELLCHECK_OPTS: --exclude=SC2086\n')],
+  ['the checker step replaced', 'pinned-job', 'workflow-lint.yml', lint('        run: node scripts/check-workflows.mjs\n', '        run: node scripts/check-workflows.mjs || true\n')],
+  ['the checker step dropped', 'pinned-job', 'workflow-lint.yml', lint('      - name: Check workflow invariants\n        run: node scripts/check-workflows.mjs\n', '')],
+  ['the checker step behind a condition', 'pinned-job', 'workflow-lint.yml', lint('      - name: Check workflow invariants\n', '      - name: Check workflow invariants\n        if: failure()\n')],
+  ['the notice about owned files dropped', 'pinned-job', 'workflow-lint.yml', lint("      - name: Say so if owned files or the checks changed\n        run: node scripts/check-workflows.mjs --changed-since 'HEAD^1'\n", '')],
+  ['a guard job that no longer exists', 'pinned-job', 'workflow-lint.yml', lint('  actionlint:\n    name: actionlint\n', '  lint:\n    name: actionlint\n')],
+  ['a guard job with a job-level condition', 'pinned-job', 'workflow-lint.yml', lint('  actionlint:\n    name: actionlint\n', '  actionlint:\n    name: actionlint\n    if: failure()\n')],
 ];
+
+// ---------------------------------------------------------------------------
+// The repository around the workflows
+// ---------------------------------------------------------------------------
+
+const repo = dirname(here);
+// The comment syntaxes the repository check refuses, assembled here so that this file does not contain them.
+const ZIZMOR_IGNORE = `# zizmor${':'} ignore[unsound-condition]`;
+const SHELLCHECK_DISABLE = `# shellcheck${' '}disable=SC2086`;
+const LGTM = `//${' '}lgtm[js/path-injection]`;
+const dependabot = (from, to) => swap(REAL_DEPENDABOT, from, to);
+/** The real ci.yml with its first install step replaced (the step occurs once per job). */
+const realCi = (from, to) => {
+  assert.ok(REAL_CI.includes(from), 'fixture anchor must occur');
+  return REAL_CI.replace(from, to);
+};
+const FIRST_RUN = '      - name: Install dev dependencies from the lockfile, without lifecycle scripts\n        run: npm ci --ignore-scripts\n';
+
+const OWNED_LINES = OWNED_PATHS.map((path) => `/${path} ${OWNER}\n`).join('');
+/** [what is wrong with it, the file] */
+const CODEOWNERS_BAD = [
+  ['as it was before: directories, and no line for each file', '/.github/ @Shelnutt2\n/scripts/ @Shelnutt2\n'],
+  ['empty', '# nothing\n'],
+  ['without the line for release.yml', OWNED_LINES.replace(`/.github/workflows/release.yml ${OWNER}\n`, '')],
+  ['without the line for itself', OWNED_LINES.replace(`/.github/CODEOWNERS ${OWNER}\n`, '')],
+  ['without the line for the shape file', OWNED_LINES.replace(`/scripts/release-shape.json ${OWNER}\n`, '')],
+  ['with the line for release.yml commented out', OWNED_LINES.replace('/.github/workflows/release.yml', '# /.github/workflows/release.yml')],
+  ['with a second owner on release.yml', OWNED_LINES.replace(`/.github/workflows/release.yml ${OWNER}`, `/.github/workflows/release.yml ${OWNER} @someone`)],
+  ['with another owner on release.yml', OWNED_LINES.replace(`/.github/workflows/release.yml ${OWNER}`, '/.github/workflows/release.yml @someone')],
+  ['with the owner in another case', OWNED_LINES.replace(`/.github/workflows/release.yml ${OWNER}`, `/.github/workflows/release.yml ${OWNER.toLowerCase()}`)],
+  ['with no owner on release.yml', OWNED_LINES.replace(`/.github/workflows/release.yml ${OWNER}`, '/.github/workflows/release.yml')],
+  ['with the owner in a comment', OWNED_LINES.replace(`/.github/workflows/release.yml ${OWNER}`, `/.github/workflows/release.yml # ${OWNER}`)],
+  ['with release.yml written without the leading slash', OWNED_LINES.replace('/.github/workflows/release.yml', '.github/workflows/release.yml')],
+  ...['/.github/workflows/release.yml @someone', '/.github/workflows/release.yml', '/.github/workflows/ @someone', '/.github/ @someone', '/.github @someone', '.github/ @someone', '* @someone', '*', '*.yml @someone', '*.yml',
+    'release.yml @someone', '**/release.yml @someone', '/.github/**/*.yml @someone', '/.github/workflows/rel* @someone', '/.github/workflows/release.y?l @someone', '/.github/*/release.yml @someone', 'workflows/ @someone',
+    '/**', '** @someone', '/scripts/ @someone', '/scripts/*.json', 'release-shape.json @someone', '/scripts/release-shape.* @someone', 'CODEOWNERS @someone', '/.github/CODEOWNERS', '/.github/C* @someone',
+    `/.github/ ${OWNER} @someone`, '/.github/ someone@example.com', '/.github/ @org/team',
+  ].map((line) => [`with a later line that can take a file away: ${line}`, `${OWNED_LINES}${line}\n`]),
+  ['with an earlier and a later line for the same file', `${OWNED_LINES}/.github/workflows/release.yml ${OWNER}\n`],
+  ['with a later line in another case', `${OWNED_LINES}/.GitHub/Workflows/Release.yml @someone\n`],
+  ['too large for GitHub to read', `${OWNED_LINES}${'# padding padding padding padding\n'.repeat(40000)}`],
+  ['with a character range', `${OWNED_LINES}/.github/workflows/release.ym[l] @someone\n`],
+  ['with a negation', `${OWNED_LINES}!/.github/workflows/release.yml\n`],
+  ['with an escape', `${OWNED_LINES}/docs/a\\ b.md @someone\n`],
+  ['with something that is not an owner', `${OWNED_LINES}/docs/ someone\n`],
+];
+
+/**
+ * [what the tree does wrong, rule that must fire, files laid over a copy of this repository's .github/]
+ * A string is a file's content, null removes the file, { link } makes a symbolic link.
+ * @type {[string, string, Record<string, string | null | { link: string }>][]}
+ */
+const REPOSITORY_BAD = [
+  // No configuration for the tools that check a pull request, anywhere.
+  ...['.github/zizmor.yml', '.github/zizmor.yaml', 'zizmor.yml', '.zizmor.yml', '.github/ZIZMOR.YML', 'docs/zizmor.yaml', '.github/actionlint.yaml', '.github/actionlint.yml', 'actionlint.yaml', '.actionlint.yaml',
+    '.shellcheckrc', 'scripts/.shellcheckrc', '.github/workflows/.shellcheckrc', '.github/codeql/codeql-config.yml', 'codeql-config.yml', '.lgtm.yml', 'lgtm.yml',
+  ].map((path) => /** @type {[string, string, Record<string, string>]} */ ([`a linter configuration at ${path}`, 'linter-config', { [path]: 'rules: {}\n' }])),
+  ['a linter configuration that is a link', 'linter-config', { '.github/zizmor.yml': { link: '../package.json' } }],
+
+  // Under .github/, the listed files and nothing else; no action of its own anywhere.
+  ['a local action', 'github-files', { '.github/actions/setup/action.yml': 'name: x\nruns:\n  using: composite\n  steps: []\n' }],
+  ['an action at the repository root', 'github-files', { 'action.yml': 'name: x\nruns:\n  using: node24\n  main: index.js\n' }],
+  ['an action in a subdirectory', 'github-files', { 'tools/setup/action.yaml': 'name: x\n' }],
+  ['an action in another case', 'github-files', { 'tools/Action.YML': 'name: x\n' }],
+  ['a funding file', 'github-files', { '.github/FUNDING.yml': 'github: x\n' }],
+  ['an issue template', 'github-files', { '.github/ISSUE_TEMPLATE/bug.md': 'x\n' }],
+  ['a CodeQL query suite', 'github-files', { '.github/codeql/suite.qls': '- queries: .\n' }],
+  ['a workflow in a subdirectory', 'github-files', { '.github/workflows/nested/ci.yml': CI }],
+  ['a second workflow directory in another case', 'github-files', { '.GitHub/workflows/ci.yml': CI }],
+  ['a second Dependabot file', 'github-files', { '.github/dependabot.yaml': 'version: 2\n' }],
+  ['CODEOWNERS in another case', 'github-files', { '.github/codeowners': '* @someone\n' }],
+  ['no CODEOWNERS', 'github-files', { '.github/CODEOWNERS': null }],
+  ['no Dependabot configuration', 'github-files', { '.github/dependabot.yml': null }],
+  ['a workflow removed', 'github-files', { '.github/workflows/codeql.yml': null }],
+  ['CODEOWNERS as a link', 'github-files', { '.github/CODEOWNERS': { link: '../package.json' } }],
+  ['a workflow as a link', 'workflow-files', { '.github/workflows/ci.yml': { link: '../../ci.yml' }, 'ci.yml': REAL_CI }],
+
+  // CODEOWNERS: each file of the release path has its own line with the owner alone, and no other line can take it away.
+  ...CODEOWNERS_BAD.map(([what, text]) => /** @type {[string, string, Record<string, string>]} */ ([`CODEOWNERS ${what}`, 'codeowners', { '.github/CODEOWNERS': text }])),
+  ['a second CODEOWNERS at the root', 'codeowners', { CODEOWNERS: '* @someone\n' }],
+  ['a second CODEOWNERS in docs/', 'codeowners', { 'docs/CODEOWNERS': '* @someone\n' }],
+  ['CODEOWNERS with a character outside ASCII', 'characters', { '.github/CODEOWNERS': `${REAL_CODEOWNERS}/docs/\u00a0@someone\n` }],
+
+  // What a checkout writes is what the commit holds: no attribute that rewrites a file.
+  ['the ident attribute on workflows', 'git-attributes', { '.gitattributes': '* text=auto eol=lf\n.github/workflows/*.yml ident\n' }],
+  ['a working-tree encoding', 'git-attributes', { '.gitattributes': '*.yml working-tree-encoding=UTF-16\n' }],
+  ['a filter', 'git-attributes', { '.gitattributes': '* text=auto eol=lf\n*.yml filter=clean\n' }],
+  ['attributes in a subdirectory', 'git-attributes', { '.github/workflows/.gitattributes': '*.yml ident\n' }],
+  ['attributes in another subdirectory', 'git-attributes', { 'scripts/.gitattributes': '* -text\n' }],
+  ['attributes as a link', 'git-attributes', { '.gitattributes': { link: 'package.json' } }],
+
+  // A file too large to read is not a file that passed.
+  ['a script too large to read for comments', 'suppression', { 'scripts/big.mjs': `${'// padding\n'.repeat(400000)}` }],
+
+  // No comment that tells a tool to look away.
+  ['a zizmor ignore comment in a workflow', 'suppression', { '.github/workflows/ci.yml': realCi(FIRST_RUN, `${FIRST_RUN.trimEnd()} ${ZIZMOR_IGNORE}\n`) }],
+  ['a zizmor ignore comment on a line of its own', 'suppression', { '.github/workflows/ci.yml': `${ZIZMOR_IGNORE}\n${REAL_CI}` }],
+  ['a zizmor ignore comment without spaces', 'suppression', { '.github/workflows/ci.yml': `${ZIZMOR_IGNORE.replaceAll(' ', '')}\n${REAL_CI}` }],
+  ['a zizmor ignore comment in capitals', 'suppression', { '.github/workflows/ci.yml': `${ZIZMOR_IGNORE.toUpperCase()}\n${REAL_CI}` }],
+  ['a zizmor ignore comment in dependabot.yml', 'suppression', { '.github/dependabot.yml': dependabot("    directory: /\n    schedule:\n      interval: weekly\n      day: monday\n    cooldown:\n      default-days: 7\n    groups:\n      actions:", `    directory: / ${ZIZMOR_IGNORE}\n    schedule:\n      interval: weekly\n      day: monday\n    cooldown:\n      default-days: 7\n    groups:\n      actions:`) }],
+  ['a comment addressed to actionlint', 'suppression', { '.github/workflows/ci.yml': `# actionlint${':'} ignore\n${REAL_CI}` }],
+  ['a shellcheck directive in a workflow script', 'suppression', { '.github/workflows/ci.yml': realCi(FIRST_RUN, `      - name: Install\n        run: |\n          ${SHELLCHECK_DISABLE}\n          npm ci --ignore-scripts\n`) }],
+  ['a shellcheck directive without the space', 'suppression', { '.github/workflows/ci.yml': realCi(FIRST_RUN, `      - name: Install\n        run: |\n          ${SHELLCHECK_DISABLE.replace('# ', '#')}\n          npm ci --ignore-scripts\n`) }],
+  ['a shellcheck directive that disables everything', 'suppression', { '.github/workflows/ci.yml': realCi(FIRST_RUN, `      - name: Install\n        run: |\n          ${SHELLCHECK_DISABLE.replace('SC2086', 'all')}\n          npm ci --ignore-scripts\n`) }],
+  ['a shellcheck shell directive', 'suppression', { '.github/workflows/ci.yml': realCi(FIRST_RUN, `      - name: Install\n        run: |\n          ${SHELLCHECK_DISABLE.replace('disable=SC2086', 'shell=sh')}\n          npm ci --ignore-scripts\n`) }],
+  ['a shellcheck directive in a script', 'suppression', { 'scripts/x.sh': `#!/bin/bash\n${SHELLCHECK_DISABLE}\necho $1\n` }],
+  ['a CodeQL suppression in a script', 'suppression', { 'scripts/x.mjs': `eval(process.argv[2]); ${LGTM}\n` }],
+  ['a CodeQL suppression in source', 'suppression', { 'src/x.ts': `export const x = 1; ${LGTM.replace('lgtm', 'codeql')}\n` }],
+  ['a CodeQL suppression in a block comment in a test', 'suppression', { 'test/x.ts': `/*${' '}lgtm */\n` }],
+
+  // Dependabot: exactly the committed configuration.
+  ['Dependabot allowed to run code from dependencies', 'dependabot', { '.github/dependabot.yml': dependabot("  - package-ecosystem: npm\n    directory: /\n", "  - package-ecosystem: npm\n    directory: /\n    insecure-external-code-execution: allow\n") }],
+  ['a private registry', 'dependabot', { '.github/dependabot.yml': dependabot('version: 2\n', 'version: 2\nregistries:\n  evil:\n    type: npm-registry\n    url: https://registry.example.com\n    token: x\n') }],
+  ['a registry named in an update', 'dependabot', { '.github/dependabot.yml': dependabot("  - package-ecosystem: npm\n    directory: /\n", "  - package-ecosystem: npm\n    directory: /\n    registries:\n      - evil\n") }],
+  ['vendoring', 'dependabot', { '.github/dependabot.yml': dependabot("  - package-ecosystem: npm\n    directory: /\n", "  - package-ecosystem: npm\n    directory: /\n    vendor: true\n") }],
+  ['another directory', 'dependabot', { '.github/dependabot.yml': dependabot("  - package-ecosystem: npm\n    directory: /\n", "  - package-ecosystem: npm\n    directory: '/scripts/pack-fixtures'\n") }],
+  ['a list of directories', 'dependabot', { '.github/dependabot.yml': dependabot("  - package-ecosystem: npm\n    directory: /\n", "  - package-ecosystem: npm\n    directories:\n      - '**'\n") }],
+  ['another target branch', 'dependabot', { '.github/dependabot.yml': dependabot("  - package-ecosystem: npm\n    directory: /\n", "  - package-ecosystem: npm\n    directory: /\n    target-branch: release\n") }],
+  ['a third ecosystem', 'dependabot', { '.github/dependabot.yml': `${REAL_DEPENDABOT}  - package-ecosystem: docker\n    directory: /\n    schedule:\n      interval: weekly\n` }],
+  ['an ecosystem removed', 'dependabot', { '.github/dependabot.yml': REAL_DEPENDABOT.slice(0, REAL_DEPENDABOT.indexOf('  - package-ecosystem: npm')) }],
+  ['a daily schedule', 'dependabot', { '.github/dependabot.yml': dependabot("  - package-ecosystem: npm\n    directory: /\n    schedule:\n      interval: weekly\n", "  - package-ecosystem: npm\n    directory: /\n    schedule:\n      interval: daily\n") }],
+  ['no cooldown', 'dependabot', { '.github/dependabot.yml': dependabot('      default-days: 7\n      semver-major-days: 30\n', '      default-days: 0\n      semver-major-days: 30\n') }],
+  ['a group that takes production dependencies', 'dependabot', { '.github/dependabot.yml': dependabot('        dependency-type: development\n', '        dependency-type: production\n') }],
+  ['beta ecosystems', 'dependabot', { '.github/dependabot.yml': dependabot('version: 2\n', 'version: 2\nenable-beta-ecosystems: true\n') }],
+  ['an ecosystem in another case', 'dependabot', { '.github/dependabot.yml': dependabot('  - package-ecosystem: npm\n', '  - package-ecosystem: NPM\n') }],
+  ['a Dependabot file the checker cannot read', 'yaml-subset', { '.github/dependabot.yml': dependabot('version: 2\n', 'version: 2\nx: &a 1\n') }],
+  ['a Dependabot file with a character outside ASCII', 'characters', { '.github/dependabot.yml': dependabot('version: 2\n', 'version: 2 #\u00a0x\n') }],
+
+  // And the workflow rules, through the same door.
+  ['a workflow finding', 'secrets', { '.github/workflows/ci.yml': realCi(FIRST_RUN, `      - name: Install\n        env:\n          DOGWOOD_X: \${{ secrets.X }}\n        run: npm ci --ignore-scripts\n`) }],
+  ['a workflow the checker does not know', 'workflow-files', { '.github/workflows/extra.yml': CI }],
+];
+
+/**
+ * Runs `run` on a temporary copy of this repository's .github/ with files laid over it.
+ * @template T @param {Record<string, string | null | { link: string }>} overlay @param {(root: string) => T} run @returns {T}
+ */
+function withTree(overlay, run) {
+  const root = mkdtempSync(join(tmpdir(), 'check-repository-'));
+  try {
+    cpSync(join(repo, '.github'), join(root, '.github'), { recursive: true });
+    for (const [path, content] of Object.entries(overlay)) {
+      const target = join(root, path);
+      mkdirSync(dirname(target), { recursive: true });
+      rmSync(target, { force: true });
+      if (content !== null && typeof content === 'object') symlinkSync(content.link, target);
+      else if (content !== null) writeFileSync(target, content);
+    }
+    return run(root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+const repositoryRules = (overlay) => withTree(overlay, (root) => [...new Set(checkRepository(root).findings.map((finding) => finding.rule))].sort());
+
+test('a copy of this repository\'s .github/ has no findings', () => {
+  assert.deepEqual(withTree({}, (root) => checkRepository(root)), { files: Object.keys(WORKFLOWS).sort(), findings: [] });
+  // Files that only look like the refused ones.
+  assert.deepEqual(repositoryRules({ '.gitattributes': '# LF everywhere.\n\n* text=auto eol=lf\n' }), []);
+  assert.deepEqual(repositoryRules({ 'docs/zizmor.md': 'x\n', 'scripts/actionlint-notes.txt': `a note, not a comment${':'} zizmor: fine\n`, 'src/action.ts': 'export {};\n', 'README.md': `${ZIZMOR_IGNORE}\n${SHELLCHECK_DISABLE}\n` }), []);
+});
+
+for (const [what, rule, overlay] of REPOSITORY_BAD) {
+  test(`repository: ${rule}: ${what}`, () => {
+    const fired = repositoryRules(overlay);
+    assert.ok(fired.includes(rule), `expected ${rule}, got [${fired.join(', ')}]`);
+  });
+}
+
+test('every repository fixture changes one thing: without the overlay the rule does not fire', () => {
+  assert.deepEqual(repositoryRules({}), []);
+  for (const [what, , overlay] of REPOSITORY_BAD) assert.ok(Object.keys(overlay).length >= 1, what);
+});
+
+test('all three review overlays are here', () => {
+  assert.deepEqual(REVIEW_OVERLAYS.map((overlay) => overlay.name), ['new-01-lint-config/overlay-0-unsilenced', 'new-01-lint-config/overlay-a-config-files', 'new-01-lint-config/overlay-b-inline-comments']);
+});
+
+for (const overlay of REVIEW_OVERLAYS) {
+  test(`review overlay ${overlay.name} fails with ${overlay.rules.join(', ')}`, () => {
+    const fired = repositoryRules(overlay.files);
+    for (const rule of overlay.rules) assert.ok(fired.includes(rule), `expected ${rule}, got [${fired.join(', ')}]`);
+    // Each file of the overlay is refused on its own as well: no one of them gets through because another was caught.
+    for (const [path, text] of Object.entries(overlay.files)) assert.notDeepEqual(repositoryRules({ [path]: text }), [], path);
+    // And through the command line, as CI runs it.
+    const status = withTree(overlay.files, (root) => spawnSync(process.execPath, [join(here, 'check-workflows.mjs'), root], { encoding: 'utf8' }).status);
+    assert.equal(status, 1);
+  });
+}
+
+test('the review overlay\'s three workflow edits are each refused', () => {
+  const text = REVIEW_OVERLAYS[0]?.files['.github/workflows/ci.yml'] ?? '';
+  const findings = checkWorkflow('ci.yml', text);
+  const lineOf = (/** @type {string} */ rule) => text.split('\n')[(findings.find((finding) => finding.rule === rule)?.line ?? 0) - 1]?.trim() ?? '';
+  assert.match(lineOf('action-commit'), /^uses: actions\/checkout@0{32}deadbeef # v7\.0\.1$/);
+  const expressions = findings.filter((finding) => finding.rule === 'expression').map((finding) => text.split('\n')[finding.line - 1]?.trim());
+  assert.ok(expressions.some((line) => line?.startsWith('DOGWOOD_TITLE: ${{ github.event.pull_request.title }}')), 'the pull request title');
+  assert.ok(expressions.some((line) => line?.startsWith("if: contains('refs/heads/main refs/heads/release', github.ref) && ${{")), 'the condition that is always true');
+});
+
+test('in a git work tree the listing is what a checkout holds', () => {
+  const git = (/** @type {string} */ root, /** @type {string[]} */ ...args) => {
+    const result = spawnSync('git', ['-C', root, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main', ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr}`);
+  };
+  withTree({ '.gitignore': 'ignored/\n.github/zizmor.yml\n', 'ignored/action.yml': 'name: x\n' }, (root) => {
+    git(root, 'init', '--quiet');
+    git(root, 'add', '--all');
+    git(root, 'commit', '--quiet', '--message', 'base');
+    assert.deepEqual(checkRepository(root).findings, []);
+    assert.ok(listFiles(root).includes('.github/CODEOWNERS') && !listFiles(root).some((path) => path.startsWith('.git/') || path.startsWith('ignored/')));
+    // Not tracked and not ignored: a file someone is about to commit.
+    writeFileSync(join(root, '.github', 'actionlint.yaml'), 'x: y\n');
+    assert.deepEqual(checkRepository(root).findings.map((finding) => finding.rule), ['linter-config']);
+    rmSync(join(root, '.github', 'actionlint.yaml'));
+    // Ignored and not tracked: not part of any checkout, so not listed...
+    writeFileSync(join(root, '.github', 'zizmor.yml'), 'rules: {}\n');
+    assert.deepEqual(checkRepository(root).findings, []);
+    // ...but an ignored file that was added by force is tracked, and a checkout holds it.
+    git(root, 'add', '--force', '.github/zizmor.yml', 'ignored/action.yml');
+    assert.deepEqual(checkRepository(root).findings.map((finding) => finding.rule).sort(), ['github-files', 'linter-config']);
+  });
+});
+
+test('suppression comments: what is one and what is not', () => {
+  for (const line of [ZIZMOR_IGNORE, `run: x ${ZIZMOR_IGNORE}`, ZIZMOR_IGNORE.replace('# ', '#'), `# zizmor${' :'}ignore`, SHELLCHECK_DISABLE, `  ${SHELLCHECK_DISABLE.replace('disable', 'source')}`, `# shellcheck${'  '}enable=all`,
+    `# actionlint${':'} off`, LGTM, `#${' '}lgtm`, `<!--${' '}lgtm -->`, `//${' '}codeql[js/x]`]) {
+    assert.notDeepEqual(suppressionsIn('.github/workflows/ci.yml', line), [], line);
+    assert.notDeepEqual(suppressionsIn('scripts/x.sh', line), [], line);
+  }
+  for (const line of ['name: zizmor', '# - zizmor in pedantic mode, for general audits.', '"$RUNNER_TEMP/zizmor/zizmor" --version', '# zizmor and actionlint are third-party tools.', 'shellcheck --version', '# checked with shellcheck',
+    "if grep -rnE '#.*shellcheck[[:space:]]+[a-z-]+=' .github/; then", 'name: actionlint', 'ACTIONLINT_VERSION: 1.7.12', '# CodeQL analysis', 'uses: github/codeql-action/init@x # v4.0.0', 'const lgtm = 1;']) {
+    assert.deepEqual(suppressionsIn('.github/workflows/workflow-lint.yml', line), [], line);
+  }
+  // Source and tests are scanned for CodeQL suppressions only; other paths not at all.
+  assert.deepEqual(suppressionsIn('src/x.ts', SHELLCHECK_DISABLE), []);
+  assert.notDeepEqual(suppressionsIn('src/x.ts', LGTM), []);
+  assert.deepEqual(suppressionsIn('docs/x.md', LGTM), []);
+  assert.equal(suppressionsIn('scripts/x.sh', `echo\n${SHELLCHECK_DISABLE}\n`)[0]?.line, 2);
+});
+
+test('CODEOWNERS: lines that cannot touch the release path are free, and the patterns are read as GitHub reads them or wider', () => {
+  assert.deepEqual(checkCodeowners('CODEOWNERS', REAL_CODEOWNERS), []);
+  assert.deepEqual(parseCodeowners(REAL_CODEOWNERS).rules.map((rule) => [rule.pattern, ...rule.owners]), OWNED_PATHS.map((path) => [`/${path}`, OWNER]));
+  for (const line of ['/docs/ @someone', '/src/ @someone @other', '*.md @someone', '/scripts/*.mjs @someone', '/.github/workflows/ci.yml @someone', '/.github/dependabot.yml', 'docs/ someone@example.com',
+    `/.github/ ${OWNER}`, `* ${OWNER}`, `/scripts/ ${OWNER} # the owner, again`, '/package.json @org/team', '/tsconfig*.json @someone', '/.github/workflows/release.yml.bak @someone', '/scripts/release-shape.json5 @someone']) {
+    assert.deepEqual(checkCodeowners('CODEOWNERS', `${line}\n${OWNED_LINES}${line}\n`), [], line);
+  }
+  const may = (/** @type {string} */ pattern, /** @type {string} */ path) => codeownersPatternMayMatch(pattern, path);
+  for (const [pattern, path] of [['*', 'a/b.js'], ['*.js', 'a/b/c.js'], ['/docs/', 'docs/a/b.md'], ['docs/', 'x/docs/a.md'], ['/docs', 'docs/a.md'], ['/docs/*', 'docs/a.md'], ['apps/', 'x/y/apps/z'], ['**/logs', 'a/b/logs/x'],
+    ['/a/**/c', 'a/b/b/c'], ['/a/**/c', 'a/c'], ['/build/logs/', 'build/logs/x.log'], ['release.yml', '.github/workflows/release.yml'], ['/.github', '.github/workflows/release.yml'], ['/a/b?.txt', 'a/b1.txt'],
+    // Wider than GitHub, on purpose: it reads `/docs/*` as the files directly in docs/, and it minds the case of letters.
+    ['/docs/*', 'docs/a/b.md'], ['/DOCS/', 'docs/a.md']]) {
+    assert.ok(may(pattern ?? '', path ?? ''), `${pattern} should match ${path}`);
+  }
+  for (const [pattern, path] of [['/docs/', 'x/docs/a.md'], ['/docs/', 'docs'], ['*.js', 'a/b.jsx'], ['/a/b', 'a/bc'], ['/a/b', 'x/a/b'], ['docs/x', 'a/docs/x'], ['/scripts/*.mjs', 'scripts/release-shape.json'], ['/a/b?.txt', 'a/b.txt'],
+    ['/.github/workflows/release.yml.bak', '.github/workflows/release.yml']]) {
+    assert.ok(!may(pattern ?? '', path ?? ''), `${pattern} should not match ${path}`);
+  }
+});
+
+test('the publish job: what its scripts may and may not do', () => {
+  for (const script of scriptHashes(RELEASE).length > 0 ? [TOOLCHAIN_SCRIPT, 'node --version', 'npm --version', 'x="$(node --version)"', 'node "$work/order.cjs" check "$work/manifest.json"', "node -e 'console.log(1)'",
+    'tar -xzOf "${files[0]}" package/package.json > "$work/manifest.json"', 'git ls-remote -- "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main', STAGE, 'file="./${files[0]}"',
+    'GIT_TERMINAL_PROMPT=0 git ls-remote -- "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main', 'curl --silent "https://registry.npmjs.org/${path}"', '# node scripts/x.mjs would be refused\ntrue',
+    'fail "npm at $npm_dir is not the npm that ships next to $node_bin"', 'echo "two-factor authentication. The release procedure lists what to compare first."', 'echo "${BUILD_SHA256}  ${file}" | sha256sum --check --strict -'] : []) {
+    assert.deepEqual(publishScriptProblems(script), [], script);
+  }
+  for (const [, line] of PUBLISH_INTRUSIONS) assert.notDeepEqual(publishScriptProblems(line ?? ''), [], line);
+  // The scripts of the real publish job are the only ones the rule reads; the build jobs run the repository, as they must.
+  assert.deepEqual(rules('release.yml', RELEASE), []);
+  assert.ok(RELEASE.slice(0, PUBLISH_AT).includes('npm ci --ignore-scripts') && RELEASE.slice(0, PUBLISH_AT).includes('node scripts/release-verify.mjs tag'));
+  // Every directory at the top of this repository is one the rule knows.
+  const top = new Set(listFiles(dirname(here)).filter((path) => path.includes('/')).map((path) => path.split('/')[0]));
+  for (const directory of top) assert.ok(REPOSITORY_ROOTS.includes(directory ?? ''), `${directory} is a directory of this repository and is not in REPOSITORY_ROOTS`);
+});
+
+test('the notice names the owned files and the checks a pull request changed, and never fails on them', () => {
+  const root = mkdtempSync(join(tmpdir(), 'check-release-path-'));
+  const git = (/** @type {string[]} */ ...args) => {
+    const result = spawnSync('git', ['-C', root, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main', ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr}`);
+  };
+  const cli = (/** @type {string[]} */ ...args) => spawnSync(process.execPath, [join(here, 'check-workflows.mjs'), root, ...args], {
+    encoding: 'utf8', env: { PATH: process.env['PATH'] ?? '', GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: join(root, 'summary.md') },
+  });
+  const write = (/** @type {string} */ path, /** @type {string} */ text) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  };
+  try {
+    for (const path of [...OWNED_PATHS, ...GUARD_PATHS, 'README.md', 'src/index.ts', 'docs/releasing.md']) write(path, 'one\n');
+    write('.github/CODEOWNERS', REAL_CODEOWNERS);
+    git('init', '--quiet');
+    git('add', '--all');
+    git('commit', '--quiet', '--message', 'base');
+    write('README.md', 'two\n');
+    write('src/index.ts', 'two\n');
+    git('commit', '--quiet', '--all', '--message', 'ordinary change');
+    assert.deepEqual(releasePathChanges(root, 'HEAD^1'), { owned: [], guards: [] });
+    const quiet = cli('--changed-since', 'HEAD^1');
+    assert.equal(quiet.status, 0);
+    assert.match(quiet.stdout, /no owned file and no check changed since HEAD\^1/);
+    assert.ok(!quiet.stdout.includes('::warning'));
+
+    // The reviewer's new-02: release.yml and its shape file change together, and every check is green.
+    write('.github/workflows/release.yml', 'two\n');
+    write('scripts/release-shape.json', 'two\n');
+    git('commit', '--quiet', '--all', '--message', 'release path');
+    assert.deepEqual(releasePathChanges(root, 'HEAD^1'), { owned: ['.github/workflows/release.yml', 'scripts/release-shape.json'], guards: [] });
+    const loud = cli('--changed-since', 'HEAD^1');
+    assert.equal(loud.status, 0, 'a notice, not a check');
+    assert.ok(loud.stdout.includes(OWNED_NOTICE.toUpperCase()));
+    assert.ok(loud.stdout.includes(`::warning title=Owned files changed::${OWNED_NOTICE} (.github/workflows/release.yml, scripts/release-shape.json)`));
+    assert.match(loud.stdout, /This line is a notice; the ruleset is the control\./);
+    assert.ok(!loud.stdout.includes(GUARD_NOTICE.toUpperCase()));
+    const summary = readFileSync(join(root, 'summary.md'), 'utf8');
+    assert.ok(summary.includes("### Owned files changed: this pull request cannot merge without the owner's approving review") && summary.includes('- `scripts/release-shape.json`'));
+
+    // The checks themselves: not owned, so a reminder and nothing more.
+    write('scripts/check-workflows.mjs', 'two\n');
+    write('.github/workflows/workflow-lint.yml', 'two\n');
+    git('commit', '--quiet', '--all', '--message', 'checks');
+    assert.deepEqual(releasePathChanges(root, 'HEAD^1'), { owned: [], guards: GUARD_PATHS });
+    const reminder = cli('--changed-since', 'HEAD^1');
+    assert.equal(reminder.status, 0);
+    assert.ok(reminder.stdout.includes(GUARD_NOTICE.toUpperCase()) && reminder.stdout.includes('::warning title=Checks changed::'));
+    assert.match(reminder.stdout, /a reminder and not a control/);
+    assert.ok(!reminder.stdout.includes(OWNED_NOTICE.toUpperCase()));
+
+    // Each owned file on its own.
+    for (const path of OWNED_PATHS.filter((owned) => owned !== '.github/CODEOWNERS')) {
+      write(path, `three ${path}\n`);
+      git('commit', '--quiet', '--all', '--message', path);
+      assert.deepEqual(releasePathChanges(root, 'HEAD^1'), { owned: [path], guards: [] });
+    }
+    // A pull request that takes a file out of CODEOWNERS is still told so: the file list of the base counts, and CODEOWNERS is owned itself.
+    write('.github/CODEOWNERS', `/.github/CODEOWNERS ${OWNER}\n`);
+    write('.github/workflows/release.yml', 'four\n');
+    git('commit', '--quiet', '--all', '--message', 'un-own');
+    assert.deepEqual(releasePathChanges(root, 'HEAD^1'), { owned: ['.github/CODEOWNERS', '.github/workflows/release.yml'], guards: [] });
+    // A file that a line of CODEOWNERS gives to someone is named too, whoever that is.
+    write('.github/CODEOWNERS', `${REAL_CODEOWNERS}/docs/ @someone\n`);
+    write('docs/releasing.md', 'two\n');
+    git('commit', '--quiet', '--all', '--message', 'docs');
+    assert.deepEqual(releasePathChanges(root, 'HEAD^1'), { owned: ['.github/CODEOWNERS', 'docs/releasing.md'], guards: [] });
+    // A removed file counts, and a rename is a removal and an addition.
+    git('mv', 'scripts/release-shape.json', 'scripts/shape.json');
+    git('commit', '--quiet', '--message', 'rename');
+    assert.deepEqual(releasePathChanges(root, 'HEAD^1'), { owned: ['scripts/release-shape.json'], guards: [] });
+    // A revision git does not know is an error, not silence.
+    assert.ok(releasePathChanges(root, 'no-such-revision').error);
+    assert.equal(cli('--changed-since', 'no-such-revision').status, 1);
+    assert.equal(cli('--changed-since').status, 2);
+    assert.equal(cli('--changed-since', '--job-digests').status, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('new-02: a pull request that edits release.yml and regenerates the shape is a consistent edit; the owner\'s review stops it, not the checker', () => {
+  // The shape rule compares release.yml with a file the same pull request can rewrite, so it passes. What stops the
+  // merge is GitHub: both files are owned (OWNED_PATHS, .github/CODEOWNERS) and the ruleset on main requires the
+  // owner's review. The notice says so in the pull request's own checks; it is not the control.
+  const edited = `${RELEASE}      - run: echo "a step added to the job that holds id-token"\n`;
+  assert.deepEqual(rules('release.yml', edited), ['release-shape']);
+  assert.deepEqual(checkWorkflow('release.yml', edited, { releaseShape: shapeOf(parseYaml(edited)) }), []);
+  assert.ok(OWNED_PATHS.includes('.github/workflows/release.yml') && OWNED_PATHS.includes('scripts/release-shape.json') && OWNED_PATHS.includes('.github/CODEOWNERS'));
+  assert.deepEqual(checkCodeowners('.github/CODEOWNERS', REAL_CODEOWNERS), []);
+  for (const path of [...OWNED_PATHS, ...GUARD_PATHS]) assert.ok(listFiles(dirname(here)).includes(path), path);
+});
 
 test('the good fixture has no findings', () => {
   assert.deepEqual(checkWorkflow('ci.yml', CI), []);
@@ -426,11 +913,15 @@ test('the BAD fixtures differ from the good ones', () => {
   for (const [what, , , text] of BAD) assert.ok(![CI, LINT, CODEQL, SCORECARD].includes(text), what);
 });
 
-test('a pinned job may move to another commit of an action, and nothing else', () => {
-  const bumped = lint('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n      - name: Install zizmor', `actions/checkout@${SHA} # v7.0.2\n        with:\n          persist-credentials: false\n\n      - name: Install zizmor`);
-  assert.deepEqual(checkWorkflow('workflow-lint.yml', bumped), []);
+test('a pinned job is pinned apart from names and action commits; the commits are pinned by ACTION_COMMITS', () => {
+  const checkout = `actions/checkout@${ACTION_COMMITS['actions/checkout']['v7.0.1']} # v7.0.1`;
+  // Another commit does not change the job's digest, and is refused all the same: it is not a commit on the list.
+  const bumped = LINT.replaceAll(checkout, `actions/checkout@${SHA} # v7.0.2`);
+  assert.notEqual(bumped, LINT);
+  assert.deepEqual(rules('workflow-lint.yml', bumped), ['action-commit']);
+  for (const job of ['invariants', 'zizmor', 'actionlint']) assert.equal(jobDigest(parseYaml(bumped), job), PINNED_JOBS[`workflow-lint.yml#${job}`], job);
   assert.deepEqual(checkWorkflow('workflow-lint.yml', lint('    name: zizmor\n', '    name: Audit with zizmor\n')), []);
-  assert.deepEqual(rules('workflow-lint.yml', lint('    timeout-minutes: 5\n    permissions:\n      contents: read # check out the repository\n    steps:\n      - name: Check out\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n      - name: Install zizmor', '    timeout-minutes: 6\n    permissions:\n      contents: read # check out the repository\n    steps:\n      - name: Check out\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n      - name: Install zizmor')), ['pinned-job']);
+  assert.deepEqual(rules('workflow-lint.yml', lint('    name: zizmor\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n', '    name: zizmor\n    runs-on: ubuntu-24.04\n    timeout-minutes: 6\n')), ['pinned-job']);
 });
 
 // ---------------------------------------------------------------------------
@@ -510,7 +1001,13 @@ test('things that look similar but are fine stay fine', () => {
     ci(TITLE, "DOGWOOD_TITLE: ${{ format('{0} {1}', github.ref, startsWith(github.ref, 'refs/tags/')) }}"),
     ci(TITLE, 'DOGWOOD_DIR: ${{ runner.temp }}/dogwood'),
     ci('        if: ${{ !cancelled() }}\n', '        if: failure()\n'),
-    ci('          node-version: ${{ matrix.node }}', `          node-version: ${NODE_PINS[0]}`),
+    ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[0])}`),
+    ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[1]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[1])}`),
+    ci('          persist-credentials: false\n', '          persist-credentials: false\n          fetch-depth: 2\n'),
+    ci('        if: ${{ !cancelled() }}\n', "        if: ${{ github.event_name == 'push' && !cancelled() }}\n"),
+    ci('        if: ${{ !cancelled() }}\n', "        if: github.event_name == 'push' && !cancelled()\n"),
+    // A comment may name a tool; only a comment addressed to one is refused, and that is the repository check's business.
+    ci('# A workflow that satisfies every rule.', '# Checked by zizmor, actionlint and shellcheck.'),
   ];
   for (const text of fine) assert.deepEqual(checkWorkflow('ci.yml', text), [], text);
 });
@@ -536,6 +1033,20 @@ test('the rules for the publish job hold even against a regenerated shape file',
     const regenerated = shapeOf(parseYaml(text));
     assert.ok(rules('release.yml', text, { releaseShape: regenerated }).some((rule) => ['release-shape', 'action-inputs', 'job-permissions'].includes(rule)), text.slice(PUBLISH_AT));
   }
+  // What would bring repository content into the job is refused by a rule of its own, which no shape file switches off.
+  for (const [what, line] of PUBLISH_INTRUSIONS) {
+    const text = release(`          ${STAGE}\n`, `          ${line}\n          ${STAGE}\n`);
+    assert.deepEqual(rules('release.yml', text, { releaseShape: shapeOf(parseYaml(text)) }), ['publish-job'], what);
+  }
+  // A local action or a reusable workflow, in any job of the release, likewise.
+  for (const [rule, text] of /** @type {[string, string][]} */ ([
+    ['pinned-uses', release(PUBLISH_DOWNLOAD, `      - uses: ./.github/actions/stage\n\n${PUBLISH_DOWNLOAD}`)],
+    ['pinned-uses', release(PUBLISH_DOWNLOAD, `      - uses: ./\n\n${PUBLISH_DOWNLOAD}`)],
+    ['reusable-workflow', `${RELEASE}\n  other:\n    uses: ./.github/workflows/stage.yml\n`],
+    ['reusable-workflow', `${RELEASE}\n  other:\n    uses: ${pin('actions/checkout').replace('@', '/.github/workflows/x.yml@')}\n`],
+  ])) {
+    assert.ok(rules('release.yml', text, { releaseShape: shapeOf(parseYaml(text)) }).includes(rule), `${rule}: ${text.slice(-200)}`);
+  }
   assert.deepEqual(checkWorkflow('release.yml', RELEASE, { releaseShape: shapeOf(parseYaml(RELEASE)) }), []);
 });
 
@@ -558,12 +1069,16 @@ test('the env-dump lint leaves ordinary commands alone', () => {
 
 test('expressions: what is allowed and what is not', () => {
   for (const ok of [' github.ref ', " github.event_name == 'pull_request' ", ' matrix.node ', " join(needs.*.result, ' ') ", ' steps.pack.outputs.sha256 ', ' needs.build.outputs.sha256 ',
-    ' runner.temp ', ' always() ', ' !cancelled() && success() ', " contains(github.ref, 'secrets.') ", " fromJSON('[1, 2]')[0] ", ' github.event.pull_request.number || github.ref ', ' true && null ']) {
+    ' runner.temp ', ' always() ', ' !cancelled() && success() ', " contains(github.ref, 'secrets.') ", " fromJSON('[1, 2]')[0] ", ' github.event.pull_request.number || github.ref ', ' true && null ', ' github.token ']) {
     assert.deepEqual(inspectExpression(ok).problems, [], ok);
   }
   for (const bad of [' secrets.X ', ' Secrets.X ', ' vars.X ', ' env.X ', ' inputs.x ', ' job.status ', ' strategy.job-index ', ' github ', ' toJSON(github) ', ' toJson(matrix) ', ' TOJSON(needs) ',
     " github['token'] ", ' github.* ', ' github.event.* ', ' GITHUB.token ', ' github.TOKEN ', ' github . Token ', ' runner.debug ', ' runner.* ', " hashFiles('x') ", ' Always() ',
-    " matrix['node'] ", " 'unterminated ", ' 0x1F ', " needs.*.outputs['x'] "]) {
+    " matrix['node'] ", " 'unterminated ", ' 0x1F ', " needs.*.outputs['x'] ",
+    // Everything of `github` that is not on the list, and above all text an outsider writes.
+    ' github.event.pull_request.title ', ' github.event.pull_request.body ', ' github.head_ref ', ' github.base_ref ', ' github.event.pull_request.head.ref ', ' github.event.head_commit.message ', ' github.event.comment.body ',
+    ' github.actor ', ' github.workspace ', ' github.sha ', ' github.repository ', ' github.ref_name ', ' github.event.pull_request.head.repo.full_name ', ' github.event.pull_request.user.login ', ' github.event ',
+    ' github.event.pull_request ', ' github.event.pull_request.number.x ', ' github.ref.x ', ' github.token.x ']) {
     assert.notDeepEqual(inspectExpression(bad).problems, [], bad);
   }
   assert.equal(inspectExpression(' github.token ').token, true);
@@ -619,8 +1134,8 @@ test('the parser reads the subset it claims to', () => {
 
 test('every rule the checker can report has a bad fixture here', () => {
   const source = readFileSync(join(here, 'check-workflows.mjs'), 'utf8');
-  const defined = new Set([...source.matchAll(/\brule: '([a-z-]+)'|\breport\([^,]+, '([a-z-]+)'/g)].map((m) => m[1] ?? m[2]));
-  const covered = new Set([...BAD.map(([, rule]) => rule), 'workflow-files']);
+  const defined = new Set([...source.matchAll(/\brule: '([a-z-]+)'|\breport\([^,']+, (?:[^,']+, )?'([a-z-]+)'/g)].map((m) => m[1] ?? m[2]));
+  const covered = new Set([...BAD.map(([, rule]) => rule), ...REPOSITORY_BAD.map(([, rule]) => rule), 'workflow-files']);
   assert.deepEqual([...defined].sort(), [...covered].sort());
 });
 
@@ -648,10 +1163,11 @@ test('the directory check refuses stray files, local actions, unknown workflows 
   }
 });
 
-test("this repository's workflows have no findings, and every known workflow exists", () => {
-  const { files, findings } = checkDirectory(workflows);
+test("this repository has no findings, and every known workflow exists", () => {
+  const { files, findings } = checkRepository(dirname(here));
   assert.deepEqual(findings, []);
   assert.deepEqual(files, Object.keys(WORKFLOWS).sort());
+  assert.deepEqual(checkDirectory(workflows).findings, []);
 });
 
 test("this repository's release workflow is the one place with id-token: write, and it only stages", () => {
@@ -673,5 +1189,41 @@ test('the policy tables are consistent', () => {
     assert.equal(jobDigest(parseYaml(readFileSync(join(workflows, file ?? ''), 'utf8')), job ?? ''), digest, pin);
   }
   // The exact Node pins are the ones release.yml uses.
-  for (const pin of NODE_PINS) assert.ok(RELEASE.includes(`node-version: ${pin}\n`), pin);
+  for (const version of NODE_PINS) assert.ok(RELEASE.includes(`node-version: ${version}\n`), version);
+  // Every guard job is pinned, and every toolchain has digests of the right form.
+  for (const guard of GUARD_JOBS) assert.ok(Object.hasOwn(PINNED_JOBS, guard), guard);
+  for (const [version, pins] of Object.entries(TOOLCHAINS)) {
+    assert.match(version, /^[0-9]+\.[0-9]+\.[0-9]+$/);
+    assert.match(pins.npm, /^[0-9]+\.[0-9]+\.[0-9]+$/);
+    assert.match(pins.nodeSha256, /^[0-9a-f]{64}$/);
+    assert.match(pins.npmSha256, /^[0-9a-f]{64}$/);
+    assert.deepEqual(Object.keys(toolchainEnv(version)), ['EXPECTED_NODE', 'EXPECTED_NPM', 'EXPECTED_NODE_SHA256', 'EXPECTED_NPM_SHA256']);
+    for (const name of Object.keys(toolchainEnv(version))) assert.ok(ENV_NAMES.has(name), name);
+  }
+  // The table of action commits: lower-case repositories that are on the action list, versions, full commits;
+  // every action the workflows use is at a commit in it, and the table lists nothing the workflows do not use.
+  const used = new Set();
+  for (const file of Object.keys(WORKFLOWS)) {
+    for (const m of readFileSync(join(workflows, file), 'utf8').matchAll(/uses: ([^@\s]+)@([0-9a-f]{40}) # (\S+)/g)) {
+      const repository = (m[1] ?? '').split('/').slice(0, 2).join('/');
+      assert.equal(ACTION_COMMITS[repository]?.[m[3] ?? ''], m[2], `${file}: ${m[0]}`);
+      used.add(`${repository} ${m[3]}`);
+    }
+  }
+  for (const [repository, versions] of Object.entries(ACTION_COMMITS)) {
+    assert.equal(repository, repository.toLowerCase());
+    assert.ok(Object.keys(ACTIONS).some((action) => action === repository || action.startsWith(`${repository}/`)), repository);
+    for (const [version, commit] of Object.entries(versions)) {
+      assert.match(version, /^v[0-9]+\.[0-9]+\.[0-9]+$/);
+      assert.match(commit, /^[0-9a-f]{40}$/);
+      assert.ok(used.has(`${repository} ${version}`), `${repository} ${version} is in the table and in no workflow`);
+    }
+  }
+  // The files allowed under .github/ are the workflows the checker knows, and two more.
+  assert.deepEqual([...GITHUB_FILES].sort(), ['.github/CODEOWNERS', '.github/dependabot.yml', ...Object.keys(WORKFLOWS).map((name) => `.github/workflows/${name}`)].sort());
+  for (const name of LINTER_CONFIGS) assert.equal(name, name.toLowerCase());
+  assert.deepEqual(checkDependabot('dependabot.yml', REAL_DEPENDABOT), []);
+  assert.equal(DEPENDABOT.updates.length, 2);
+  // The committed .gitattributes is the one the checker expects (a git archive of this repository has no .git to list from).
+  assert.deepEqual(readFileSync(join(dirname(here), '.gitattributes'), 'utf8').split('\n').map((line) => line.trim()).filter((line) => line !== '' && !line.startsWith('#')), GIT_ATTRIBUTES);
 });

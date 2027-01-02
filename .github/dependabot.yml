@@ -1,8 +1,11 @@
 # Dependabot proposes updates. Only the owner can merge them; CODEOWNERS
 # requests the owner's review, and GitHub does not require an approval
-# (docs/repo-settings.md). A pull request that moves an action used in
-# release.yml fails CI until scripts/release-shape.json is regenerated on its
-# branch (CONTRIBUTING.md).
+# (docs/repo-settings.md). A pull request that moves an action fails CI until
+# the new commit has been checked against the action's own repository and
+# added to ACTION_COMMITS in scripts/check-workflows.mjs, and, for an action
+# used in release.yml, until scripts/release-shape.json is regenerated
+# (CONTRIBUTING.md). This file itself is pinned there too (DEPENDABOT): a
+# change here fails CI until the checker is changed in the same pull request.
 #
 # Cooldown: a new release is proposed only after it has been public for a
 # while, so a hijacked release is likely to be caught and pulled first.

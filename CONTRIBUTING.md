@@ -41,9 +41,13 @@ run anything from them.
 | `npm publish --dry-run --ignore-scripts` | What the tarball would contain. A dry run: it publishes nothing. A real release is only ever staged, by the release workflow. |
 
 CI runs all of these on every supported Node line. It also runs
-[zizmor](https://docs.zizmor.sh/) (`zizmor --pedantic .github/`) and
+[zizmor](https://docs.zizmor.sh/) and
 [actionlint](https://github.com/rhysd/actionlint); install them locally if
-you change a workflow.
+you change a workflow, and run them as CI does, so that no configuration file
+and no comment can switch a finding off:
+
+    zizmor --pedantic --no-config --no-ignores --strict-collection --collect=all .github/
+    actionlint -config-file /dev/null
 
 New test files need no registration: name them `test/<anything>.test.ts`.
 
@@ -116,10 +120,15 @@ what each test file proves.
 
 Changes under `.github/`, to `package.json`, `package-lock.json`,
 `tsconfig*.json` or `scripts/`, and to the security documents are read by the
-repository owner: `.github/CODEOWNERS` requests that review on every such pull
-request. GitHub does not enforce it (the ruleset on `main` does not require
-code-owner review; `docs/repo-settings.md` says why), and only the owner can
-merge. Expect questions.
+repository owner, and only the owner can merge. Expect questions.
+
+Three files are the release path, and GitHub enforces the owner's review of
+them: `.github/workflows/release.yml`, `scripts/release-shape.json` and
+`.github/CODEOWNERS`. A pull request that touches one cannot merge without an
+approving review by the owner, whatever its checks say
+(`docs/repo-settings.md`, "The release path is owned"). `Repository
+invariants` says so on such a pull request. Keep those changes in a pull
+request of their own.
 
 The rules are in BRIEF.md ("CI security") and are enforced by
 `scripts/check-workflows.mjs`. The checker is built from allowlists: a
@@ -139,12 +148,18 @@ it. In short:
   `workflow_run`, `issue_comment`, `workflow_dispatch` or any other trigger
   that runs in the base repository on input an outsider controls.
 - Every action is pinned to a full commit SHA with its version in a trailing
-  comment, and comes from the allowlist. To find the SHA for a tag:
+  comment, and comes from the allowlist. The commit must also be the one the
+  checker's table (`ACTION_COMMITS`) holds for that action: GitHub resolves a
+  SHA in the whole network of forks, so a SHA alone does not say whose code it
+  is. To find the commit for a tag, ask the action's own repository:
 
-      git ls-remote https://github.com/actions/checkout 'refs/tags/v7.0.1*'
+      git ls-remote https://github.com/actions/checkout refs/tags/v7.0.1 'refs/tags/v7.0.1^{}'
 
   If a line ending in `^{}` is printed, the tag is annotated: use that
-  line's SHA (the commit), not the tag object's.
+  line's SHA (the commit), not the tag object's. To move an action, change
+  the table in the same pull request and paste the command and its output
+  there. This includes Dependabot's pull requests: each fails `Repository
+  invariants` until someone has made that comparison and pushed the table.
 - No `${{ }}` inside a `run:` script, ever. Put the value in `env:` and use
   the quoted shell variable.
 - `actions/checkout` always has `persist-credentials: false`.
@@ -155,8 +170,23 @@ it. In short:
   (`ENV_NAMES`) or start with `DOGWOOD_`. Nothing a shell, Node, npm or the
   runner reads (`BASH_ENV`, `NODE_OPTIONS`, `PATH`, `ACTIONS_STEP_DEBUG`, ...)
   may be set.
-- Jobs outside the test matrix install an exact Node version (`NODE_PINS`).
-  `docs/releasing.md` says how to move it.
+- Jobs outside the test matrix install an exact Node version, and the next
+  step compares the `node` binary and npm's files with committed digests
+  (`TOOLCHAINS`) before anything runs on them. `docs/releasing.md` ("The
+  pinned toolchain") says how to move it.
+- An `if:` is one whole `${{ }}` expression, and an expression reads only the
+  `github` properties on the checker's list (`GITHUB_PROPERTIES`): none that
+  a pull request's author writes, such as its title, body or branch name.
+- Nothing may switch a check off. No configuration file for zizmor,
+  actionlint, shellcheck or CodeQL anywhere in the repository; no comment in
+  `.github/` that addresses one of them (`zizmor: ignore[...]`,
+  `shellcheck disable=...`), and none in `scripts/` that suppresses a CodeQL
+  alert. Fix the finding, or change the rule where the owner sees it.
+- `.github/` holds exactly the files on the checker's list (`GITHUB_FILES`):
+  the workflows, `dependabot.yml` and `CODEOWNERS`. `dependabot.yml` must
+  equal the checker's description of it (`DEPENDABOT`): the ecosystems,
+  directories, schedules and cooldowns, and no registry, group or vendoring
+  setting. `.gitattributes` is pinned the same way.
 - The checker reads a strict subset of YAML and rejects anything else:
   anchors, flow mappings, folded (`>`) and multi-line plain scalars, tabs, and
   every character outside printable ASCII. Write workflows in the plain block
@@ -174,11 +204,15 @@ second edit in the same pull request:
   used in `release.yml` fails `Repository invariants` until someone pushes the
   regenerated file to its branch. That is deliberate. Nothing reaches the job
   that holds the publishing identity without a person regenerating that file.
-- **A job that is handed `github.token`, or that holds a write scope**
-  (`PINNED_JOBS` in the checker: the zizmor job and the two jobs that upload
-  to code scanning) must equal a committed digest of its whole definition,
-  apart from names and the commits its actions are pinned to.
+- **A job that is handed `github.token`, that holds a write scope, or that
+  is one of the checks** (`PINNED_JOBS` in the checker: the three jobs of
+  `workflow-lint.yml` and the two jobs that upload to code scanning) must
+  equal a committed digest of its whole definition, apart from names and the
+  commits its actions are pinned to.
   `node scripts/check-workflows.mjs --job-digests` prints the current values.
+  A pull request that changes the checker or `workflow-lint.yml` gets a
+  notice from `Repository invariants`: its green checks say nothing about
+  those two files, and the owner reads them.
 - **zizmor and actionlint** are downloaded in `workflow-lint.yml` as release
   binaries and verified against SHA-256 digests written in that file.
   Dependabot does not update these two; the owner does, by hand. Change the
@@ -193,12 +227,15 @@ If you add a rule to `scripts/check-workflows.mjs`, add a fixture to
 otherwise. If you find a workflow that breaks a rule in BRIEF.md and still
 passes the checker, that is a vulnerability in the checker: report it as
 SECURITY.md says, and it becomes a test case. The nineteen that an
-independent review found are in `scripts/workflow-fixtures/`.
+independent review found, and the overlays from its second round (a linter
+configuration, suppression comments, a Dependabot registry, a commit from a
+fork), are in `scripts/workflow-fixtures/`.
 
-`env-dump` and `npm-config` are the two rules that are not allowlists. They
-look for common spellings (shell tracing, printing the environment, writing
-npm configuration) and cannot be complete. They fire on a comment that
-mentions one, too.
+`env-dump`, `npm-config` and `publish-job` are the three rules that are not
+allowlists. They look for common spellings (shell tracing, printing the
+environment, writing npm configuration, and in the `publish` job a repository
+path or a command that could bring repository code there) and cannot be
+complete. The first two fire on a comment that mentions one, too.
 
 ## Releasing
 
