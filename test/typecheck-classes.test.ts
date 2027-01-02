@@ -186,9 +186,10 @@ test('temporal conditions: an action like one before it is left out, and the fir
   type In = { n: Long, s: String };`;
   const of = (principals: string, resources: string, context: string): string => `appliesTo { principal: [${principals}], resource: [${resources}], context: ${context} }`;
   const alike = of('User', 'Doc', '{ input: In }');
-  const schema = (odd: string): string => `namespace W {\n${head}\n${Array.from({ length: 30 }, (_, i) => `action A${String(i).padStart(2, '0')} ${i === 17 || i === 23 ? odd : alike};`).join('\n')}\naction Z ${alike};\n}\n`;
-  const rule = (args: string, guard = ''): string => `permit (principal, action, resource) when { ${guard || 'true'} && temporal { formerly within 1h W::Action::"Z"::request{ ${args} } } };`;
-  const compare = (cmp: string): string => `permit (principal, action, resource) when temporal { exists (x: Long). (formerly within 1h W::Action::"Z"::request{ input.n: x } && ${cmp}) };`;
+  const schema = (odd: string): string => `namespace W {\n${head}\n${Array.from({ length: 30 }, (_, i) => `action A${String(i).padStart(2, '0')} in [G] ${i === 17 || i === 23 ? odd : alike};`).join('\n')}\naction G;\naction Z ${of('User, Bot', 'Doc, Img', '{ input: In }')};\n}\n`;
+  // `Z` is the event the rules read; they decide requests for the others.
+  const rule = (args: string): string => `permit (principal, action in W::Action::"G", resource) when temporal { formerly within 1h W::Action::"Z"::request{ ${args} } };`;
+  const compare = (cmp: string): string => `permit (principal, action in W::Action::"G", resource) when temporal { exists (x: Long). (formerly within 1h W::Action::"Z"::request{ input.n: x } && ${cmp}) };`;
   const cases: { name: string; odd: string; policy: string; first: RegExp | undefined }[] = [
     { name: 'nothing differs', odd: alike, policy: rule('input.n: context.input.n'), first: undefined },
     { name: 'a context without the attribute', odd: of('User', 'Doc', '{ input: { s: String } }'), policy: rule('input.n: context.input.n'), first: /no field `n`|attribute/ },
