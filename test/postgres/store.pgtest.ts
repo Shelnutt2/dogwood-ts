@@ -612,7 +612,9 @@ test('history-only events, denied requests and non-conforming events', async () 
   const bad = approved(0, 'a');
   bad.logged.set('callerPrincipal', { k: 'entity', type: 'Ops::Agent', id: 'b' });
   assert.deepEqual(await engine.process(bad), { recorded: false, reason: 'field callerPrincipal does not match the request' });
-  assert.equal(verdict(await engine.process({ ...pay(0, 'a', 1), kind: 'mystery' })), false);
+  // An event of an unknown kind is denied, and may have been a fact: it leaves a gap on its own key (G-46).
+  const unknown = await engine.process({ ...pay(0, 'z', 1), kind: 'mystery' });
+  assert.deepEqual([verdict(unknown), unknown.recorded, unknown.gap!.key], [false, false, engine.keyOf(pay(0, 'z', 1))]);
   assert.equal(verdict(await engine.process({ ...pay(0, 'a', 1), action: 'Nope' })), false);
   assert.equal(await count(`${prefix}events`), 1);
   const ok = await engine.process(approve(0, 'a'));
