@@ -9,6 +9,7 @@
  */
 import type { Expr, Policy, ProviderArgExpr, ProviderCall } from './ast.ts';
 import { DogwoodError } from './lexer.ts';
+import { hasOwn, own } from './own.ts';
 import type { Schema } from './schema.ts';
 import type { Event } from './trace.ts';
 import { uid, type Value } from './values.ts';
@@ -21,20 +22,22 @@ const fail = (m: string): never => { throw new DogwoodError(m); };
 export interface ParamType {
   paramType: string;
   fields: Map<string, ParamType>;
-  items?: ParamType;
+  items: ParamType | undefined;
   required: string[];
-  entityType?: string;
+  entityType: string | undefined;
 }
-export interface MethodDecl { argumentTypes: ParamType[]; outputType: ParamType; inputType?: ParamType }
+export interface MethodDecl { argumentTypes: ParamType[]; outputType: ParamType; inputType: ParamType | undefined }
 export interface ProviderDecl { argumentTypes: ParamType[]; outputType: ParamType; methods: Map<string, MethodDecl> }
 export interface Declarations {
   providers: Map<string, ProviderDecl>;
   /** Enum entity types the file declares (`entityTypes`), by declared name. */
   enums: Map<string, string[]>;
   /** The annotation names each enum is declared with. Only their spelling matters, and only for an enum a call uses. */
-  enumAnnotations?: Map<string, string[]>;
+  enumAnnotations: Map<string, string[]> | undefined;
 }
 
+/** The element type of a set declared without `items`. */
+export const STRING_PARAM: ParamType = Object.freeze({ paramType: 'string', fields: new Map(), items: undefined, required: [], entityType: undefined });
 const KNOWN_PARAM_TYPES = new Set(['string', 'integer', 'long', 'bool', 'boolean', 'decimal', 'set', 'record', 'entity']);
 /** Cedar's built-in methods. A provider output method cannot have one of these names. */
 export const CEDAR_METHODS = new Set('lessThan lessThanOrEqual greaterThan greaterThanOrEqual contains containsAll containsAny isEmpty hasTag getTag isIpv4 isIpv6 isLoopback isMulticast isInRange offset durationSince toDate toTime toMilliseconds toSeconds toMinutes toHours toDays'.split(' '));
@@ -68,18 +71,18 @@ function parseJson(text: string, onDuplicate: (key: string, path: string[]) => n
   // The reference reads the file as UTF-8, which has no lone surrogates.
   if (/\p{Cs}/u.test(text)) fail('providers.json: the text is not well-formed Unicode');
   const ws = () => { while (i < text.length && ' \t\n\r'.includes(text[i]!)) i++; };
-  const string = (): { s: string; lone?: number } => {
+  const string = (): { s: string; lone: number | undefined } => {
     i++;
     let out = '';
     let lone: number | undefined;
     for (;;) {
       const ch = text[i++];
       if (ch === undefined) return bad('unterminated string');
-      if (ch === '"') return lone === undefined ? { s: out } : { s: out, lone };
+      if (ch === '"') return { s: out, lone };
       if (ch < ' ') return bad('control character in string');
       if (ch !== '\\') { out += ch; continue; }
       const e = text[i++];
-      const simple = ({ '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' } as Record<string, string>)[e ?? ''];
+      const simple = own({ '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' } as Record<string, string>, e ?? '');
       if (simple !== undefined) out += simple;
       else if (e === 'u' && /^[0-9a-fA-F]{4}$/.test(text.slice(i, i + 4))) {
         const at = i - 2;
@@ -104,10 +107,10 @@ function parseJson(text: string, onDuplicate: (key: string, path: string[]) => n
     i += m[0].length;
     return m[0] === 'true' ? true : m[0] === 'false' ? false : m[0] === 'null' ? null : Number(m[0]);
   };
-  type Frame = { list: Json[]; map?: undefined } | { map: Map<string, Json>; list?: undefined; key: string };
+  type Frame = { list: Json[]; map: undefined } | { map: Map<string, Json>; list: undefined; key: string };
   const stack: Frame[] = [];
   /** Read `"key":` of the object on top of the stack. */
-  const key = (top: Frame & { map: Map<string, Json> }): void => {
+  const key = (top: Extract<Frame, { key: string }>): void => {
     ws();
     if (text[i] !== '"') bad('expected a string key');
     const at = i;
@@ -126,7 +129,7 @@ function parseJson(text: string, onDuplicate: (key: string, path: string[]) => n
     const ch = text[i];
     if (ch === '[' || ch === '{') {
       i++;
-      const frame: Frame = ch === '[' ? { list: [] } : { map: new Map(), key: '' };
+      const frame: Frame = ch === '[' ? { list: [], map: undefined } : { map: new Map(), list: undefined, key: '' };
       stack.push(frame);
       nesting.set(frame.list ?? frame.map, stack.length);
       ws();
@@ -222,9 +225,9 @@ function paramType(x: Json | undefined): ParamType {
   return {
     paramType: asString(required(m, 'paramType')),
     fields,
-    ...(items !== undefined && items !== null ? { items: paramType(items) } : {}),
+    items: items !== undefined && items !== null ? paramType(items) : undefined,
     required: m.has('required') ? asList(m.get('required')).map(asString) : [],
-    ...(entityType !== undefined && entityType !== null ? { entityType: asString(entityType) } : {}),
+    entityType: entityType !== undefined && entityType !== null ? asString(entityType) : undefined,
   };
 }
 const paramTypes = (x: Json | undefined): ParamType[] => (x === undefined ? [] : asList(x).map(paramType));
@@ -260,7 +263,7 @@ export function parseDeclarations(input: string | object): Declarations {
       methods.set(method, {
         argumentTypes: paramTypes(d.get('argumentTypes')),
         outputType: paramType(required(d, 'outputType')),
-        ...(input !== undefined && input !== null ? { inputType: paramType(input) } : {}),
+        inputType: input !== undefined && input !== null ? paramType(input) : undefined,
       });
     }
     // The reference's Rhai implementation is described here; it is read for shape only and never run.
@@ -302,7 +305,7 @@ function checkDeclarations(d: Declarations): void {
   const namespaces = new Set([...d.providers.keys()].filter((k) => k.includes('::')).map((k) => k.slice(0, k.lastIndexOf('::'))));
   for (const [name, values] of byName(d.enums)) {
     const ns = entityTypeNamespace(name);
-    if ('error' in ns) errors.push(`entityTypes: ${ns.error}`);
+    if (hasOwn(ns, 'error')) errors.push(`entityTypes: ${ns.error}`);
     else if (!namespaces.has(ns.ns)) errors.push(`entityTypes: entity type \`${name}\` is not in a provider namespace declared by this file`);
     if (!values.length) errors.push(`entityTypes: enum \`${name}\` has no values`);
     const seen = new Set<string>();
@@ -330,7 +333,7 @@ function checkDeclarations(d: Declarations): void {
       if (t.entityType === undefined) errors.push(`${at}: \`entity\` paramType requires \`entityType\``);
       else {
         const ns = entityTypeNamespace(t.entityType);
-        if ('error' in ns) errors.push(`${at}: entityType ${ns.error}`);
+        if (hasOwn(ns, 'error')) errors.push(`${at}: entityType ${ns.error}`);
         else if (output && !d.enums.has(t.entityType)) errors.push(`${at}: \`${t.entityType}\` is not declared in \`entityTypes\``);
       }
       return;
@@ -449,6 +452,17 @@ export interface ProviderOptions {
    * short-circuiting included), and a failure denies only then.
    */
   evaluation?: 'all' | 'reached';
+  /**
+   * The caller's name for this set of implementations and the data they
+   * read: any string. The engine sees the declarations and which providers
+   * have an implementation, but not a change in a function's code or in what
+   * it reads; this string stands for those. It is part of what binds an
+   * idempotent replay (`PostgresEngine`, `idempotencyKey`) to the
+   * configuration that produced the stored verdict: change it whenever an
+   * implementation or its data changes in a way that can change a verdict,
+   * and a stored allow from before is not repeated.
+   */
+  version?: string;
 }
 
 export const DEFAULT_TIMEOUT_MS = 5000;
@@ -519,7 +533,7 @@ export function resolveProviders(policies: Policy[]): { policies: Policy[]; site
         }
         // Not chained on a provider, so not a method of anything.
         if (cur.t !== 'pcall') return fail(`unknown method \`${e.name}\``);
-        if (chain.some((x) => 'field' in x)) fail('a field or index projection may not appear before a provider method in the same chain; put projections after the method chain');
+        if (chain.some((x) => hasOwn(x, 'field'))) fail('a field or index projection may not appear before a provider method in the same chain; put projections after the method chain');
         const methods = chain.map((x) => { const m = (x as { method: Extract<Expr, { t: 'method' }> }).method; return { name: m.name, args: m.args.map(toArg) }; });
         return site({ name: cur.name, args: cur.args.map(toArg), methods });
       }
@@ -644,15 +658,16 @@ export interface ProviderSet {
 
 export function loadImplementations(options: ProviderOptions | undefined, decls: Declarations): Map<string, ProviderImplementation> {
   const out = new Map<string, ProviderImplementation>();
-  for (const [name, impl] of Object.entries(options?.implementations ?? {})) {
+  for (const [name, impl] of Object.entries(own(options, 'implementations') ?? {})) {
     const decl = decls.providers.get(name) ?? fail(`provider \`${name}\` has an implementation but is not present in the provider declarations`);
     const full: ProviderImplementation = typeof impl === 'function' ? { evaluate: impl } : impl;
     if (typeof full?.evaluate !== 'function') fail(`provider \`${name}\`: the implementation has no \`evaluate\` function`);
-    for (const [method, f] of Object.entries(full.methods ?? {})) {
+    for (const [method, f] of Object.entries(own(full, 'methods') ?? {})) {
       if (!decl.methods.has(method)) fail(`provider \`${name}\`: the implementation has a method \`${method}\` the declarations do not declare`);
       if (typeof f !== 'function') fail(`provider \`${name}\`: the implementation of method \`${method}\` is not a function`);
     }
-    if (full.timeoutMs !== undefined && !(full.timeoutMs > 0)) fail(`provider \`${name}\`: timeoutMs must be a positive number`);
+    const timeoutMs = own(full, 'timeoutMs');
+    if (timeoutMs !== undefined && !(timeoutMs > 0)) fail(`provider \`${name}\`: timeoutMs must be a positive number`);
     out.set(name, full);
   }
   return out;
@@ -663,7 +678,7 @@ export function requireImplementations(set: ProviderSet): void {
   for (const { call } of set.sites) {
     const impl = set.implementations.get(call.name) ?? fail(`provider \`${call.name}\` has no implementation; register one in \`providers.implementations\``);
     for (const m of call.methods) {
-      if (typeof impl.methods?.[m.name] !== 'function' || !Object.hasOwn(impl.methods, m.name)) fail(`provider \`${call.name}\`: method \`${m.name}\` has no implementation; add it to the implementation's \`methods\``);
+      if (typeof own(own(impl, 'methods'), m.name) !== 'function') fail(`provider \`${call.name}\`: method \`${m.name}\` has no implementation; add it to the implementation's \`methods\``);
     }
   }
 }
@@ -724,7 +739,7 @@ export function resolveArg(arg: ProviderArgExpr, ev: Event, fallback: boolean = 
         }
         v = { k: 'record', fields: ev.context };
       } else {
-        const e = ev[arg.root];
+        const e = own(ev, arg.root);
         if (!e) return null;
         if (!path.length) return { k: 'entity', type: e.type, id: e.id };
         // An attribute is read off the entities the request supplies; `id` is an attribute like any other.
@@ -781,7 +796,7 @@ function encode(v: Resolved): string {
 
 const isDecimal = (x: object): x is ProviderDecimal => {
   const keys = Object.keys(x);
-  return keys.length === 2 && (x as { k?: unknown }).k === 'decimal' && typeof (x as { v?: unknown }).v === 'bigint';
+  return keys.length === 2 && own(x as { k?: unknown }, 'k') === 'decimal' && typeof own(x as { v?: unknown }, 'v') === 'bigint';
 };
 const I64_MIN = -(2n ** 63n), I64_MAX = 2n ** 63n - 1n;
 
@@ -816,7 +831,7 @@ function normalize(at: string, x: unknown, depth = 0): ProviderData {
     if (keys.length > MAX_ITEMS) bad(`a record of more than ${MAX_ITEMS} attributes`);
     const out = Object.create(null) as Record<string, ProviderData>;
     for (const k of keys) {
-      const v = (x as Record<string, unknown>)[k];
+      const v = own(x as Record<string, unknown>, k);
       if (v !== undefined) out[k] = normalize(at, v, depth + 1);
     }
     return Object.freeze(out);
@@ -848,7 +863,7 @@ function checkEnums(set: ProviderSet, key: string, x: ProviderData, t: ParamType
   } else if (t.paramType === 'record') {
     if (!isRecord(x) || isDecimal(x)) { if (mentionsEntity(t)) err(`expected a record, got ${kindOfData(x)}`); return; }
     for (const [name, ft] of byName(t.fields)) {
-      const v = Object.hasOwn(x, name) ? x[name]! : undefined;
+      const v = own(x, name);
       if (v === undefined) { if (mentionsEntity(ft) && t.required.includes(name)) err(`missing required field \`${name}\``); } else checkEnums(set, key, v, ft, `${at}.${name}`);
     }
   }
@@ -890,7 +905,7 @@ function toValue(set: ProviderSet, x: ProviderData, t: ParamType, path: string[]
     case 'decimal': return isRecord(x) && isDecimal(x) ? { k: 'decimal', v: x.v } : wrong();
     case 'set': {
       if (!Array.isArray(x)) return wrong();
-      const items: ParamType = t.items ?? { paramType: 'string', fields: new Map(), required: [] };
+      const items: ParamType = t.items ?? STRING_PARAM;
       return { k: 'set', items: x.map((item, i) => toValue(set, item as ProviderData, items, [...path, `[${i}]`], subject)) };
     }
     case 'record': {
@@ -898,7 +913,7 @@ function toValue(set: ProviderSet, x: ProviderData, t: ParamType, path: string[]
       const fields = new Map<string, Value>();
       const record = x as { readonly [key: string]: ProviderData };
       for (const name of Object.keys(record).sort()) {
-        const v = record[name]!;
+        const v = own(record, name)!;
         if (v === null) continue;
         const ft = t.fields.get(name) ?? mismatch(`has the attribute \`${name}\`, which its type \`${renderParam(t, set.names)}\` does not declare`);
         fields.set(name, toValue(set, v, ft, [...path, name], subject));
@@ -921,6 +936,7 @@ type Stage = { ok: true; data: ProviderData } | { ok: false; error: string };
 type Result = { ok: true; value: Value } | { ok: false; error: string; conformance: boolean };
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+// prototype-read: a promise's `then` is its class's, so this has to ask the chain, as `await` itself does.
 const isThenable = (x: unknown): x is PromiseLike<unknown> => (typeof x === 'object' || typeof x === 'function') && x !== null && typeof (x as { then?: unknown }).then === 'function';
 
 /**
@@ -998,7 +1014,7 @@ export class ProviderRun {
     const impl = set.implementations.get(name);
     if (!decl) return failed(`provider \`${name}\` was not declared (no entry in the providers declarations), so it has no implementation to evaluate`);
     if (!impl) return failed(`provider \`${name}\` has no implementation; cannot evaluate it`);
-    const timeoutMs = impl.timeoutMs ?? set.timeoutMs;
+    const timeoutMs = own(impl, 'timeoutMs') ?? set.timeoutMs;
     try {
       const data = args.map((a, i) => toData(name, a, decl.argumentTypes[i]));
       let current = this.stage(key, `provider \`${name}\``, timeoutMs, { provider: name }, (info) => impl.evaluate(Object.freeze(data), info));
@@ -1008,7 +1024,7 @@ export class ProviderRun {
         if (!current.ok) break;
         const margs = m.args.map((a) => resolveArg(a, ev));
         const mdecl = decl.methods.get(m.name);
-        const f = impl.methods && Object.hasOwn(impl.methods, m.name) ? impl.methods[m.name] : undefined;
+        const f = own(own(impl, 'methods'), m.name);
         if (!f) return failed(`provider \`${name}\`: method \`${m.name}\` has no implementation; cannot evaluate it`);
         if (type) checkEnums(set, name, current.data, type, at);
         const input = current.data;

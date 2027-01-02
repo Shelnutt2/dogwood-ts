@@ -15,6 +15,7 @@
  * parses).
  */
 import { Engine, type Event, type Options, type Value } from '../../src/index.ts';
+import { BUDGET_MESSAGE } from '../../src/budget.ts';
 import { BOTH_WAYS, compare, loader, newPlanTally, planLine, steps, tallyPlans } from './lib.ts';
 
 // ---------------------------------------------------------------- randomness
@@ -411,6 +412,18 @@ export function config(seed: number, n: number): Config {
   return { n, options, schema, length: r.weighted([[5, 30], [5, 80], [2, 160], [0.3, 500]] as const), budget, r, world: w };
 }
 
+/** The events of one configuration, as `generated` makes them (without running them). */
+export function events(c: Config): Event[] {
+  const r = c.r, out: Event[] = [];
+  let ts = r.pick([0, 1000, 1_700_000_000]);
+  for (let i = 0; i < c.length; i++) {
+    ts += r.weighted([[5, 0], [6, 1], [3, 2], [2, 3], [2, 5], [1, 10], [0.6, 60], [0.2, 3600]] as const);
+    const back = r.chance(c.options.monotonicTime === false ? 0.12 : 0.01) ? r.pick([1, 2, 5, 60]) : 0;
+    out.push(event(r, ts - back, c.schema, i, c.world));
+  }
+  return out;
+}
+
 export interface GeneratedOptions { verbose?: boolean; only?: number }
 
 /** Run generated configurations until `decisions` have been compared. Returns the number of differences. */
@@ -454,14 +467,14 @@ export function generated(seed: number, decisions: number, o: GeneratedOptions =
       const x = roomy ? roomy.process(ev) : b;
       t.events++;
       // The claim the budget rests on: where the rescan finishes, the incremental evaluator has taken no more steps than it.
-      if (!BOTH_WAYS && took > rescanTook && !b.decision?.errors.some((e) => e.endsWith('temporal evaluation budget exceeded'))) {
+      if (!BOTH_WAYS && took > rescanTook && !b.decision?.errors.some((e) => e.endsWith(BUDGET_MESSAGE))) {
         differ.push(`seed ${seed} config ${n} event ${i}: the incremental evaluator took ${took} steps, the rescan ${rescanTook}`);
         break;
       }
       if (a.gap) t.gapsOpened++;
       if (!a.recorded) { t.refused++; bump(refusals, (a.reason ?? '').replace(/`[^`]*`|'[^']*'|"[^"]*"/g, '_').slice(0, 60)); }
       for (const e of a.decision?.errors ?? []) bump(errors, e.replace(/^policy \d+: /, '').replace(/`[^`]*`|'[^']*'|"[^"]*"/g, '_').slice(0, 60));
-      const out = (d: typeof a) => Boolean(d.decision?.errors.some((e) => e.endsWith('temporal evaluation budget exceeded')));
+      const out = (d: typeof a) => Boolean(d.decision?.errors.some((e) => e.endsWith(BUDGET_MESSAGE)));
       if (out(a)) t.incrementalOut++;
       if (out(b)) t.rescanOut++;
       if (a.decision) {

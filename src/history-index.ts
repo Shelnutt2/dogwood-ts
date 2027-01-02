@@ -30,7 +30,7 @@ export interface HistoryIndex {
    * `estimateBytes`. A store counts it against its own limit. An index that
    * does not say is counted as nothing.
    */
-  readonly bytes?: number;
+  readonly bytes: number | undefined;
 }
 /** Makes the indexes one engine's policies need. Handed to a store with each record request. */
 export interface HistoryIndexer {
@@ -48,7 +48,7 @@ export interface IndexSpec {
   /** Further logged paths an event must have to be indexed at all. */
   present: string[][];
   /** A logged path whose `Long` values are summed along each bucket. */
-  sum?: string[];
+  sum: string[] | undefined;
 }
 
 /** The text of a spec: what makes two specs the same. */
@@ -64,7 +64,7 @@ export const specText = (s: IndexSpec): string => JSON.stringify([s.ns, s.action
 export interface Bucket {
   pos: number[];
   head: number;
-  cum?: (number | bigint)[];
+  cum: (number | bigint)[] | undefined;
   base: number | bigint;
 }
 
@@ -262,7 +262,7 @@ export class KeyIndex implements HistoryIndex {
           b.cum!.push(add(before, amount));
           this.bytes += POSTING_BYTES + TOTAL_BYTES;
         } else if (had === undefined) { map.set(key, at); this.bytes += keyBytes(key); } // one entry: no array yet
-        else if (typeof had === 'number') { map.set(key, { pos: [had, at], head: 0, base: 0 }); this.bytes += BUCKET_BYTES; }
+        else if (typeof had === 'number') { map.set(key, { pos: [had, at], head: 0, base: 0, cum: undefined }); this.bytes += BUCKET_BYTES; }
         else { had.pos.push(at); this.bytes += POSTING_BYTES; }
       }
     } catch (e) {

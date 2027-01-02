@@ -7,7 +7,7 @@
 //   3. tsc leaves the `.ts` specifiers alone in the emitted `.d.ts` files, so
 //      rewrite them here. Published declarations then use the same `.js`
 //      specifiers as the JavaScript next to them.
-//   4. Replace the two test-only modules (src/internal/) with the inert
+//   4. Replace the test-only modules (src/internal/) with the inert
 //      stubs in scripts/dist-stubs.mjs: the published package has no way to
 //      skip validation and no test hooks, by any import path. Fail if a
 //      compiled file imports a name the stubs do not have.

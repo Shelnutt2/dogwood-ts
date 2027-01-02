@@ -236,7 +236,7 @@ function countString(t: Tally, s: string): string {
 function prop(o: object, key: string, what: string): unknown {
   const d = getOwnPropertyDescriptor(o, key);
   if (d === undefined) return undefined;
-  if (!('value' in d)) return refuse(`${what}: \`${key}\` is an accessor property; an event must be plain data`);
+  if (!Object.hasOwn(d, 'value')) return refuse(`${what}: \`${key}\` is an accessor property; an event must be plain data`);
   return d.value;
 }
 function plain(x: unknown, what: string): object {

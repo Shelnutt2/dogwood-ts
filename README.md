@@ -351,6 +351,21 @@ reference keeps is not in history here, and what follows from that.
   missing, and a `forbid` that depends on it does not fire: that combination
   allows where the reference's `replay` denies. `monotonicTime: false` turns
   the check off (and eviction with it) for replaying recorded traces.
+- **With `monotonicTime: false`, a pinned history is read in the order its
+  events arrived.** When a partition key's own timestamps go backwards
+  (which only that option admits), `previous` is the key's event before this
+  one and `since` looks at every event of the key after its anchor, as the
+  reference's specification and its partitioned mode read them. The
+  reference's `replay` evaluates a formula rewritten over one history for all
+  keys, in which an event of the key stamped outside the window is not there:
+  on `Read @36, Pay @41, Write @40` with `forbid ... previous within 5s Read`
+  it denies the Write and this engine allows it. The reference's documents
+  put such a trace outside its contract and its own two modes disagree on it;
+  the two readings are the same whenever a key's timestamps never decrease,
+  and `formerly`, an unpinned event schema, and a pin that is not on every
+  kind never differ. `test/reference-differential.ts` holds 180 recorded
+  cases (`unordered:`), 40 of which differ, all this way (security review
+  G-33). Do not decide live traffic with `monotonicTime: false`.
 - **A refused request is denied, and is not in history.** The reference
   records some requests that are refused here: one stamped behind its key's
   clock (in `replay`), and one with a timestamp beyond 2^53. A later policy
@@ -482,7 +497,17 @@ of these in full, under the same numbers.
   default).
 - Every decision has a step budget (`stepBudget`, 500,000 by default) that
   bounds all the work it does; a decision that runs out is denied
-  (`code: 'step-budget'`). Indexed decisions take a handful of steps. Without
+  (`code: 'step-budget'`). The worst decisions measured under the default
+  take about a quarter of a second (0.12 to 0.29 at the median between
+  runs; 0.42 for the slowest single one, on a loaded machine).
+  Role-based sets are far inside it (10,000 policies
+  `principal in Group::"..."` and a principal in 1,000 groups: 21,000 steps);
+  a rule that compares a set-valued field with every event of its window runs
+  out where members times events passes 250,000. Indexed decisions take a
+  handful of steps. A count of distinct values, or a sum over them
+  (`enumerating` in `engine.plan()`), reads every matching event of its
+  window on every decision, at 5 steps each: it runs out where its window
+  holds about 100,000 of them. Without
   an index (`incremental: false`, the Postgres store with `cache: false`, a
   custom store that keeps none, a condition `engine.plan()` reports as
   partial or rescanning) a decision takes a few steps per event in its

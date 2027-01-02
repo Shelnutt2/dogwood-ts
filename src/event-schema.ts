@@ -114,7 +114,7 @@ export function checkDerivation(schema: Schema, events: EventSchema): void {
         const names = new Set<string>();
         const groups = new Set<string>();
         for (const f of fields) {
-          if ('spread' in f) {
+          if (f.spread !== undefined) {
             if (f.spread === 'principalType' || f.spread === 'resourceType') {
               refuse(`selector \`${f.spread}\` cannot be spread (it yields entity types, not a field record); use it as a field type instead`);
             }

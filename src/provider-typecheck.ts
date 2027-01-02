@@ -8,7 +8,7 @@
  * and the provider enums in use, as entity types under their exported names.
  */
 import type { Policy } from './ast.ts';
-import { descendantsIn, type CedarSchema, type Ty } from './cedar-schema.ts';
+import { BOOL, descendantsIn, type CedarSchema, type Ty } from './cedar-schema.ts';
 import { providerOutputType, type CType } from './provider-validate.ts';
 import type { ProviderSet } from './providers.ts';
 import { TypecheckError, typecheckPolicies } from './typecheck.ts';
@@ -17,7 +17,7 @@ import { TypecheckError, typecheckPolicies } from './typecheck.ts';
 function toTy(t: CType | null): Ty | undefined {
   if (!t) return undefined;
   switch (t.k) {
-    case 'Bool': return { k: 'bool' };
+    case 'Bool': return BOOL;
     case 'Long': return { k: 'long' };
     case 'String': return { k: 'string' };
     case 'decimal': return { k: 'ext', name: 'decimal' };
@@ -69,7 +69,7 @@ export function assertWellTypedWithProviders(policies: Policy[], base: CedarSche
   let replaced = false;
   for (const [declared, exported] of set.names) {
     replaced ||= schema.entityTypes.has(exported);
-    schema.entityTypes.set(exported, { name: exported, attrs: new Map(), parents: [], descendants: new Set(), enum: set.decls.enums.get(declared) ?? [] });
+    schema.entityTypes.set(exported, { name: exported, attrs: new Map(), parents: [], descendants: new Set(), tags: undefined, enum: set.decls.enums.get(declared) ?? [] });
   }
   // A declaration an earlier lowering wrote (see `exportEnums`) is replaced whole: it is a member of
   // nothing now, so which type can be in which is worked out again.

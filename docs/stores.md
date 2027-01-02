@@ -219,6 +219,33 @@ rejects for it: anything that is not an event is a refusal with a reason.
   prototype, when the engine is constructed. Nothing put on
   `Object.prototype`, before or after, is taken for an option, and changing
   the options object afterwards changes nothing.
+- **No read is answered by a prototype.** That holds for the engine's own
+  objects as well as the caller's (security review G-30: a scope with no
+  constraint had no `target` of its own, and `Object.prototype.target`
+  supplied one). The rules are at the top of `src/own.ts`: an object the
+  engine builds has every member of its type (`x: T | undefined`, never
+  `x?: T`), so the compiler refuses a literal that leaves one out; anything a
+  caller hands in (options, events, what a store returns, provider
+  implementations) is read with `own`, or copied once into an object without
+  a prototype; membership is `hasOwn`, never `in`; a key that comes from a
+  policy, a schema or a trace is looked up with `own` too, so a field or a
+  unit named `constructor` is a name like any other. Two checks hold it
+  there. `test/own-reads.test.ts` runs the type checker over every property
+  read in `src/` and fails on an optional member, a member that one
+  alternative of a union lacks, an index signature or a computed key read
+  directly. `test/pollution.test.ts` makes every property name the source
+  mentions an accessor on `Object.prototype` and requires that no line of
+  `src/` ever calls one, then sets each name to a spread of values on
+  `Object.prototype` and `Array.prototype` and requires identical outcomes
+  over corpus, fixture and generated cases, with engines built before and
+  after; `test/postgres/security-round2.pgtest.ts` runs the probe through
+  the Postgres store. What this does not cover: a prototype member that is
+  an accessor or not writable (that breaks JavaScript itself, not a read of
+  ours); an array index past 40 (reads past the end of an array are checked
+  for indexes -1 to 40 on the cases replayed, not by type); the rows a
+  database driver returns, which are the driver's objects and are read by
+  the column names each statement selects; and the driver, whose own reads
+  are its own.
 
 Text in a trace that claims to be a decimal or an extension value but is not
 one Cedar accepts (`1.50000`, `ip("999.0.0.1")`) is kept by the trace reader,
@@ -339,7 +366,11 @@ in memory and denies on its account, and no other engine on the store does.
 3. Decide what the lost event was. If it can be corrected and replayed in
    order, do that. Then `engine.acknowledgeGap(key)`, which returns what it
    cleared. Acknowledging without replaying is a statement that decisions on
-   that key may be made without the event.
+   that key may be made without the event. It is an operator's action, not
+   something to call from the request path: it clears whatever gap the key
+   has when it runs, so compare what it returns (its `count` and `at`) with
+   what you looked at, since a second event lost in between is cleared with
+   the first (security review G-39).
 4. Or wait: with `max_horizon` the key unlocks by itself once the lost event
    would have expired.
 
@@ -890,10 +921,15 @@ decision being made. With one:
   - a history-only event replays as recorded;
   - a denied request replays as denied, always;
   - an allowed request replays as allowed only while the allow is still this
-    engine's to repeat: it was decided under the same policies, schemas and
-    verdict-changing options (a SHA-256 over them is stored with every
-    decision), it is no more than `maxReplayAgeSeconds` old on the database
-    clock (default 300), it is not stamped ahead of the database clock, and
+    engine's to repeat: it was decided under the same policies, schemas,
+    verdict-changing options and providers (a SHA-256 over them is stored
+    with every decision; of the providers it covers the declarations, the
+    names implemented, the `evaluation` mode and the caller's
+    `providers.version`, which is how a change in a provider's code or data
+    is told to it: docs/providers.md, "Versions and replays"), it is no more
+    than `maxReplayAgeSeconds` old on the database clock (default 300; a
+    positive, finite number, or the engine is not built), it is not stamped
+    ahead of the database clock, and
     the key has no open gap (under `onHistoryGap: 'deny'`). Otherwise the
     answer is `recorded: true, replayed: true` with a deny whose `code` is
     `stale-replay` and whose error says which of these it was. Nothing is

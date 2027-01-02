@@ -18,6 +18,7 @@
  * documented differences.
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { assertsIncremental } from '../../src/internal/assert-incremental.ts';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { PRIVATE_FILE, policyText, readIfPresent, traceText, writeCase, type Case, type Outcome } from './case.ts';
@@ -332,7 +333,7 @@ async function run(args: Args, runDir: string): Promise<void> {
   console.log(`  default step budget:     ${budgetDenials} decisions denied by it where the reference answers${budgetDenials ? ' (FINDING: the reference has no budget)' : ''}`);
   for (const r of budgetRepros) console.log(`    ${r}`);
   if (budgetDenials) process.exitCode = 1;
-  if (process.env['DOGWOOD_ASSERT_INCREMENTAL'] === '1') console.log('  incremental evaluation:  DOGWOOD_ASSERT_INCREMENTAL=1: every decision was reached by the index and by the rescan, and a difference between them is a deny that shows above');
+  if (assertsIncremental()) console.log('  incremental evaluation:  assert mode (test/assert-incremental.ts was loaded first): every decision was reached by the index and by the rescan, and a difference between them is a deny that shows above');
   if (args.oracle === 'both') {
     console.log(`  second oracle (wasm):    ${wasmAgree} agree, ${wasmVersionSplit} differ from wasm while agreeing with the pinned CLI (reference version split), ${wasmDisagree} differ from both, ${wasmAlone} differ from wasm where the pinned CLI gave no result, ${wasmError} wasm errors`);
     for (const [shape, g] of [...wasmGroups].sort((a, b) => b[1].n - a[1].n)) console.log(`      ${g.n} x ${shape}  (e.g. ${g.ids.join(', ')})`);

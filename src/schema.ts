@@ -2,6 +2,7 @@
 import { parseCedarSchema, type CedarSchema, type Ty } from './cedar-schema.ts';
 import { Cursor, DogwoodError, lex } from './lexer.ts';
 import { checkNesting } from './limits.ts';
+import { own } from './own.ts';
 import type { Value } from './values.ts';
 
 export type Type =
@@ -9,23 +10,26 @@ export type Type =
   | { k: 'set'; of: Type }
   | { k: 'record'; attrs: Map<string, { type: Type; optional: boolean }> }
   /** A named type. `resolved`: an entity type by its full name (from the Cedar schema); otherwise a name still to look up (from an event schema). */
-  | { k: 'ref'; name: string; ns: string; resolved?: true };
+  | { k: 'ref'; name: string; ns: string; resolved: true | undefined };
 
-export interface ActionDecl { parents: string[]; principals: string[]; resources: string[]; context?: Type }
+export interface ActionDecl { parents: string[]; principals: string[]; resources: string[]; context: Type | undefined }
 export interface Schema {
   actions: Map<string, ActionDecl>; // key: uid of the action
   types: Map<string, Type>;
   entities: Set<string>;
   enums: Map<string, string[]>;
   /** Declared attribute record and parent types of each (non-enum) entity type. */
-  shapes: Map<string, { attrs?: Type; parents: string[] }>;
+  shapes: Map<string, { attrs: Type | undefined; parents: string[] }>;
   /** The schema as Cedar resolves it, which this view is derived from and the type checker reads. */
   cedar: CedarSchema;
 }
 
-const PRIMS: Record<string, Type> = Object.fromEntries(
+type Prim = Extract<Type, { k: 'prim' }>;
+const PRIMS = Object.fromEntries(
   (['Long', 'String', 'Bool', 'decimal', 'datetime', 'duration', 'ipaddr'] as const).map((n) => [n, { k: 'prim', name: n }]),
-);
+) as Record<Prim['name'], Prim>;
+/** The primitive type of that name, if it is one. */
+const prim = (name: string): Prim | undefined => own(PRIMS as Record<string, Prim>, name);
 const join = (ns: string, n: string) => (ns ? `${ns}::${n}` : n);
 
 function path(c: Cursor): string {
@@ -40,7 +44,7 @@ function type(c: Cursor, ns: string): Type {
   const name = path(c);
   if (name === 'Set') { c.expect('<'); const of = type(c, ns); c.expect('>'); return { k: 'set', of }; }
   const bare = name.replace(/^__cedar::/, '');
-  return PRIMS[bare] ?? { k: 'ref', name, ns };
+  return prim(bare) ?? { k: 'ref', name, ns, resolved: undefined };
 }
 function annotations(c: Cursor): void {
   while (c.peek().k === 'annot') { c.next(); if (c.eat('(')) { c.next(); c.expect(')'); } }
@@ -67,10 +71,10 @@ function record(c: Cursor, ns: string): Type {
 const runtimeTypes = new WeakMap<Ty, Type>();
 function runtimeType(t: Ty): Type {
   switch (t.k) {
-    case 'long': return PRIMS['Long']!;
-    case 'string': return PRIMS['String']!;
-    case 'bool': return PRIMS['Bool']!;
-    case 'ext': return PRIMS[t.name]!;
+    case 'long': return PRIMS.Long;
+    case 'string': return PRIMS.String;
+    case 'bool': return PRIMS.Bool;
+    case 'ext': return PRIMS[t.name];
     case 'entity': return { k: 'ref', name: t.name, ns: '', resolved: true };
     case 'set':
     case 'record': {
@@ -105,7 +109,7 @@ export function parseSchema(src: string): Schema {
     else s.shapes.set(name, { attrs: runtimeType({ k: 'record', attrs: e.attrs, open: false }), parents: e.parents ?? [] });
   }
   for (const [id, a] of cedar.actions) {
-    const decl: ActionDecl = { parents: a.parents, principals: a.principals, resources: a.resources };
+    const decl: ActionDecl = { parents: a.parents, principals: a.principals, resources: a.resources, context: undefined };
     if (a.declaresContext) decl.context = runtimeType(a.context);
     s.actions.set(id, decl);
   }
@@ -127,7 +131,7 @@ export function conforms(s: Schema, t: Type, v: Value): boolean {
     case 'prim':
       if (r.name === 'String') return typeof v === 'string';
       if (r.name === 'Bool') return typeof v === 'boolean';
-      return typeof v === 'object' && v.k === ({ Long: 'long', ipaddr: 'ip' } as Record<string, string>)[r.name] || (typeof v === 'object' && v.k === r.name);
+      return typeof v === 'object' && (v.k === (r.name === 'Long' ? 'long' : r.name === 'ipaddr' ? 'ip' : r.name));
     case 'set': return typeof v === 'object' && v.k === 'set' && v.items.every((x) => conforms(s, r.of, x));
     case 'record':
       return typeof v === 'object' && v.k === 'record' && recordConforms(s, r, v.fields);
@@ -158,17 +162,19 @@ export interface Pin { path: string[]; ref: { root: 'principal' | 'resource' | '
 export type FieldSpec =
   | { f: 'spread'; of: 'inputs' | 'outputs' }
   /** `written` is the type's name as the declaration spells it: `type` reads `__cedar::String` as `String`, and a validator rule may need to tell them apart. */
-  | { f: 'field'; name: string; type: 'principal' | 'resource' | { fields: FieldSpec[] } | Type; written?: string };
+  | { f: 'field'; name: string; type: 'principal' | 'resource' | { fields: FieldSpec[] } | Type; written: string | undefined };
 export type Selector = 'inputs' | 'outputs' | 'principalType' | 'resourceType';
 /**
  * A field as the declaration wrote it, for the rules the reference checks against each action
  * (`checkDerivation` in event-schema.ts): a spread of any selector, and a named field with
  * what its type was when `fields` cannot say it (`inputs(A)` / `outputs(A)`).
  */
-export type WrittenField = { spread: Selector } | { name: string; selector?: 'inputs' | 'outputs'; fields?: WrittenField[] };
+export type WrittenField =
+  | { spread: Selector; name: undefined }
+  | { spread: undefined; name: string; selector: 'inputs' | 'outputs' | undefined; fields: WrittenField[] | undefined };
 /** `fields` is what an event of the kind holds; `written` is the declaration as written. */
 export interface EventDecl { decision: boolean; fields: FieldSpec[]; pins: Pin[]; written: WrittenField[] }
-export interface EventSchema { kinds: Map<string, EventDecl>; maxWindow: number; maxHorizon?: number }
+export interface EventSchema { kinds: Map<string, EventDecl>; maxWindow: number; maxHorizon: number | undefined }
 
 export const DEFAULT_EVENT_SCHEMA = `
 decision event <A>::request {
@@ -207,8 +213,8 @@ export function parseEventSchema(src: string): EventSchema {
   checkNesting(src);
   const c = new Cursor(lex(src));
   const kinds = new Map<string, EventDecl>();
-  const caps: { max_window?: number; max_horizon?: number } = {};
-  const written: { max_window?: string; max_horizon?: string } = {};
+  const caps: { max_window: number | undefined; max_horizon: number | undefined } = { max_window: undefined, max_horizon: undefined };
+  const written: { max_window: string | undefined; max_horizon: string | undefined } = { max_window: undefined, max_horizon: undefined };
   while (c.is('max_window') || c.is('max_horizon')) {
     const name = c.next().v as 'max_window' | 'max_horizon';
     c.expect('=');
@@ -217,7 +223,7 @@ export function parseEventSchema(src: string): EventSchema {
     // The unit is one letter, and the grammar wants no word boundary after it: `1hevent <A>::…` is a directive and then a declaration.
     const word = c.peek();
     const unit = word.k === 'ident' ? word.v[0]! : '';
-    const mult = Object.hasOwn(UNIT_SECONDS, unit) ? UNIT_SECONDS[unit]! : c.fail('expected a time unit (s, m, h or d)');
+    const mult = own(UNIT_SECONDS, unit) ?? c.fail('expected a time unit (s, m, h or d)');
     if (word.v.length > 1) c.toks[c.i] = { k: 'ident', v: word.v.slice(1), pos: word.pos + 1 };
     else c.next();
     // Nineteen digits hold 2^63 - 1; a longer run of digits is not read as a number at all.
@@ -235,7 +241,7 @@ export function parseEventSchema(src: string): EventSchema {
     if (seconds > I64_MAX) refuse(`${name} \`${interval}\` is too large; its length in seconds overflows a 64-bit integer`);
     // Time is a JavaScript number here, so a longer interval is refused where the reference still takes it.
     if (seconds > BigInt(Number.MAX_SAFE_INTEGER)) refuse(`${name} \`${interval}\` is longer than 9007199254740991 seconds (2^53 - 1), the longest interval this implementation represents exactly`);
-    if (name in caps) refuse(`\`${name}\` is declared more than once; declare it at most once, at the top of the event schema`);
+    if (caps[name] !== undefined) refuse(`\`${name}\` is declared more than once; declare it at most once, at the top of the event schema`);
     caps[name] = Number(seconds);
     written[name] = interval;
   }
@@ -257,7 +263,7 @@ export function parseEventSchema(src: string): EventSchema {
         c.next(); c.next();
         const of = c.peek().k === 'ident' && SELECTORS.has(c.peek().v) ? (c.next().v as Selector) : c.fail('expected a selector (inputs, outputs, principalType or resourceType)');
         selectorArgument(binder, 'spread');
-        wrote.push({ spread: of });
+        wrote.push({ spread: of, name: undefined });
         if (of === 'inputs' || of === 'outputs') out.push({ f: 'spread', of });
       } else {
         // `pin` is the marker only before `name :`; otherwise it is a field's name.
@@ -265,7 +271,7 @@ export function parseEventSchema(src: string): EventSchema {
         if (pinned) c.next();
         const name = c.ident();
         c.expect(':');
-        const w: WrittenField = { name };
+        const w: Extract<WrittenField, { spread: undefined }> = { spread: undefined, name, selector: undefined, fields: undefined };
         let t: Extract<FieldSpec, { f: 'field' }>['type'] | undefined;
         let spelled: string | undefined;
         if (c.is('{')) {
@@ -284,7 +290,7 @@ export function parseEventSchema(src: string): EventSchema {
           const full = parts.join('::');
           spelled = full;
           const bare = full.replace(/^__cedar::/, '');
-          t = Object.hasOwn(PRIMS, bare) ? PRIMS[bare]! : { k: 'ref', name: full, ns: '' };
+          t = prim(bare) ?? { k: 'ref', name: full, ns: '', resolved: undefined };
         }
         const valued = c.eat('=');
         if (pinned && !valued) refuse(`pinned field \`${name}\` is missing its pin value; write \`pin ${name}: <type> = context.<...>\``);
@@ -300,7 +306,7 @@ export function parseEventSchema(src: string): EventSchema {
           pins.push({ path: [...prefix, name], ref: { root: root as Pin['ref']['root'], path: p } });
         }
         wrote.push(w);
-        if (t !== undefined) out.push(spelled === undefined ? { f: 'field', name, type: t } : { f: 'field', name, type: t, written: spelled });
+        if (t !== undefined) out.push({ f: 'field', name, type: t, written: spelled });
       }
       if (!c.is('}')) c.expect(',');
     }
@@ -347,13 +353,13 @@ export function parseEventSchema(src: string): EventSchema {
  * Common types are not followed: the reference reads the text, not the schema.
  */
 export type NamedFieldType = Extract<Type, { k: 'prim' }> | { k: 'entity'; name: string } | { k: 'any' };
-export function namedFieldType(cedar: CedarSchema, actionType: string, f: { type: Type; written?: string }): NamedFieldType {
+export function namedFieldType(cedar: CedarSchema, actionType: string, f: { type: Type; written: string | undefined }): NamedFieldType {
   // `parseEventSchema` reads `__cedar::String` as the primitive; the reference's table has only the bare names.
   if (f.written?.startsWith('__cedar::')) return { k: 'any' };
   const t = f.type;
   if (t.k === 'prim') return t;
   if (t.k !== 'ref') return { k: 'any' };
-  if (t.name === 'Boolean') return PRIMS['Bool'] as Extract<Type, { k: 'prim' }>;
+  if (t.name === 'Boolean') return PRIMS.Bool;
   const home = actionType.split('::').slice(0, -1).join('::');
   const found = [home ? `${home}::${t.name}` : t.name, t.name].find((n) => cedar.entityTypes.has(n));
   return found === undefined ? { k: 'any' } : { k: 'entity', name: found };

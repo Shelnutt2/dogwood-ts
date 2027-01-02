@@ -68,7 +68,9 @@ test('the reference differential cases, through Postgres: the same events record
   const stamps = (c: Case) => { try { return parseTrace(c.trace.join('\n')).map((ev) => ev.ts); } catch { return []; } };
   const replayable = (c: Case) => stamps(c).every((ts, i, all) => Number.isSafeInteger(ts) && (i === 0 || ts >= all[i - 1]!));
   const skipped = CASES.filter((c) => !replayable(c)).map((c) => c.name);
-  assert.deepEqual(skipped, [
+  // The `unordered:` group is a key whose own timestamps go backwards (its in-order controls are replayed here).
+  assert.equal(skipped.filter((name) => name.startsWith('unordered: ')).length, 144);
+  assert.deepEqual(skipped.filter((name) => !name.startsWith('unordered: ')), [
     'time: a response stamped one second behind its own key\'s last event', 'time: a response stamped behind another key\'s event only',
     'time: another key stamped two seconds ahead', 'time: another key stamped a year ahead',
     'trace: ts 2^53', 'trace: ts 2^53+1',

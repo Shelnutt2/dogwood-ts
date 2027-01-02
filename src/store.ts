@@ -373,8 +373,9 @@ export function estimateBytes(ev: Event): number {
     bytes += mapBytes(m.size);
     for (const [k, v] of m) { bytes += stringBytes(k.length); value(v); }
   };
-  if (ev.principal) uid(ev.principal);
-  if (ev.resource) uid(ev.resource);
+  const principal = own(ev, 'principal'), resource = own(ev, 'resource');
+  if (principal) uid(principal);
+  if (resource) uid(resource);
   fields(ev.logged);
   fields(ev.context);
   bytes += mapBytes(ev.entities.size);
@@ -382,7 +383,8 @@ export function estimateBytes(ev: Event): number {
     bytes += stringBytes(id.length) + COST.entity + arrayBytes(e.parents.length);
     for (const p of e.parents) uid(p);
     fields(e.attrs);
-    if (e.tags) fields(e.tags);
+    const tags = own(e, 'tags');
+    if (tags) fields(tags);
   }
   return bytes;
 }
@@ -400,7 +402,8 @@ interface KeyLog {
   bytes: number;
   /** Timestamp of the last event recorded on this key: its clock. Kept when the key's events have all expired. */
   last: number | undefined;
-  gap?: Gap;
+  /** Always present, `undefined` when the key has no open gap: never deleted, so never read off a prototype. */
+  gap: Gap | undefined;
   /** Each over exactly the live events. */
   indexes: Kept[];
   /** What the indexes were last counted at, together. */
@@ -519,7 +522,7 @@ export class MemoryStore implements HistoryStore {
   private wide?: Gap & { since: number };
 
   constructor(options: MemoryStoreOptions = {}) {
-    const has = (k: keyof MemoryStoreOptions) => (options !== null && typeof options === 'object' && Object.hasOwn(options, k) ? options[k] : undefined);
+    const has = (k: keyof MemoryStoreOptions) => own(options, k);
     this.maxEvents = limit(has('maxEvents'), DEFAULT_MAX_EVENTS, 'maxEvents');
     this.maxBytes = limit(has('maxBytes'), DEFAULT_MAX_BYTES, 'maxBytes');
   }
@@ -551,7 +554,7 @@ export class MemoryStore implements HistoryStore {
   }
 
   private newLog(key: string): KeyLog {
-    const log: KeyLog = { events: [], sizes: [], head: 0, bytes: 0, last: undefined, indexes: [], indexBytes: 0, appended: 0, born: this.created++, noIndexBefore: 0 };
+    const log: KeyLog = { events: [], sizes: [], head: 0, bytes: 0, last: undefined, gap: undefined, indexes: [], indexBytes: 0, appended: 0, born: this.created++, noIndexBefore: 0 };
     this.logs.set(key, log);
     this.bytes += keyBytes(key);
     return log;
@@ -712,7 +715,7 @@ export class MemoryStore implements HistoryStore {
   }
   private closeGap(log: KeyLog): void {
     if (log.gap) this.bytes -= log.gap.bytes;
-    delete log.gap;
+    log.gap = undefined;
   }
 
   /** The store-wide gap as it bears on `log` (or on a key the store does not hold), or undefined. */
@@ -810,7 +813,7 @@ export class MemoryStore implements HistoryStore {
     const result: PruneResult = { events: 0, keys: 0 };
     const maxHorizon = own(retention, 'maxHorizon');
     if (!maxHorizon || !retention.monotonicTime) return result;
-    const drop = options !== null && typeof options === 'object' && Object.hasOwn(options, 'dropEmptyKeys') && options.dropEmptyKeys === true;
+    const drop = own(options, 'dropEmptyKeys') === true;
     for (const [key, log] of this.logs) {
       if (log.last === undefined || log.last < now) log.last = now;
       result.events += this.evict(log, log.last - maxHorizon);

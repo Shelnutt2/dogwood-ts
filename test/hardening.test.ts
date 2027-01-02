@@ -243,7 +243,7 @@ forbid (principal, action == Ops::Action::"Pay", resource) when { context.input.
     for (let t = 2; t < 40; t++) e.process(approve(t, 'a', `x${t}`));
     const d = e.process(pay(50, 'a', 1)).decision!;
     assert.deepEqual([d.allowed, d.rules, d.code], [false, [], 'step-budget'], onPolicyError);
-    assert.match(d.errors[0]!, /policy 1: temporal evaluation budget exceeded/);
+    assert.match(d.errors[0]!, /policy 1: evaluation step budget exceeded/);
     // With room to evaluate, the same forbid fires.
     const roomy = new Engine({ ...guarded, onPolicyError });
     roomy.process(approved(1, 'a'));
@@ -253,7 +253,7 @@ forbid (principal, action == Ops::Action::"Pay", resource) when { context.input.
   // The decision rule itself: only a CedarEvaluationError is skippable.
   const [permit, forbid] = parse('permit (principal, action, resource);\nforbid (principal, action, resource) when { context.x };').policies;
   const event = pay(1, 'a', 1);
-  const cx = (thrown: unknown) => ({ event, entities: event.entities, parents: () => [], temporal: () => { throw thrown; } });
+  const cx = (thrown: unknown) => ({ event, entities: event.entities, parents: () => [], hierarchy: undefined, provider: undefined, budget: undefined, temporal: () => { throw thrown; } });
   const broken = { ...forbid!, conditions: [{ unless: false, expr: { t: 'temporal', cond: { c: 'tp', v: { name: 't' } } } }] } as typeof forbid;
   const decide = (thrown: unknown) => authorize([permit!, broken!], cx(thrown), true);
   assert.equal(decide(new CedarEvaluationError('attribute not found')).allowed, true);
@@ -1000,7 +1000,7 @@ test('G-34: changing what `events()`, `gaps()` or `plan()` returned changes noth
     const plan = e.plan();
     for (const spec of plan.indexes) { spec.keys.length = 0; spec.action = 'Nope'; }
     plan.conditions.length = 0;
-    assert.deepEqual(e.plan().summary, { conditions: 1, indexed: incremental ? 1 : 0, partial: 0, rescan: incremental ? 0 : 1 });
+    assert.deepEqual(e.plan().summary, { conditions: 1, indexed: incremental ? 1 : 0, enumerating: 0, partial: 0, rescan: incremental ? 0 : 1 });
     if (incremental) assert.deepEqual(e.plan().indexes.map((x) => [x.action, x.keys.length]), [['Read', 2]]);
     e.process(l(3, 'Read', 'later'));
     assert.deepEqual(e.process(l(4, 'Write', 'later')).decision, { allowed: false, rules: [1], errors: [] });

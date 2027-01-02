@@ -1,6 +1,7 @@
 /** Static checks. A policy that could silently never match is rejected, not loaded. */
-import type { Cond, Expr, Policy, Term } from './ast.ts';
+import type { Cond, Expr, Policy, Sigil, Term } from './ast.ts';
 import { DogwoodError } from './lexer.ts';
+import { hasOwn, own } from './own.ts';
 import { attrType, type EventSchema, type Schema } from './schema.ts';
 import { binderType, eventFields, fieldAt } from './temporal-validity.ts';
 import { uid } from './values.ts';
@@ -80,7 +81,7 @@ function scopeCheck(c: Cond): void {
 
 /** Cedar's request variables: a binder of one of these names binds something no term can read back. */
 const RESERVED_BINDERS = new Set(['principal', 'action', 'resource', 'context']);
-function reservedBinder(b: { name: string; sigil?: '?' | '$' }): void {
+function reservedBinder(b: { name: string; sigil: Sigil }): void {
   if (!b.sigil && RESERVED_BINDERS.has(b.name)) fail(`\`${b.name}\` is a reserved word and cannot be used as a binder name; \`principal\`, \`action\`, \`resource\`, and \`context\` are the Cedar request variables: rename the \`exists\` / \`for\` / \`tp\` variable`);
 }
 /**
@@ -105,7 +106,7 @@ function restrict(c: Cond, bound: Set<string>, restricted: Set<string>, o: Valid
       case 'wild': fail('a wildcard cannot be compared'); break;
       case 'array': nested(t); break;
       case 'arith':
-        if (!o.experimentalArithmetic) fail('arithmetic is experimental and not enabled');
+        if (!own(o, 'experimentalArithmetic')) fail('arithmetic is experimental and not enabled');
         operand(t.l); operand(t.r); break;
       case 'count': case 'sum': {
         t.for.forEach(reservedBinder);
@@ -199,7 +200,7 @@ export function validate(policies: Policy[], schema: Schema, events: EventSchema
     const checkCond = (c: Cond, tys: Map<string, Ty>): number => {
       const rec = (x: Cond) => checkCond(x, tys);
       const window = (w: Extract<Cond, { c: 'since' }>['w']) => {
-        if ('param' in w) return fail('unexpanded window');
+        if (hasOwn(w, 'param')) return fail('unexpanded window');
         // The parser reads any amount a 64-bit integer holds; one whose length in seconds a JS number cannot
         // count exactly (more than 2^53 - 1) is refused here, where a condition uses it. README, "Deliberate differences".
         if (w.seconds > 0 && !Number.isSafeInteger(w.seconds)) fail('bad time interval: a temporal window longer than 9007199254740991 seconds is too large');
@@ -253,7 +254,7 @@ export function validate(policies: Policy[], schema: Schema, events: EventSchema
           for (const a of c.args) {
             const field = fieldAt(fields, a.path);
             if (!field) fail(`'${a.path.join('.')}' is not a field of ${c.action}::${c.kind}`);
-            else if ('group' in field) fail(`predicate \`${c.ns}::${JSON.stringify(c.action)}::${c.kind}\` mentions \`${a.path.join('.')}\`, which is a field group, not a field; address a field inside it (e.g. \`${a.path.join('.')}.<field>\`)`);
+            else if (hasOwn(field, 'group')) fail(`predicate \`${c.ns}::${JSON.stringify(c.action)}::${c.kind}\` mentions \`${a.path.join('.')}\`, which is a field group, not a field; address a field inside it (e.g. \`${a.path.join('.')}.<field>\`)`);
           }
           return Math.max(0, ...c.args.map((a) => term(a.value)));
         }
@@ -272,7 +273,7 @@ export function validate(policies: Policy[], schema: Schema, events: EventSchema
       // Extension constructors are checked by the type checker (typecheck.ts), which, like Cedar's,
       // reports a malformed literal only where the expression can be reached.
       for (const v of Object.values(e)) {
-        for (const x of Array.isArray(v) ? v.flat() : [v]) if (x && typeof x === 'object' && 't' in x) walk(x as Expr);
+        for (const x of Array.isArray(v) ? v.flat() : [v]) if (x && typeof x === 'object' && hasOwn(x, 't')) walk(x as Expr);
       }
     };
     for (const c of p.conditions) walk(c.expr);

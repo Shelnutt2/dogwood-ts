@@ -20,6 +20,7 @@
  * slightly different event.
  */
 import { DogwoodError } from './lexer.ts';
+import { own } from './own.ts';
 import { UnreadableValue, asUnreadable, storedEntity, storedEvent } from './snapshot.ts';
 import { asciiJson } from './store.ts';
 import type { EntityData, EntityUid, Event } from './trace.ts';
@@ -61,7 +62,7 @@ function valueOut(v: Value, depth: number): Json {
       if (!Array.isArray(v.items)) return bad('set items are not an array');
       return ['s', v.items.map((x) => valueOut(x, depth + 1))];
     case 'record': return ['r', fieldsOut(v.fields, depth + 1)];
-    default: return bad(`unknown value kind ${JSON.stringify((v as { k?: unknown }).k)}`);
+    default: return bad(`unknown value kind ${JSON.stringify(own(v as { k?: unknown }, 'k'))}`);
   }
 }
 function fieldsOut(fields: Map<string, Value>, depth: number): Json {
@@ -76,7 +77,8 @@ export function encodeEvent(ev: Event): string {
   const entities: Json = [...ev.entities].map(([id, e]) => {
     if (!Array.isArray(e?.parents)) bad('entity parents are not an array');
     const out: Json[] = [strOut(id, 'entity uid'), fieldsOut(e.attrs, 0), e.parents.map(uidOut)];
-    if (e.tags !== undefined) out.push(fieldsOut(e.tags, 0));
+    const tags = own(e, 'tags');
+    if (tags !== undefined) out.push(fieldsOut(tags, 0));
     return out;
   });
   return asciiJson(JSON.stringify({
@@ -84,8 +86,8 @@ export function encodeEvent(ev: Event): string {
     ns: strOut(ev.ns, 'namespace'),
     action: strOut(ev.action, 'action'),
     kind: strOut(ev.kind, 'kind'),
-    principal: ev.principal === undefined ? null : uidOut(ev.principal),
-    resource: ev.resource === undefined ? null : uidOut(ev.resource),
+    principal: own(ev, 'principal') === undefined ? null : uidOut(own(ev, 'principal')!),
+    resource: own(ev, 'resource') === undefined ? null : uidOut(own(ev, 'resource')!),
     logged: fieldsOut(ev.logged, 0),
     context: fieldsOut(ev.context, 0),
     entities,
@@ -148,13 +150,16 @@ export function decodeEvent(text: string, ts: number): Event {
   if (typeof j !== 'object' || j === null || Array.isArray(j)) return corrupt('not an object');
   const keys = Object.keys(j).sort().join();
   if (keys !== 'action,context,entities,kind,logged,ns,principal,resource,v') return corrupt('unexpected fields');
-  if (j['v'] !== EVENT_FORMAT) return corrupt(`unknown format version ${JSON.stringify(j['v'])}`);
+  // Exactly those keys, and each read as an own property.
+  const stored = j;
+  const at = (k: string): Json | undefined => own(stored, k);
+  if (at('v') !== EVENT_FORMAT) return corrupt(`unknown format version ${JSON.stringify(at('v'))}`);
   // The object an event copied at the boundary is (`storedEvent`): it inherits nothing, and an event without a principal has no `principal` at all.
   const ev: Event = storedEvent(
-    ts, strIn(j['ns'], 'namespace'), strIn(j['action'], 'action'), strIn(j['kind'], 'kind'), fieldsIn(j['logged'], 0), fieldsIn(j['context'], 0), new Map(),
-    j['principal'] !== null ? uidIn(j['principal']) : undefined, j['resource'] !== null ? uidIn(j['resource']) : undefined,
+    ts, strIn(at('ns'), 'namespace'), strIn(at('action'), 'action'), strIn(at('kind'), 'kind'), fieldsIn(at('logged'), 0), fieldsIn(at('context'), 0), new Map(),
+    at('principal') !== null ? uidIn(at('principal')) : undefined, at('resource') !== null ? uidIn(at('resource')) : undefined,
   );
-  for (const item of arrIn(j['entities'], 'entities')) {
+  for (const item of arrIn(at('entities'), 'entities')) {
     const e = arrIn(item, 'entity');
     if (e.length !== 3 && e.length !== 4) corrupt('entity is malformed');
     const id = strIn(e[0], 'entity uid');

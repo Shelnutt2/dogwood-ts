@@ -40,6 +40,7 @@ import { DogwoodError } from './lexer.ts';
 import { joinPath } from './providers.ts';
 import { namedFieldType, type EventSchema, type FieldSpec, type Schema, type Type } from './schema.ts';
 import { uid } from './values.ts';
+import { hasOwn, own } from './own.ts';
 
 const fail = (m: string): never => { throw new DogwoodError(m); };
 
@@ -199,7 +200,7 @@ const TERM_NAMES: Record<string, string> = { Long: 'int', String: 'string', Bool
 /** A term's type, as the reference names the types of a condition's terms. */
 function display(t: C): string {
   switch (t.k) {
-    case 'prim': return TERM_NAMES[t.name] ?? t.name;
+    case 'prim': return own(TERM_NAMES, t.name) ?? t.name;
     case 'entity': return t.names.join(' | ');
     case 'set': return `array<${display(t.of)}>`;
     case 'record': return `{ ${sorted(t.attrs).map(([n, a]) => `${n}${a.required ? '' : '?'}: ${display(a.t)}`).join(', ')} }`;
@@ -249,7 +250,7 @@ export function binderType(s: CedarSchema, type: string): C | null {
 export type FieldNode = { group: Map<string, FieldNode> } | { leaf: C };
 export function eventFields(s: CedarSchema, action: ActionInfo, specs: FieldSpec[]): Map<string, FieldNode> {
   // One reading of a named field's type, shared with the run-time check (engine.ts).
-  const named = (f: { type: Type; written?: string }): C => {
+  const named = (f: { type: Type; written: string | undefined }): C => {
     const t = namedFieldType(s, action.type, f);
     return t.k === 'prim' ? prim(t.name) : t.k === 'entity' ? { k: 'entity', names: [t.name] } : { k: 'any' };
   };
@@ -261,11 +262,11 @@ export function eventFields(s: CedarSchema, action: ActionInfo, specs: FieldSpec
         const name = f.of === 'inputs' ? 'input' : 'output';
         const record = recordAttrs(action.context)?.get(name)?.ty;
         const node = record ? spliced(record) : undefined;
-        out.set(name, node && 'group' in node ? node : { group: new Map() });
+        out.set(name, node && hasOwn(node, 'group') ? node : { group: new Map() });
       } else if (f.type === 'principal' || f.type === 'resource') {
         out.set(f.name, { leaf: { k: 'entity', names: f.type === 'principal' ? action.principals : action.resources } });
-      } else if ('fields' in f.type) out.set(f.name, { group: group(f.type.fields) });
-      else out.set(f.name, { leaf: named(f as { type: Type; written?: string }) });
+      } else if (hasOwn(f.type, 'fields')) out.set(f.name, { group: group(f.type.fields) });
+      else out.set(f.name, { leaf: named(f as { type: Type; written: string | undefined }) });
     }
     return out;
   };
@@ -275,7 +276,7 @@ export function eventFields(s: CedarSchema, action: ActionInfo, specs: FieldSpec
 export function fieldAt(fields: Map<string, FieldNode>, path: readonly string[]): FieldNode | undefined {
   let at: FieldNode | undefined = { group: fields };
   for (const segment of path) {
-    if (!at || !('group' in at)) return undefined;
+    if (!at || !(hasOwn(at, 'group'))) return undefined;
     at = at.group.get(segment);
   }
   return path.length ? at : undefined;
@@ -345,9 +346,9 @@ export function checkTemporalValidity(policies: Policy[], schema: Schema, events
             const attrs = recordAttrs(action.context) ?? new Map<string, Attr>();
             const r = resolvePath(attrs, t.path);
             const shown = joinPath(['context', ...t.path]);
-            if ('missing' in r) {
+            if (hasOwn(r, 'missing')) {
               fail(r.missing === t.path[0] ? `action \`${action.uid}\` has no context field \`${r.missing}\` for \`context.${r.missing}\`` : `record has no field \`${r.missing}\` in \`${shown}\` path`);
-            } else if ('nonRecord' in r) fail(`\`${r.nonRecord}\` accesses a field of a non-record type`);
+            } else if (hasOwn(r, 'nonRecord')) fail(`\`${r.nonRecord}\` accesses a field of a non-record type`);
             const prefix = unguardedOptional(attrs, t.path, (x) => known.has(guard('context', x)));
             if (prefix) {
               fail(`\`${shown}\` reads the optional attribute \`${joinPath(prefix)}\` of the context of \`${action.uid}\` with no \`has\` test guarding it, so a request without it makes the comparison false, and true under \`!\`; test it first, as in \`${joinPath(['context', ...prefix.slice(0, -1)])} has ${prefix.at(-1)} && temporal { … }\``);
@@ -360,14 +361,14 @@ export function checkTemporalValidity(policies: Policy[], schema: Schema, events
             // Decide from every admitted type, so that the finding does not depend on their order.
             const failed = types.flatMap((type) => {
               const r = resolvePath(s.entityTypes.get(type)?.attrs ?? new Map(), t.path);
-              return 'ty' in r ? [] : [{ type, r }];
+              return hasOwn(r, 'ty') ? [] : [{ type, r }];
             });
-            const first = failed[0];
-            if (first && 'missing' in first.r) {
+            const first = failed.at(0);
+            if (first && hasOwn(first.r, 'missing')) {
               const segment = first.r.missing;
-              const entities = failed.filter((f) => 'missing' in f.r && f.r.missing === segment).map((f) => f.type);
+              const entities = failed.filter((f) => hasOwn(f.r, 'missing') && f.r.missing === segment).map((f) => f.type);
               fail(`\`${shown}\` does not resolve for every entity the rule's \`${t.root}\` may be: \`${entities.join('`, `')}\` declares no attribute \`${segment}\`, so for those requests the comparison can never match and the condition is permanently false. Narrow the rule's scope (\`${t.root} is <type>\`) if only some types are meant.`);
-            } else if (first && 'nonRecord' in first.r) fail(`\`${first.r.nonRecord}\` accesses a field of a non-record type in \`${shown}\``);
+            } else if (first && hasOwn(first.r, 'nonRecord')) fail(`\`${first.r.nonRecord}\` accesses a field of a non-record type in \`${shown}\``);
             for (const type of types) {
               const prefix = unguardedOptional(s.entityTypes.get(type)?.attrs ?? new Map(), t.path, (x) => known.has(guard(t.root, x)));
               if (prefix) {
@@ -410,12 +411,12 @@ export function checkTemporalValidity(policies: Policy[], schema: Schema, events
             const b = binders.findLast((x) => x.name === t.name);
             return b ? binderType(s, b.type) : null;
           }
-          case 'context': { const r = resolvePath(recordAttrs(env.action.context) ?? new Map(), t.path); return 'ty' in r ? fromTy(r.ty) : null; }
+          case 'context': { const r = resolvePath(recordAttrs(env.action.context) ?? new Map(), t.path); return hasOwn(r, 'ty') ? fromTy(r.ty) : null; }
           case 'scope': {
             const type = t.root === 'principal' ? env.principal : env.resource;
             if (!t.path.length) return { k: 'entity', names: [type] };
             const r = resolvePath(s.entityTypes.get(type)?.attrs ?? new Map(), t.path);
-            return 'ty' in r ? fromTy(r.ty) : null;
+            return hasOwn(r, 'ty') ? fromTy(r.ty) : null;
           }
           case 'count': case 'sum': case 'arith': return prim('Long');
           default: return null;
@@ -432,7 +433,7 @@ export function checkTemporalValidity(policies: Policy[], schema: Schema, events
         const decl = events.kinds.get(c.kind);
         if (!of || !decl) return;
         const fields = eventFields(s, of, decl.fields);
-        const fieldType = (path: string[]): C | null => { const node = fieldAt(fields, path); return node && 'leaf' in node ? node.leaf : null; };
+        const fieldType = (path: string[]): C | null => { const node = fieldAt(fields, path); return node && hasOwn(node, 'leaf') ? node.leaf : null; };
         const head = `${of.uid}::${c.kind}`;
 
         for (const pin of decl.pins) {
@@ -470,7 +471,7 @@ export function checkTemporalValidity(policies: Policy[], schema: Schema, events
         const splicedType = (path: string[]): C | null => {
           if (path[0] !== 'input' && path[0] !== 'output') return null;
           const r = resolvePath(recordAttrs(of.context) ?? new Map(), path);
-          return 'ty' in r ? fromTy(r.ty) : null;
+          return hasOwn(r, 'ty') ? fromTy(r.ty) : null;
         };
         const mismatch = (a: { path: string[] }, expected: string, got: C): never =>
           fail(`argument \`${joinPath(a.path)}\` of \`${c.action}\` expects \`${expected}\` but got \`${display(got)}\``);

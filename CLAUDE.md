@@ -49,7 +49,11 @@ binaries installed; no Docker):
   `npm run pack:check` proves it from the installed tarball by importing every shipped file by path
 - src/errors.ts: `EngineLimitError` (with a `code`: step budget, hierarchy budget, history gap, full
   queue, stale replay) and `CedarEvaluationError`, the only kind `onPolicyError: 'skip'` may skip
-- src/own.ts: own-property reads; options and records are never read through the prototype chain
+- src/own.ts: own-property reads (`own`, `hasOwn`, `member`, `ownCopy`) and, at its top, the rules
+  that keep every read in `src/` from being answered by a prototype
+- src/internal/assert-incremental.ts: the assert-mode switch (every decision reached both ways);
+  tests only, never exported, stubbed off in the package; test/assert-incremental.ts turns it on
+  (`node --import ./test/assert-incremental.ts ...`). The engine reads no environment variable
 - src/snapshot.ts: the boundary: the caller's event is read once into a detached copy, payloads are
   checked, and the reference's bounds on one event are applied
 - src/limits.ts: the reference's nesting limits (32; 64 in a Cedar schema), as ports of its text scans and tree measure
@@ -60,7 +64,8 @@ binaries installed; no Docker):
   indexes; `engine.plan()` (docs/incremental.md). The index proposes timepoints, the evaluator
   checks every one; anything it cannot plan is left to `Monitor`
 - src/policy-index.ts: finds the policies whose scope can match a request
-- src/budget.ts: the step budget every part of a decision charges (`EngineLimitError`, `step-budget`)
+- src/budget.ts: the step budget every part of a decision charges (`EngineLimitError`, `step-budget`);
+  the charge table and the measured worst decision are in docs/incremental.md
 - src/schema.ts: the run-time view of the Cedar schema (derived from cedar-schema.ts) and Dogwood event schemas
 - src/event-schema.ts: the event-schema rules checked against the Cedar schema's actions (the reference's derivation errors)
 - src/relativize-budget.ts: the node budget of temporal leaves after pins, counted as the reference spends it
@@ -103,6 +108,10 @@ binaries installed; no Docker):
 - test/incremental/: incremental against rescanning evaluation: `equivalence.ts` (`--corpora`,
   `--postgres`, `--seed N --decisions M`), the generator, and the unit tests
 - test/budget.test.ts: what the step budget charges, and that the worst decisions are denied promptly
+- test/own-reads.test.ts: the type checker over every property read in `src/` (no optional member,
+  index signature or computed key read directly); test/pollution.test.ts, test/prototype-probe.ts:
+  every property name the source mentions set on `Object.prototype` and `Array.prototype`, same
+  outcomes required; test/postgres/security-round2.pgtest.ts: the same through the Postgres store
 - test/differential/: generated and mutated cases through the reference CLI and this engine, every
   verdict compared (docs/testing.md): `run.ts` (`npm run differential`), the generators (`gen*.ts`,
   `mutate.ts`), `compare.ts`, `minimize.ts`, `known/` and `closed/` (one reproducer per documented
@@ -152,8 +161,15 @@ binaries installed; no Docker):
   (dogwood-language/src/interpreter/eval.rs); check there before changing them.
 - The rescanning evaluator is the oracle; a change to the incremental evaluator is checked with
   test/incremental/equivalence.ts.
+- No read is answered by a prototype (the rules at the top of src/own.ts): an object the engine
+  builds has every member of its type (`x: T | undefined`, never `x?: T`); what a caller hands in
+  is read with `own` or copied with `ownCopy`; a key from a policy, schema or trace is looked up
+  with `own`. test/own-reads.test.ts and test/pollution.test.ts fail otherwise.
+- Work a decision does is charged to its step budget in proportion to the time it takes (a step
+  is well under a microsecond). New work gets a row in the charge table of docs/incremental.md and
+  a worst case in `test/incremental/measure.ts --only worst`.
 - A verdict is the reference's verdict. A change to evaluation is checked with `npm run differential`
-  (`--mode gen` and `--mode mutate`; again with `DOGWOOD_ASSERT_INCREMENTAL=1`), and a change to the
+  (`--mode gen` and `--mode mutate`; again in assert mode, `node --import ./test/assert-incremental.ts test/differential/run.ts ...`), and a change to the
   generator with `--record`. A disagreement is fixed from the reference's source with a case in the
   homes above, or listed by name in docs/testing.md with its README entry; it is never made to go
   away by not generating the shape.

@@ -6,6 +6,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { BUDGET_MESSAGE, Budget, DEFAULT_STEP_BUDGET } from '../../src/budget.ts';
+import { assertsIncremental } from '../../src/internal/assert-incremental.ts';
 import { Engine, type Decision, type Options, type Outcome } from '../../src/index.ts';
 import type { ConditionPlan } from '../../src/incremental.ts';
 import { unvalidated } from '../../src/internal/unvalidated.ts';
@@ -84,11 +85,11 @@ export function loader(options: Options, lenient: boolean): ((o: Options) => Eng
 }
 
 /**
- * Whether the engines compute every decision both ways (the debug switch
- * DOGWOOD_ASSERT_INCREMENTAL). A decision then takes the steps of both, so
- * step counts say nothing about either evaluator.
+ * Whether the engines compute every decision both ways (assert mode:
+ * test/assert-incremental.ts was loaded first). A decision then takes the
+ * steps of both, so step counts say nothing about either evaluator.
  */
-export const BOTH_WAYS = process.env['DOGWOOD_ASSERT_INCREMENTAL'] === '1';
+export const BOTH_WAYS = assertsIncremental();
 
 const BUDGET = BUDGET_MESSAGE;
 export { DEFAULT_STEP_BUDGET };
@@ -148,18 +149,18 @@ export function compare(incremental: Outcome, rescan: Outcome, roomy: Outcome, s
   return 'same';
 }
 
-export interface PlanTally { conditions: number; indexed: number; partial: number; rescan: number; reasons: Map<string, number> }
-export const newPlanTally = (): PlanTally => ({ conditions: 0, indexed: 0, partial: 0, rescan: 0, reasons: new Map() });
+export interface PlanTally { conditions: number; indexed: number; enumerating: number; partial: number; rescan: number; reasons: Map<string, number> }
+export const newPlanTally = (): PlanTally => ({ conditions: 0, indexed: 0, enumerating: 0, partial: 0, rescan: 0, reasons: new Map() });
 export function tallyPlans(t: PlanTally, conditions: readonly ConditionPlan[]): void {
   for (const c of conditions) {
     t.conditions++;
     t[c.mode]++;
     if (c.mode !== 'indexed') {
-      const why = `${c.mode}: ${c.reason.replace(/^\d+ of \d+ loops/, 'N of M loops')}`;
+      const why = `${c.mode}: ${c.reason.replace(/^\d+ of \d+ loops/, 'N of M loops').replace(/and (one aggregate reads|\d+ aggregates read)/, 'and N aggregates read')}`;
       t.reasons.set(why, (t.reasons.get(why) ?? 0) + 1);
     }
   }
 }
 export const percent = (n: number, of: number) => (of ? `${((100 * n) / of).toFixed(1)}%` : 'n/a');
 export const planLine = (t: PlanTally) =>
-  `${t.conditions} temporal conditions: ${t.indexed} indexed (${percent(t.indexed, t.conditions)}), ${t.partial} partial (${percent(t.partial, t.conditions)}), ${t.rescan} rescanning (${percent(t.rescan, t.conditions)})`;
+  `${t.conditions} temporal conditions: ${t.indexed} indexed (${percent(t.indexed, t.conditions)}), ${t.enumerating} enumerating (${percent(t.enumerating, t.conditions)}), ${t.partial} partial (${percent(t.partial, t.conditions)}), ${t.rescan} rescanning (${percent(t.rescan, t.conditions)})`;

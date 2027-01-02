@@ -28,17 +28,20 @@ assert.ok(modules.size >= 20, 'every shipped module was imported by path');
 const suspicious = [], symbols = [];
 for (const [path, module] of modules) {
   for (const name of Object.keys(module)) {
-    if (/unsafe|hook|unvalidated|validation|skip/i.test(name)) suspicious.push(`${path}: ${name}`);
+    if (/unsafe|hook|unvalidated|validation|skip|assert\w*incremental/i.test(name)) suspicious.push(`${path}: ${name}`);
     if (typeof module[name] === 'symbol') symbols.push(`${path}: ${name}`);
   }
 }
-assert.deepEqual(suspicious, ['internal/test-hooks.js: testHooks', 'internal/unvalidated.js: validationIsOff']);
+assert.deepEqual(suspicious, ['internal/assert-incremental.js: assertsIncremental', 'internal/test-hooks.js: testHooks', 'internal/unvalidated.js: validationIsOff']);
 assert.deepEqual(symbols, []);
 
 // 2. The two internal modules, imported by path, are inert.
 const validation = modules.get('internal/unvalidated.js');
 assert.deepEqual(Object.keys(validation), ['validationIsOff']);
 assert.equal(validation.validationIsOff(), false);
+const asserting = modules.get('internal/assert-incremental.js');
+assert.deepEqual(Object.keys(asserting), ['assertsIncremental']);
+assert.equal(asserting.assertsIncremental(), false);
 const hooks = modules.get('internal/test-hooks.js');
 assert.deepEqual(Object.keys(hooks), ['testHooks']);
 const none = hooks.testHooks({});

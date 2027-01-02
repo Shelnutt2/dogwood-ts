@@ -24,8 +24,9 @@
  *   and an error is a deny.
  */
 import type { Cond, Expr, NamedArg, Policy, Term } from './ast.ts';
-import type { Budget } from './budget.ts';
+import { ROW_STEPS, type Budget } from './budget.ts';
 import { DogwoodError } from './lexer.ts';
+import { hasOwn, own } from './own.ts';
 import { Indexer, KeyIndex, bucketKey, difference, keyable, logged, lowerBound, specText, type Bucket, type IndexSpec } from './history-index.ts';
 import { contextKey, scopeKey, valueKey, type Env } from './temporal.ts';
 import type { Event } from './trace.ts';
@@ -43,8 +44,8 @@ type PTerm =
   | { t: 'wild' }
   | { t: 'array'; items: PTerm[] }
   | { t: 'arith'; op: '+' | '-' | '*'; l: PTerm; r: PTerm }
-  | { t: 'count'; for: string[]; body: PNode; fast?: Fast }
-  | { t: 'sum'; v: string; for: string[]; body: PNode; fast?: Fast };
+  | { t: 'count'; for: string[]; body: PNode; fast: Fast | undefined }
+  | { t: 'sum'; v: string; for: string[]; body: PNode; fast: Fast | undefined };
 
 interface PPred { c: 'pred'; ns: string; action: string; kind: string; args: { path: string[]; value: PTerm }[] }
 
@@ -56,14 +57,14 @@ interface PPred { c: 'pred'; ns: string; action: string; kind: string; args: { p
 type PNode =
   | { c: 'and'; l: PNode; r: PNode; lpred: boolean }
   | { c: 'not'; e: PNode }
-  | { c: 'formerly'; w: number; body: PNode; drive?: Drive }
+  | { c: 'formerly'; w: number; body: PNode; drive: Drive | undefined }
   | { c: 'previous'; w: number; body: PNode }
   | {
-      c: 'since'; w: number; left: PNode; right: PNode; anchors?: Drive; ground: boolean;
+      c: 'since'; w: number; left: PNode; right: PNode; anchors: Drive | undefined; ground: boolean;
       /** The left side is `!inner`: it fails exactly where `inner` holds, which takes a match of the drive. */
-      violation?: { inner: PNode; drive: Drive };
+      violation: { inner: PNode; drive: Drive } | undefined;
       /** The left side needs a match of the drive at every step; `whole` when it is nothing but that predicate. */
-      every?: { drive: Drive; whole: boolean };
+      every: { drive: Drive; whole: boolean } | undefined;
     }
   | PPred
   | { c: 'cmp'; op: '==' | '!=' | '<' | '<=' | '>' | '>='; l: PTerm; r: PTerm }
@@ -92,11 +93,14 @@ interface Fast { drive: Drive; w: number }
 export interface OperatorPlan {
   op: 'formerly' | 'since' | 'since-left' | 'count' | 'sum';
   /**
-   * `seek`: visits only the events an index bucket names. `range-count`,
-   * `prefix-sum`: answered from the index without visiting events.
+   * `seek`: visits only the events an index bucket names, newest first,
+   * until one satisfies the loop (all of them in its window when none does).
+   * `range-count`, `prefix-sum`: answered from the index without visiting
+   * events. `enumerate`: a count or a sum that is not one of those two, so
+   * it collects a row from every event its loops visit, on every decision.
    * `scan`: visits every event in its window.
    */
-  access: 'seek' | 'range-count' | 'prefix-sum' | 'scan';
+  access: 'seek' | 'range-count' | 'prefix-sum' | 'enumerate' | 'scan';
   /** Position in `PlanReport.indexes` of the index used. */
   index?: number;
   /** Why it scans, when it does. */
@@ -110,11 +114,15 @@ export interface ConditionPlan {
   /** Which `temporal { ... }` block of that clause, from 0, in source order. */
   block: number;
   /**
-   * `indexed`: no loop over history visits more than what an index names.
+   * `indexed`: no loop over history visits more than what an index names,
+   * and none has to visit all of it.
+   * `enumerating`: the same, except that a count or a sum reads every event
+   * an index names in its window, on every decision: its cost is
+   * proportional to the matching events the window holds.
    * `partial`: evaluated incrementally, but at least one loop walks its whole window.
    * `rescan`: evaluated by the rescanning evaluator.
    */
-  mode: 'indexed' | 'partial' | 'rescan';
+  mode: 'indexed' | 'enumerating' | 'partial' | 'rescan';
   /** Why, in words. */
   reason: string;
   operators: OperatorPlan[];
@@ -125,7 +133,7 @@ export interface PlanReport {
   conditions: ConditionPlan[];
   /** The indexes kept per partition key. */
   indexes: IndexSpec[];
-  summary: { conditions: number; indexed: number; partial: number; rescan: number };
+  summary: { conditions: number; indexed: number; enumerating: number; partial: number; rescan: number };
   /** How policies are found for a request. */
   policies: { total: number; byAction: number; anyAction: number };
 }
@@ -144,7 +152,7 @@ const withState = (st: State, names: Iterable<string>, to: 'B' | '?' | undefined
 };
 
 function seconds(w: { seconds: number } | { param: string }): number {
-  if ('param' in w) throw new Fallback('an unexpanded window parameter');
+  if (hasOwn(w, 'param')) throw new Fallback('an unexpanded window parameter');
   return w.seconds;
 }
 
@@ -242,8 +250,11 @@ class Compiler {
           // The loop inside is replaced by one index lookup.
           this.ops.length = mark;
           this.ops.push({ op: t.t, access: t.t === 'count' ? 'range-count' : 'prefix-sum', index: fast.drive.spec });
+        } else {
+          // Every row of the body is collected and keyed: the loops inside visit all that their indexes name.
+          this.ops.push({ op: t.t, access: 'enumerate', note: t.t === 'count' ? 'a count of distinct values reads every matching event in its window' : 'a sum over distinct rows reads every matching event in its window' });
         }
-        return t.t === 'count' ? { t: 'count', for: binders, body, ...(fast ? { fast } : {}) } : { t: 'sum', v: t.v.name, for: binders, body, ...(fast ? { fast } : {}) };
+        return t.t === 'count' ? { t: 'count', for: binders, body, fast } : { t: 'sum', v: t.v.name, for: binders, body, fast };
       }
       default: throw new Fallback('an unexpanded macro term');
     }
@@ -327,7 +338,7 @@ class Compiler {
     keyed.sort((a, b) => (text(a.path) < text(b.path) ? -1 : text(a.path) > text(b.path) ? 1 : 0));
     const keyPaths = keyed.map((a) => a.path);
     const others = [...new Set(present.map(text))].filter((x) => !keyPaths.some((k) => text(k) === x)).sort().map((x) => JSON.parse(x) as string[]);
-    const spec: IndexSpec = { ns: p.ns, action: p.action, kind: p.kind, keys: keyPaths, present: others, ...(sum ? { sum } : {}) };
+    const spec: IndexSpec = { ns: p.ns, action: p.action, kind: p.kind, keys: keyPaths, present: others, sum };
     // The key terms are compiled in the loop's own state: they are resolved there, not at the predicate.
     const keys = keyed.map((a) => this.term(a.value, st, 0));
     // Only an exact drive has its predicate matched again (no argument of one is an aggregate, so compiling it adds nothing).
@@ -363,7 +374,7 @@ class Compiler {
       case 'formerly': {
         const w = seconds(c.w);
         const body = this.truth(c.body, st, depth + 1);
-        return this.loop('formerly', { c: 'formerly', w, body }, this.drive(c.body, st, depth + 1));
+        return this.loop('formerly', { c: 'formerly', w, body, drive: undefined }, this.drive(c.body, st, depth + 1));
       }
       case 'previous': return { c: 'previous', w: seconds(c.w), body: this.truth(c.body, st, depth + 1) };
       case 'since': return this.rows(c, st, depth).node;
@@ -401,7 +412,7 @@ class Compiler {
       case 'formerly': {
         const w = seconds(c.w);
         const body = this.rows(c.body, st, depth + 1);
-        return { node: this.loop('formerly', { c: 'formerly', w, body: body.node }, this.hints.get(c) ?? this.drive(c.body, st, depth + 1)), st: body.st, binds: body.binds };
+        return { node: this.loop('formerly', { c: 'formerly', w, body: body.node, drive: undefined }, this.hints.get(c) ?? this.drive(c.body, st, depth + 1)), st: body.st, binds: body.binds };
       }
       case 'previous': {
         const body = this.rows(c.body, st, depth + 1);
@@ -413,8 +424,7 @@ class Compiler {
         const anchors = this.drive(c.right, st, depth + 1);
         this.ops.push(anchors ? { op: 'since', access: 'seek', index: anchors.spec } : { op: 'since', access: 'scan', note: 'no predicate must match at every anchor' });
         // The left side is checked at every step after an anchor, with the anchor's bindings.
-        const node: Extract<PNode, { c: 'since' }> = { c: 'since', w, left: this.truth(c.left, right.st, depth + 1), right: right.node, ground: !right.binds };
-        if (anchors) node.anchors = anchors;
+        const node: Extract<PNode, { c: 'since' }> = { c: 'since', w, left: this.truth(c.left, right.st, depth + 1), right: right.node, anchors, ground: !right.binds, violation: undefined, every: undefined };
         const violation = c.left.c === 'not' ? this.drive(c.left.e, right.st, depth + 1) : undefined;
         const every = c.left.c === 'not' ? undefined : this.drive(c.left, right.st, depth + 1);
         if (violation && node.left.c === 'not') {
@@ -488,16 +498,19 @@ export class Incremental {
         blocks.forEach((b, block) => {
           const at = { policy, clause: k, block };
           const compiled = compiler.condition(b.cond);
-          if ('fallback' in compiled) {
+          if (hasOwn(compiled, 'fallback')) {
             this.conditions.push({ ...at, mode: 'rescan', reason: `the rescanning evaluator handles ${compiled.fallback}`, operators: [] });
             return;
           }
           this.plans.set(b, compiled.node);
           const scans = compiled.operators.filter((o) => o.access === 'scan');
+          const enumerates = compiled.operators.filter((o) => o.access === 'enumerate');
+          const loops = compiled.operators.length - enumerates.length;
           this.conditions.push({
             ...at,
-            mode: scans.length ? 'partial' : 'indexed',
-            reason: scans.length ? `${scans.length} of ${compiled.operators.length} loops over history walk their whole window: ${scans[0]!.note}`
+            mode: scans.length ? 'partial' : enumerates.length ? 'enumerating' : 'indexed',
+            reason: scans.length ? `${scans.length} of ${loops} loops over history walk their whole window: ${own(scans[0]!, 'note')}`
+              : enumerates.length ? `every loop over history reads an index, and ${enumerates.length === 1 ? 'one aggregate reads' : `${enumerates.length} aggregates read`} all of it that is in the window: ${own(enumerates[0]!, 'note')}`
               : compiled.operators.length ? 'every loop over history reads an index' : 'the condition does not loop over history',
             operators: compiled.operators,
           });
@@ -512,7 +525,7 @@ export class Incremental {
 
   summary(): PlanReport['summary'] {
     const n = (m: ConditionPlan['mode']) => this.conditions.filter((c) => c.mode === m).length;
-    return { conditions: this.conditions.length, indexed: n('indexed'), partial: n('partial'), rescan: n('rescan') };
+    return { conditions: this.conditions.length, indexed: n('indexed'), enumerating: n('enumerating'), partial: n('partial'), rescan: n('rescan') };
   }
 }
 
@@ -525,7 +538,12 @@ const clamp = (n: bigint) => (n > I64_MAX ? I64_MAX : n < I64_MIN ? I64_MIN : n)
 /** Thrown when an index does not describe the history it is read beside. Never caught here: it denies. */
 const disagree = (what: string): never => { throw new DogwoodError(`history index disagrees with history (${what}); refusing to decide from it`); };
 
-const rowKey = (r: Row, budget: Budget): string => (r.size === 0 ? '' : [...r].map(([k, v]) => `${k}=${valueKey(v, budget)}`).sort().join(';'));
+function rowKey(r: Row, budget: Budget): string {
+  if (r.size === 0) return '';
+  // One binding, the usual row: no list to order.
+  if (r.size === 1) { for (const [k, v] of r) return `${k}=${valueKey(v, budget)}`; }
+  return [...r].map(([k, v]) => `${k}=${valueKey(v, budget)}`).sort().join(';');
+}
 const merged = (a: Row, b: Row): Row => {
   if (b.size === 0) return a;
   if (a.size === 0) return b;
@@ -882,7 +900,10 @@ export class IndexedMonitor {
     switch (c.c) {
       case 'pred': {
         const b = this.match(i, vars, c);
-        return b !== null && visit(b);
+        if (b === null) return false;
+        // A row collected costs more than the node that yields it (budget.ts), in both evaluators alike.
+        this.budget.charge(ROW_STEPS);
+        return visit(b);
       }
       case 'and':
         return this.each(i, vars, c.l, (l) => this.each(i, merged(vars, l), c.r, (r) => {

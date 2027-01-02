@@ -128,7 +128,7 @@ test('strict subtyping and least upper bounds', () => {
   const user = { k: 'entity', name: 'User' } as const, doc = { k: 'entity', name: 'Doc' } as const;
   const rec = (required: boolean) => ({ k: 'record', open: false, attrs: new Map([['a', { ty: { k: 'long' } as const, required }]]) }) as const;
   assert.equal(showType(leastUpperBound({ k: 'bool', v: true }, { k: 'bool', v: false })!), 'Bool');
-  assert.equal(showType(leastUpperBound({ k: 'set', of: { k: 'bool', v: true } }, { k: 'set', of: { k: 'bool' } })!), 'Set<Bool>');
+  assert.equal(showType(leastUpperBound({ k: 'set', of: { k: 'bool', v: true } }, { k: 'set', of: { k: 'bool', v: undefined } })!), 'Set<Bool>');
   assert.equal(leastUpperBound(user, doc), null);
   assert.equal(leastUpperBound({ k: 'long' }, { k: 'string' }), null);
   assert.equal(leastUpperBound(rec(true), rec(false)), null);

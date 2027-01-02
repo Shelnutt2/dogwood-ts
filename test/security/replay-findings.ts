@@ -22,17 +22,21 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Engine, MemoryStore, STORE_WIDE, estimateBytes, long, parseTraceLine, type Event, type Options, type Value } from '../../src/index.ts';
+import { assertsIncremental } from '../../src/internal/assert-incremental.ts';
 import type { PostgresOutcome } from '../../src/postgres.ts';
 import { CASES, compare, recorded } from '../reference-differential.ts';
 import { approve, approved, base, pay, pinned, schema, threshold, unpinned } from '../store-fixtures.ts';
 
-interface Result { ok: boolean; now: string }
+/** `byDesign`: the behaviour the reviewer saw stands, recorded against the reference with the reason; `ok` is then that the record holds. */
+interface Result { ok: boolean; now: string; byDesign?: boolean }
 interface Finding { id: string; observed: string; replay: () => Result | Promise<Result>; needs?: 'postgres' | 'build' }
 
 const verdict = (o: { decision?: { allowed: boolean; rules: number[]; code?: string } }) =>
   (o.decision ? `${o.decision.allowed ? 'ALLOW' : 'DENY'} [rules: ${o.decision.rules.join(', ')}]${o.decision.code ? ` (${o.decision.code})` : ''}` : 'no decision');
 const record = (v: Value | undefined) => (v as Extract<Value, { k: 'record' }>).fields;
 const ALLOWED = (o: { decision?: { allowed: boolean } }) => o.decision?.allowed === true;
+/** Whether this run is in assert mode (test/assert-incremental.ts loaded first), as the process started. */
+const asserting = assertsIncremental();
 
 /** Rule 1, a `forbid`, is what stands between a payment and an allow. */
 const GUARDED = `permit (principal, action, resource);
@@ -301,6 +305,105 @@ forbid (principal, action == App::Action::"Check", resource) when temporal { for
         for (const k of Object.keys(polluted)) delete proto[k];
       }
       return { ok: o.recorded && !ALLOWED(o) && late.reason === 'timestamp went backwards' && late.gap !== undefined, now: `with Object.prototype polluted (${Object.keys(polluted).join(', ')}): the erroring forbid is not skipped (${verdict(o)}), time order is still checked and the gap mode is still 'deny'` };
+    },
+  },
+  {
+    id: 'G-29',
+    observed: '`in` and `like` were undercharged: 20,000 policies with the scope `principal in Group::"g0"` and a principal with 15,000 parents took 35.6 s under the default budget with no budget error (two steps a policy for a walk of 15,000 edges); `like "*a…ab"` (300 a) against 500,000 a took 2.0 s (one step for 256 turns of a loop that takes pattern x input)',
+    replay() {
+      const schema = 'namespace App { entity Group; entity User in [Group]; entity Doc; action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { s: String } } }; }';
+      const ask = (s: string): Event => parseTraceLine(`@5 scope(principal: App::User::"m", resource: App::Doc::"d") request_context(input: { s: "${s}" }) App::Action::"Read"::request(input: { s: "${s}" }, callerPrincipal: App::User::"m", callerResource: App::Doc::"d", requestId: "r", sessionId: "s")`);
+      const walked = new Engine({ schema, policies: Array.from({ length: 20_000 }, (_, i) => `permit (principal in App::Group::"g0", action, resource) when { context.input.s == "p${i}" };`).join('\n') });
+      const ev = ask('x');
+      ev.entities.set('App::User::"m"', { attrs: new Map(), parents: Array.from({ length: 15_000 }, (_, i) => ({ type: 'App::Group', id: `g${i}` })) });
+      const inScope = clocked(() => walked.process(ev));
+      const searched = new Engine({ schema, policies: `permit (principal, action, resource);\nforbid (principal, action, resource) when { context.input.s like "*${'a'.repeat(300)}b" };` });
+      const like = clocked(() => searched.process(ask('a'.repeat(500_000))));
+      // And a search that does read the whole input, 200 times over: out of steps, in proportion.
+      const many = new Engine({ schema, policies: `permit (principal, action, resource);\n${Array.from({ length: 200 }, (_, i) => `forbid (principal, action, resource) when { context.input.s like "*${'a'.repeat(300)}b*" && context.input.s == "p${i}" };`).join('\n')}` });
+      const spent = clocked(() => many.process(ask('a'.repeat(500_000))));
+      const ok = inScope.ms < 2000 && !ALLOWED(inScope.out) && inScope.out.decision!.code === undefined && like.ms < 1000 && ALLOWED(like.out) && spent.ms < 2000 && spent.out.decision!.code === 'step-budget';
+      return { ok, now: `the 20,000 scopes are decided in ${inScope.ms.toFixed(0)} ms (${verdict(inScope.out)}: what is above the principal is worked out once, a step an edge, and each scope is a lookup); the pattern is matched in ${like.ms.toFixed(0)} ms (${verdict(like.out)}: the matcher is linear); 200 searches of the 500,000 characters run out of steps after ${spent.ms.toFixed(0)} ms (${verdict(spent.out)})` };
+    },
+  },
+  {
+    id: 'G-30',
+    observed: 'the engine read its own objects through the prototype chain: with `Object.prototype.target = { type: "X", id: "y" }` a request two forbids deny was ALLOWed (an unconstrained scope had no own `target`); `indexAt` and `sum` did the same to the incremental evaluator (1,010 names tried over one trace: those three)',
+    replay() {
+      const app = `namespace App { entity User; entity Doc;
+ action "Read", "Write" appliesTo { principal: [User], resource: [Doc], context: { input: { document?: String } } }; }`;
+      const policies = `permit (principal == App::User::"alice", action, resource == App::Doc::"d1");
+forbid (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };
+forbid (principal, action == App::Action::"Write", resource) when { context.input has document };`;
+      const l = (ts: number, action: string, input = '{ }') => parseTraceLine(`@${ts} scope(principal: App::User::"alice", resource: App::Doc::"d1") request_context(input: ${input}) App::Action::"${action}"::request(input: ${input}, callerPrincipal: App::User::"alice", callerResource: App::Doc::"d1", requestId: "r", sessionId: "s")`);
+      const proto = Object.prototype as Record<string, unknown>;
+      const tries: [string, unknown][] = [['target', { type: 'X', id: 'y' }], ['is', 'Nope'], ['indexAt', 0], ['indexAt', 7], ['sum', true], ['sum', ['input', 'document']], ['fast', true], ['drive', 0], ['gap', undefined], ['decision', { allowed: true, rules: [], errors: [] }], ['refused', { reason: 'x' }], ['unless', true], ['tags', new Map()], ['cum', []]];
+      const wrong: string[] = [];
+      for (const [name, value] of tries) {
+        for (const incremental of [true, false]) {
+          // Once with the engine built first (a running service), once built with the name already there.
+          for (const builtUnder of [false, true]) {
+            let engine = builtUnder ? undefined : new Engine({ schema: app, policies, incremental });
+            proto[name] = value;
+            let o;
+            try {
+              engine ??= new Engine({ schema: app, policies, incremental });
+              engine.process(l(1, 'Read'));
+              o = engine.process(l(2, 'Write', '{ document: "x" }'));
+            } finally { delete proto[name]; }
+            const d = Object.hasOwn(o, 'decision') ? o.decision : undefined;
+            if (!d || d.allowed || d.rules.join() !== '1,2' || d.errors.length) wrong.push(`${name} (incremental ${incremental}, built ${builtUnder ? 'under' : 'before'}): ${verdict(o)}`);
+          }
+        }
+      }
+      return { ok: wrong.length === 0, now: wrong.length ? `still steered by ${wrong.join('; ')}` : `with each of ${tries.length} names and values on Object.prototype (${[...new Set(tries.map(([n]) => n))].join(', ')}), engines built before and under it, by the index and by rescanning: DENY [rules: 1, 2] every time. test/own-reads.test.ts checks every property read in src/ with the type checker, and test/pollution.test.ts sets every name the source mentions` };
+    },
+  },
+  {
+    id: 'G-33',
+    observed: 'with `monotonicTime: false` and a pinned event schema, `previous` and the general `since` ALLOW where the reference\'s `replay` DENIES, on a key whose own timestamps go backwards (Read @36, Pay @41, Write @40): the reference reads by time window, this engine by position',
+    replay() {
+      const want = recorded().outputs;
+      const unordered = CASES.filter((c) => c.name.startsWith('unordered: '));
+      const tally = { same: 0, 'by design': 0, different: 0 };
+      for (const c of unordered) tally[compare(c, want[c.name]).verdict]++;
+      // The reviewer's first trace under the defaults: the event stamped behind its key's last is refused, a deny.
+      const v1 = unordered.find((c) => c.name === 'unordered: previous, principal pin: Read @36, Pay @41, Write @40')!;
+      const engine = new Engine({ policies: v1.policies, schema: v1.schema });
+      const outcomes = v1.trace.map((line) => engine.process(parseTraceLine(line)));
+      const refused = outcomes[2]!.recorded === false && !ALLOWED(outcomes[2]!) && outcomes[2]!.reason === 'timestamp went backwards';
+      return {
+        ok: tally.different === 0 && tally['by design'] === 40 && unordered.length === 180 && refused, byDesign: true,
+        now: `not changed, and recorded: ${unordered.length} cases from the reference CLI (previous, since and formerly; six pin layouts; ten orders of one key's and other keys' events), decided by the index and by rescanning alike. ${tally.same} match the reference; ${tally['by design']} differ, each \`previous\` or \`since\` under a pin on every kind with the key's own timestamps going backwards, and in each the reference denies the last Write and this engine allows it. The reference's own documents put such a trace outside its contract, and its two modes disagree on it (its partitioned mode and its specification read by position, as here); under the defaults the backwards event is refused (${verdict(outcomes[2]!)}, "${outcomes[2]!.reason}"). README, "Deliberate differences"`,
+      };
+    },
+  },
+  {
+    id: 'G-39',
+    observed: 'the default budget of 500,000 steps denied ordinary role-based policy sets (5,000 `principal in` policies and a principal in 100 groups: DENY, step-budget) with an error that said "temporal evaluation budget exceeded" for a decision with no temporal condition; the core read `DOGWOOD_ASSERT_INCREMENTAL` from the environment; `maxReplayAgeSeconds: Infinity` was accepted; the replay hash did not cover providers',
+    replay() {
+      const schema = 'namespace App { entity Group; entity User in [Group]; entity Doc; action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { s: String } } }; }';
+      const out: string[] = [];
+      let ok = true;
+      for (const [nPolicies, nGroups] of [[5000, 100], [10_000, 50], [20_000, 25], [2000, 250], [10_000, 1000]] as const) {
+        const policies = Array.from({ length: nPolicies }, (_, i) => `permit (principal in App::Group::"role${i}", action, resource);`).join('\n');
+        const ev = parseTraceLine('@5 scope(principal: App::User::"m", resource: App::Doc::"d") request_context(input: { s: "x" }) App::Action::"Read"::request(input: { s: "x" }, callerPrincipal: App::User::"m", callerResource: App::Doc::"d", requestId: "r", sessionId: "s")');
+        ev.entities.set('App::User::"m"', { attrs: new Map(), parents: [...Array.from({ length: nGroups - 1 }, (_, i) => ({ type: 'App::Group', id: `team${i}` })), { type: 'App::Group', id: `role${nPolicies - 1}` }] });
+        const engine = new Engine({ schema, policies });
+        const { out: o, ms } = clocked(() => engine.process(ev));
+        ok &&= ALLOWED(o) && ms < 1000;
+        out.push(`${nPolicies} policies x ${nGroups} groups ${verdict(o)} in ${ms.toFixed(0)} ms`);
+      }
+      const spent = new Engine({ schema, policies: 'permit (principal in App::Group::"a", action, resource);\npermit (principal in App::Group::"b", action, resource);', stepBudget: 1 }).process(parseTraceLine('@5 scope(principal: App::User::"m", resource: App::Doc::"d") request_context(input: { s: "x" }) App::Action::"Read"::request(input: { s: "x" }, callerPrincipal: App::User::"m", callerResource: App::Doc::"d", requestId: "r", sessionId: "s")'));
+      const message = spent.decision!.errors[0] ?? '';
+      ok &&= spent.decision!.code === 'step-budget' && /: evaluation step budget exceeded$/.test(message) && !/temporal/.test(message);
+      // The engine reads no environment: the variable set, every decision is still reached once.
+      const had = process.env['DOGWOOD_ASSERT_INCREMENTAL'];
+      process.env['DOGWOOD_ASSERT_INCREMENTAL'] = '1';
+      let readsEnvironment: boolean;
+      try { readsEnvironment = assertsIncremental() !== asserting; } finally { if (had === undefined) delete process.env['DOGWOOD_ASSERT_INCREMENTAL']; else process.env['DOGWOOD_ASSERT_INCREMENTAL'] = had; }
+      ok &&= !readsEnvironment;
+      return { ok, now: `${out.join('; ')} (what is above the principal is worked out once: a step a policy, a step a lookup, a step an edge). The error is "${message}", code ${spent.decision!.code}. Assert mode is a module a test loads first (test/assert-incremental.ts), and the engine reads no environment variable. The replay options are replayed under "G-39 (Postgres)"` };
     },
   },
 ];
@@ -683,6 +786,46 @@ async function postgres(): Promise<Finding[]> {
         return { ok, now: `an event of an undeclared kind, with no pins: gap on ${lost.gap?.key}, and another engine answers ${verdict(denied)} to another principal; past the horizon, prune clears the gap and drops ${pruned.keys} key row, leaving ${left.length} rows that hold nothing` };
       },
     },
+    {
+      id: 'G-30 (Postgres)',
+      observed: 'with `Object.prototype.indexAt` or `Object.prototype.sum` set after the engines were built, three payments in a row where the policy allows one were ALLOWed by the Postgres engine with its window cache (the window a store hands over had no own `indexAt`; an index specification had no own `sum`)',
+      async replay() {
+        const limited = { ...base, policies: threshold(1) };
+        const proto = Object.prototype as Record<string, unknown>;
+        const wrong: string[] = [];
+        const tries: [string, unknown][] = [['indexAt', 'x'], ['indexAt', {}], ['indexAt', NaN], ['indexAt', 7], ['sum', true], ['sum', 1], ['sum', 'x']];
+        for (const [name, value] of tries) {
+          for (const cache of [true, false]) {
+            const { engine } = await fresh(limited, cache ? {} : { cache: false });
+            const allowed: boolean[] = [];
+            proto[name] = value;
+            try { for (let i = 0; i < 3; i++) allowed.push(ALLOWED(await engine.process(pay(0, 'a', 1)))); } finally { delete proto[name]; }
+            if (allowed.join() !== 'true,false,false') wrong.push(`${name} = ${String(value)}, cache ${cache ? 'on' : 'off'}: ${allowed.map((a) => (a ? 'ALLOW' : 'DENY')).join(' ')}`);
+          }
+        }
+        return { ok: wrong.length === 0, now: wrong.length ? `still steered: ${wrong.join('; ')}` : `with each of ${tries.length} values of the two names on Object.prototype, cache on and off: ALLOW DENY DENY, as without them. test/postgres/security-round2.pgtest.ts probes every name the source mentions through the store` };
+      },
+    },
+    {
+      id: 'G-39 (Postgres)',
+      observed: '`maxReplayAgeSeconds: Infinity` was accepted, so a stored allow was replayed at any age; the hash that binds a replay to its policies did not cover the providers, so a replay was `allowed` where a fresh call under a changed provider is denied',
+      async replay() {
+        const { PostgresEngine } = await import('../../src/postgres.ts');
+        const refusedValues = [Infinity, NaN, 0, -1].filter((bad) => { try { new PostgresEngine(options, { pool: admin, prefix: 'unused_', maxReplayAgeSeconds: bad }); return false; } catch { return true; } });
+        const declarations = { availableProviders: { 'Risk::Check': { argumentTypes: [{ paramType: 'string' }], outputType: { paramType: 'record', fields: { ok: { paramType: 'bool' } }, required: ['ok'] } } } };
+        const checked = (version: string | undefined, ok: boolean) => ({
+          policies: 'permit (principal, action == Ops::Action::"Pay", resource) when { Risk::Check(context.input.invoice).ok };', schema, eventSchema: pinned(),
+          providers: { declarations, implementations: { 'Risk::Check': () => ({ ok }) }, ...(version === undefined ? {} : { version }) },
+        });
+        const { engine, prefix } = await fresh(checked('v1', true));
+        const first = await engine.process(pay(0, 'a', 1), { idempotencyKey: 'k' });
+        const same = await attach(checked('v1', true), prefix).process(pay(0, 'a', 1), { idempotencyKey: 'k' });
+        const changed = await attach(checked('v2', false), prefix).process(pay(0, 'a', 1), { idempotencyKey: 'k' });
+        const unversioned = await attach(checked(undefined, false), prefix).process(pay(0, 'a', 1), { idempotencyKey: 'k' });
+        const ok = refusedValues.length === 4 && ALLOWED(first) && ALLOWED(same) && same.replayed === true && changed.decision?.code === 'stale-replay' && unversioned.decision?.code === 'stale-replay';
+        return { ok, now: `maxReplayAgeSeconds ${refusedValues.map(String).join(', ')} are refused when the engine is built (a positive, finite number of seconds). The hash now covers the names of the providers implemented, their evaluation mode and \`providers.version\`: the same version replays the allow (${verdict(same)}); another version, or none, is ${verdict(changed)} / ${verdict(unversioned)}. The code behind a provider name is the caller's to version (docs/providers.md)` };
+      },
+    },
     { id: 'cleanup', observed: '', async replay() { await cleanup(); await admin.end().catch(() => undefined); return { ok: true, now: '' }; } },
   ];
 }
@@ -697,20 +840,21 @@ if (process.env['DOGWOOD_PG_URL']) {
   finish = store.pop();
   all.push(...store);
 } else {
-  for (const id of ['G-02', 'G-06', 'G-08 (Postgres)', 'G-16', 'G-17', 'G-04 (Postgres)', 'G-24/G-25', 'G-27', 'G-31', 'G-32 (Postgres)']) notRun.push(`${id}: NOT RUN (DOGWOOD_PG_URL is not set: start a cluster with \`scripts/pg-test-cluster.sh start\`)`);
+  for (const id of ['G-02', 'G-06', 'G-08 (Postgres)', 'G-16', 'G-17', 'G-04 (Postgres)', 'G-24/G-25', 'G-27', 'G-31', 'G-32 (Postgres)', 'G-30 (Postgres)', 'G-39 (Postgres)']) notRun.push(`${id}: NOT RUN (DOGWOOD_PG_URL is not set: start a cluster with \`scripts/pg-test-cluster.sh start\`)`);
 }
 
-let stillOpen = 0;
+let stillOpen = 0, byDesign = 0;
 try {
   for (const f of all) {
     let r: Result;
     try { r = await f.replay(); } catch (err) { r = { ok: false, now: `the replay itself failed: ${err instanceof Error ? err.stack ?? err.message : String(err)}` }; }
     if (!r.ok) stillOpen++;
-    console.log(`${f.id}: ${r.ok ? 'FIXED' : 'NOT FIXED'}. The reviewer observed: ${f.observed}. Now: ${r.now}.`);
+    else if (r.byDesign) byDesign++;
+    console.log(`${f.id}: ${!r.ok ? 'NOT FIXED' : r.byDesign ? 'BY DESIGN (recorded against the reference)' : 'FIXED'}. The reviewer observed: ${f.observed}. Now: ${r.now}.`);
   }
 } finally {
   await finish?.replay();
 }
 for (const line of notRun) console.log(line);
-console.log(`\n${all.length + notRun.length} replays: ${all.length - stillOpen} show the fixed behaviour, ${stillOpen} not fixed, ${notRun.length} not run`);
+console.log(`\n${all.length + notRun.length} replays: ${all.length - stillOpen - byDesign} show the fixed behaviour, ${byDesign} recorded as a difference by design, ${stillOpen} not fixed, ${notRun.length} not run`);
 process.exitCode = stillOpen > 0 ? 1 : notRun.length > 0 ? 2 : 0;

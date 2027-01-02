@@ -44,7 +44,7 @@ import type { Decision, EngineCore } from './engine.ts';
 import { LIMIT_CODES, messageOf, type LimitCode } from './errors.ts';
 import { testHooks } from './internal/test-hooks.ts';
 import { DogwoodError } from './lexer.ts';
-import { own, ownCopy } from './own.ts';
+import { member, own, ownCopy } from './own.ts';
 import { DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, MAX_GAP_CAUSE_LENGTH, STORE_WIDE, estimateBytes, type AsyncDecideFn, type AsyncHistoryStore, type HistoryGap, type HistoryWindow, type PruneResult, type RecordRequest, type RecordResult, type Retention } from './store.ts';
 import type { Event } from './trace.ts';
 import { CachedWindow, WindowCache, type WindowCacheOptions, type WindowCacheStats } from './window-cache.ts';
@@ -261,8 +261,9 @@ function text(v: unknown, what: string): string {
   return v;
 }
 function affected(r: PgResult, what: string): number {
-  if (typeof r.rowCount !== 'number' || !Number.isSafeInteger(r.rowCount) || r.rowCount < 0) throw new DogwoodError(`${what}: the driver reported no row count`);
-  return r.rowCount;
+  const rowCount = own(r, 'rowCount');
+  if (typeof rowCount !== 'number' || !Number.isSafeInteger(rowCount) || rowCount < 0) throw new DogwoodError(`${what}: the driver reported no row count`);
+  return rowCount;
 }
 function one(r: PgResult, what: string): Record<string, unknown> {
   if (r.rows.length !== 1) throw new DogwoodError(`${what}: expected one row, got ${r.rows.length}`);
@@ -274,15 +275,20 @@ const intOrNull = (v: unknown, what: string): number | null => (v === null || v 
 function decisionIn(v: unknown): Decision | null {
   if (v === null || v === undefined) return null;
   const j = JSON.parse(text(v, 'decision')) as Decision;
-  const ok = typeof j === 'object' && j !== null && typeof j.allowed === 'boolean'
-    && Array.isArray(j.rules) && j.rules.every((n) => Number.isSafeInteger(n))
-    && Array.isArray(j.errors) && j.errors.every((s) => typeof s === 'string')
-    && (!Object.hasOwn(j, 'code') || LIMIT_CODES.includes(j.code as LimitCode));
+  // Own properties only: a stored decision that lacks a member is not valid, whatever a prototype holds.
+  const isObject = typeof j === 'object' && j !== null;
+  const allowed = isObject ? own(j, 'allowed') : undefined, rules = isObject ? own(j, 'rules') : undefined;
+  const errors = isObject ? own(j, 'errors') : undefined, code = isObject ? own(j, 'code') : undefined;
+  const ok = isObject && typeof allowed === 'boolean'
+    && Array.isArray(rules) && rules.every((n) => Number.isSafeInteger(n))
+    && Array.isArray(errors) && errors.every((s) => typeof s === 'string')
+    && (!Object.hasOwn(j, 'code') || LIMIT_CODES.includes(code as LimitCode));
   if (!ok) throw new DogwoodError('stored decision is not valid');
-  return Object.hasOwn(j, 'code') ? { allowed: j.allowed, rules: j.rules, errors: j.errors, code: j.code } : { allowed: j.allowed, rules: j.rules, errors: j.errors };
+  return Object.hasOwn(j, 'code') ? { allowed, rules, errors, code } : { allowed, rules, errors };
 }
 function decisionOut(d: Decision): string {
-  return JSON.stringify(own(d, 'code') === undefined ? { allowed: d.allowed, rules: d.rules, errors: d.errors } : { allowed: d.allowed, rules: d.rules, errors: d.errors, code: d.code });
+  const code = own(d, 'code');
+  return JSON.stringify(code === undefined ? { allowed: d.allowed, rules: d.rules, errors: d.errors } : { allowed: d.allowed, rules: d.rules, errors: d.errors, code });
 }
 
 /** A gap's cause as it is stored: bounded, and nothing Postgres `text` refuses. */
@@ -308,7 +314,11 @@ function wideView(v: unknown, maxHorizon: number | undefined): HistoryGap | unde
   return gapView(STORE_WIDE, int(m[1], 'gap time'), int(m[2], 'gap count'), m[3]!, maxHorizon);
 }
 /** Whether a gap still bears on a decision stamped `ts`: not once the key's clock is more than the horizon past it. */
-const open = (gap: HistoryGap | undefined, ts: number): gap is HistoryGap => gap !== undefined && !(gap.clearsAt !== undefined && ts >= gap.clearsAt);
+const open = (gap: HistoryGap | undefined, ts: number): gap is HistoryGap => {
+  if (gap === undefined) return false;
+  const clearsAt = own(gap, 'clearsAt');
+  return !(clearsAt !== undefined && ts >= clearsAt);
+};
 
 /** SHA-256 of a string, in hex: how the Postgres engine names what it decides with. */
 export function fingerprintOf(s: string): string {
@@ -455,11 +465,11 @@ export class PostgresStore implements AsyncHistoryStore {
     const state = { destroy: false };
     // Nothing to do with the error here: the next statement on a dead connection fails, and that is handled.
     const onError = (): void => { state.destroy = true; };
-    client.on?.('error', onError);
+    member(client, 'on')?.call(client, 'error', onError);
     try { return await use(client, state); } finally {
       // Giving the connection back is housekeeping. If it throws, what `use` did is still what happened: a
       // commit that was confirmed stays confirmed, and an error from `use` is not replaced by this one.
-      try { client.removeListener?.('error', onError); } catch { /* the pool's business */ }
+      try { member(client, 'removeListener')?.call(client, 'error', onError); } catch { /* the pool's business */ }
       try { client.release(state.destroy); } catch { /* the pool's business */ }
     }
   }
@@ -487,7 +497,8 @@ export class PostgresStore implements AsyncHistoryStore {
         committing = true;
         const done = await client.query('COMMIT');
         // COMMIT of a transaction the server had already aborted "succeeds" with the tag ROLLBACK.
-        if (done.command !== undefined && done.command !== 'COMMIT') throw new DogwoodError(`COMMIT answered ${done.command}`);
+        const tag = own(done, 'command');
+        if (tag !== undefined && tag !== 'COMMIT') throw new DogwoodError(`COMMIT answered ${tag}`);
         return result;
       } catch (e) {
         if (committing) {
@@ -622,7 +633,7 @@ export class PostgresStore implements AsyncHistoryStore {
     const idem = idempotencyKey === undefined ? null : checkedIdempotencyKey(idempotencyKey);
     const policy = given === undefined ? null : checkedPolicy(given);
     const maxReplayAge = own(request, 'maxReplayAgeSeconds') ?? DEFAULT_MAX_REPLAY_AGE_SECONDS;
-    if (typeof maxReplayAge !== 'number' || Number.isNaN(maxReplayAge) || maxReplayAge < 0) throw new DogwoodError('maxReplayAgeSeconds must be a non-negative number');
+    if (typeof maxReplayAge !== 'number' || !Number.isFinite(maxReplayAge) || !(maxReplayAge > 0)) throw new DogwoodError('maxReplayAgeSeconds must be a positive, finite number of seconds');
     const maxEventBytes = own(retention, 'maxEventBytes') ?? DEFAULT_MAX_EVENT_BYTES;
     const maxWindowBytes = own(retention, 'maxWindowBytes') ?? DEFAULT_MAX_WINDOW_BYTES;
     if (this.closed) throw new DogwoodError(`history store ${this.id} is closed`);

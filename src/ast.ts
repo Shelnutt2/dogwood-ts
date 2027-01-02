@@ -12,8 +12,8 @@ export type Expr =
   | { t: 'attr'; e: Expr; name: string }
   | { t: 'has'; e: Expr; path: string[] }
   /** `pattern` and `stars` (offsets of literal `\\*`) are the source pattern, kept for the type checker. */
-  | { t: 'like'; e: Expr; matches: (s: string, budget?: Budget) => boolean; pattern?: string; stars?: number[] }
-  | { t: 'is'; e: Expr; type: string; in?: Expr }
+  | { t: 'like'; e: Expr; matches: (s: string, budget?: Budget) => boolean; pattern: string; stars: number[] }
+  | { t: 'is'; e: Expr; type: string; in: Expr | undefined }
   | { t: 'if'; c: Expr; a: Expr; b: Expr }
   | { t: 'set'; items: Expr[] }
   | { t: 'record'; fields: [string, Expr][] }
@@ -41,7 +41,9 @@ export interface ProviderCall {
 }
 
 export type Window = { seconds: number } | { param: string };
-export type Binder = { name: string; sigil?: '?' | '$'; type: string };
+/** A `?x` or `$x` sigil, or none. Always present (as `undefined` when there is none): no optional member is left for a prototype to answer. */
+export type Sigil = '?' | '$' | undefined;
+export type Binder = { name: string; sigil: Sigil; type: string };
 
 export type Term =
   | { t: 'lit'; v: Value }
@@ -53,7 +55,7 @@ export type Term =
   | { t: 'array'; items: Term[] }
   | { t: 'arith'; op: '+' | '-' | '*'; l: Term; r: Term }
   | { t: 'count'; for: Binder[]; body: Cond }
-  | { t: 'sum'; v: { name: string; sigil?: '?' | '$' }; for: Binder[]; body: Cond }
+  | { t: 'sum'; v: { name: string; sigil: Sigil }; for: Binder[]; body: Cond }
   | { t: 'aggcall'; name: string; args: MacroArg[] };
 
 export type NamedArg = { path: string[]; value: Term };
@@ -66,20 +68,22 @@ export type Cond =
   | { c: 'pred'; ns: string; action: string; kind: string; args: NamedArg[] }
   | { c: 'cmp'; op: '==' | '!=' | '<' | '<=' | '>' | '>='; l: Term; r: Term }
   | { c: 'exists'; v: Binder; body: Cond }
-  | { c: 'tp'; v: { name: string; sigil?: '?' | '$' } }
+  | { c: 'tp'; v: { name: string; sigil: Sigil } }
   | { c: 'call'; name: string; args: MacroArg[] }
   | { c: 'sigil'; name: string }
   | { c: 'refine'; base: Cond; args: NamedArg[] };
 
-export type MacroArg = { window?: Window; cond?: Cond; term?: Term };
+/** Exactly one of the three is set; the others are present and `undefined`. */
+export type MacroArg = { window: Window | undefined; cond: Cond | undefined; term: Term | undefined };
 
 export type ActionScope =
   | { op: 'any' }
   | { op: '==' | 'in'; targets: { type: string; id: string }[] };
+/** Every member is always present (`undefined` where the scope does not constrain): a scope is never read through its prototype. */
 export type EntityScope = {
-  is?: string;
-  op?: '==' | 'in';
-  target?: { type: string; id: string };
+  is: string | undefined;
+  op: '==' | 'in' | undefined;
+  target: { type: string; id: string } | undefined;
 };
 
 export interface Policy {
@@ -90,5 +94,5 @@ export interface Policy {
   resource: EntityScope;
   conditions: { unless: boolean; expr: Expr }[];
 }
-export interface Macro { dialect: 'cedar' | 'temporal'; name: string; params: string[]; cond?: Cond; expr?: Expr }
+export interface Macro { dialect: 'cedar' | 'temporal'; name: string; params: string[]; cond: Cond | undefined; expr: Expr | undefined }
 export interface PolicyFile { macros: Macro[]; policies: Policy[] }

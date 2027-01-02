@@ -19,7 +19,7 @@ import { EngineLimitError, messageOf } from './errors.ts';
 import type { PlanReport } from './incremental.ts';
 import { KeyedQueue } from './keyed-queue.ts';
 import { DogwoodError } from './lexer.ts';
-import { own, ownCopy } from './own.ts';
+import { hasOwn, own, ownCopy } from './own.ts';
 import { CommitOutcomeUnknownError, DEFAULT_MAX_REPLAY_AGE_SECONDS, GapNotRecordedError, PostgresStore, fingerprintOf, storeDefinition, type MigrateOptions, type PendingGap, type PgPool, type PruneOptions, type PruneResult, type StoredEvent } from './postgres-store.ts';
 import { STORE_WIDE, type HistoryGap } from './store.ts';
 import type { Event } from './trace.ts';
@@ -92,7 +92,10 @@ export interface PostgresOptions {
   /**
    * How old a stored allow an idempotency-key replay may return, in seconds
    * on the database clock. Default 300. An older one is answered with a deny
-   * (`code: 'stale-replay'`).
+   * (`code: 'stale-replay'`). A positive, finite number: there is no way to
+   * replay an allow for ever. The age is not compared with `max_horizon`; a
+   * value above it replays an allow whose history has since been dropped,
+   * for as long as the event's own row is kept.
    */
   maxReplayAgeSeconds?: number;
   /**
@@ -196,6 +199,7 @@ export class PostgresEngine {
       return v;
     };
     this.maxReplayAgeSeconds = seconds(p.maxReplayAgeSeconds, DEFAULT_MAX_REPLAY_AGE_SECONDS, 'maxReplayAgeSeconds');
+    if (!(this.maxReplayAgeSeconds > 0) || !Number.isFinite(this.maxReplayAgeSeconds)) throw new DogwoodError('maxReplayAgeSeconds must be a positive, finite number of seconds');
     this.skewTolerance = seconds(p.clockSkewToleranceSeconds, 60, 'clockSkewToleranceSeconds');
     if (p.onClockSkew !== undefined && typeof p.onClockSkew !== 'function') throw new DogwoodError('onClockSkew must be a function');
     this.onClockSkew = p.onClockSkew;
@@ -209,7 +213,7 @@ export class PostgresEngine {
       ...plan,
       conditions: plan.conditions.map((c) => ({ ...c, mode: 'rescan' as const, reason: 'the window cache is off, so no index is kept', operators: [] })),
       indexes: [],
-      summary: { conditions: plan.conditions.length, indexed: 0, partial: 0, rescan: plan.conditions.length },
+      summary: { conditions: plan.conditions.length, indexed: 0, enumerating: 0, partial: 0, rescan: plan.conditions.length },
     };
     this.store = new PostgresStore({
       pool: p.pool, schema: p.schema, prefix: p.prefix, lockTimeoutMs: p.lockTimeoutMs, gapLockTimeoutMs: p.gapLockTimeoutMs, maxPendingGaps: p.maxPendingGaps,
@@ -238,7 +242,7 @@ export class PostgresEngine {
   /** The canonical partition key `ev` would be filed under. Throws if the event does not conform. */
   keyOf(ev: Event): string {
     const a = this.core.admit(ev, 0);
-    if ('refused' in a) throw new DogwoodError(a.refused.reason ?? 'event refused');
+    if (hasOwn(a, 'refused')) throw new DogwoodError(own(a.refused, 'reason') ?? 'event refused');
     return a.key;
   }
 
@@ -286,7 +290,7 @@ export class PostgresEngine {
     } catch (e) {
       return deny(messageOf(e));
     }
-    if ('refused' in a) return this.refused(ev, a.refused, a.gap);
+    if (hasOwn(a, 'refused')) return this.refused(ev, a.refused, own(a, 'gap'));
     const admitted = a;
     const gap = (cause: string): GapRequest | undefined => (admitted.decision ? undefined : { key: admitted.key, cause, at: undefined });
     try {
@@ -299,12 +303,13 @@ export class PostgresEngine {
         ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
       });
       const r = await (this.queue ? this.queue.run(admitted.key, work, this.maxWaitMs) : work());
-      if (!r.recorded) return await this.refused(ev, this.whilePending(admitted.key, admitted.reject(r.reason, r.nonconforming)), gap(r.reason));
-      const outcome: PostgresOutcome = { recorded: true, ts: r.ts, seq: r.seq, ...(r.decision ? { decision: r.decision } : {}), ...(r.replayed ? { replayed: true } : {}) };
-      if (r.clockAheadSeconds !== undefined) {
-        outcome.clockAheadSeconds = r.clockAheadSeconds;
-        if (r.clockAheadSeconds > this.skewTolerance && this.onClockSkew && r.ts !== undefined) {
-          try { this.onClockSkew({ key: admitted.key, aheadSeconds: r.clockAheadSeconds, ts: r.ts }); } catch { /* ignored */ }
+      if (!r.recorded) return await this.refused(ev, this.whilePending(admitted.key, admitted.reject(r.reason, own(r, 'nonconforming'))), gap(r.reason));
+      const ts = own(r, 'ts'), decision = own(r, 'decision'), ahead = own(r, 'clockAheadSeconds');
+      const outcome: PostgresOutcome = { recorded: true, ts, seq: own(r, 'seq'), ...(decision ? { decision } : {}), ...(own(r, 'replayed') ? { replayed: true } : {}) };
+      if (ahead !== undefined) {
+        outcome.clockAheadSeconds = ahead;
+        if (ahead > this.skewTolerance && this.onClockSkew && ts !== undefined) {
+          try { this.onClockSkew({ key: admitted.key, aheadSeconds: ahead, ts }); } catch { /* ignored */ }
         }
       }
       return outcome;
@@ -312,7 +317,8 @@ export class PostgresEngine {
       const reason = messageOf(e);
       const outcome: PostgresOutcome = admitted.reject(reason);
       if (e instanceof CommitOutcomeUnknownError) outcome.commitUnknown = true;
-      if (e instanceof EngineLimitError && outcome.decision) outcome.decision.code = e.code;
+      const denied = own(outcome, 'decision');
+      if (e instanceof EngineLimitError && denied) denied.code = e.code;
       return this.refused(ev, this.whilePending(admitted.key, outcome), gap(reason));
     }
   }
@@ -324,16 +330,17 @@ export class PostgresEngine {
    * gap before deciding, and is denied by the gap it wrote.)
    */
   private whilePending(key: string, outcome: PostgresOutcome): PostgresOutcome {
-    if (!outcome.decision || this.core.gapMode !== 'deny') return outcome;
+    if (!own(outcome, 'decision') || this.core.gapMode !== 'deny') return outcome;
     const p = this.store.pendingGap(key);
     if (!p) return outcome;
     const lost = p.count === 1 ? 'a history event was refused' : `${p.count} history events were refused, the latest`;
-    const what = p.storeWide === true
+    const wide = own(p, 'storeWide') === true;
+    const what = wide
       ? `the history store has a store-wide gap that is pending, which covers this partition key: ${lost} (${p.cause}) when this engine had no room to keep another key pending`
       : `the history of this partition key has a gap that is pending: ${lost} (${p.cause})`;
     outcome.decision = {
       allowed: false, rules: [], code: 'history-gap',
-      errors: [`${what}; the gap could not be recorded in the database yet (${p.error}), so this engine denies decisions on ${p.storeWide === true ? 'every key' : 'the key'} until it is, and this call could not record it either: ${outcome.reason ?? 'refused'}`],
+      errors: [`${what}; the gap could not be recorded in the database yet (${p.error}), so this engine denies decisions on ${wide ? 'every key' : 'the key'} until it is, and this call could not record it either: ${own(outcome, 'reason') ?? 'refused'}`],
     };
     return outcome;
   }
@@ -422,7 +429,7 @@ export class PostgresEngine {
    * periodically. Without a `max_horizon` it deletes nothing.
    */
   prune(options?: PruneOptions): Promise<PruneResult> {
-    return this.store.prune(this.core.retention.maxHorizon, options);
+    return this.store.prune(own(this.core.retention, 'maxHorizon'), options);
   }
 }
 

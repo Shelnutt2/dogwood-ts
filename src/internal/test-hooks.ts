@@ -12,7 +12,7 @@
  * lock, and nothing in the tarball can change that, by any import path.
  */
 
-import { ownCopy } from '../own.ts';
+import { ownCopy, type Own } from '../own.ts';
 
 /** What a hook sees of the connection: enough to run a statement on it. */
 export interface HookClient { query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }> }
@@ -31,14 +31,14 @@ export interface TestHooks {
 
 const HOOKS = new WeakMap<object, TestHooks>();
 /** No hooks: an object with no prototype, so that nothing inherited can pass for one. */
-const NONE: TestHooks = Object.freeze(Object.create(null) as TestHooks);
+const NONE = ownCopy<TestHooks>(undefined, ['now', 'hash', 'at', 'skipKeyLock']);
 
 /** TEST ONLY. The one way to make a store take a timestamp from the client. */
 export function unsafeSetTestHooks(store: object, hooks: TestHooks): void {
   HOOKS.set(store, hooks);
 }
 /** The hooks of one store, as they are now: own properties only, so that nothing inherited can pass for a hook. */
-export function testHooks(store: object): TestHooks {
+export function testHooks(store: object): Own<TestHooks> {
   const hooks = HOOKS.get(store);
   return hooks === undefined ? NONE : ownCopy(hooks, ['now', 'hash', 'at', 'skipKeyLock']);
 }

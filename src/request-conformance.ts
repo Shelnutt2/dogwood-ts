@@ -19,6 +19,7 @@
  * has the same information; see `valueKind`.
  */
 import type { Attr, Ty } from './cedar-schema.ts';
+import { own } from './own.ts';
 import { escapeDebug, joinPath } from './providers.ts';
 import type { Schema } from './schema.ts';
 import { asUnreadable, type UnreadableValue } from './snapshot.ts';
@@ -153,7 +154,7 @@ export function requestNonconformance(schema: Schema, ev: Event): string | null 
   const declared = schema.cedar.actions.get(uid({ type: ev.ns, id: ev.action }));
   if (!declared) return `the action schema declares no action \`${action}\``;
   for (const [root, admitted] of [['principal', declared.principals], ['resource', declared.resources]] as const) {
-    const e = ev[root];
+    const e = own(ev, root);
     if (!e) return `the request's ${root} is not an entity`;
     if (!admitted.includes(e.type)) return `\`${action}\` does not apply to a ${root} of type \`${e.type}\` (it applies to \`${admitted.join('`, `')}\`)`;
     if (!validEntity(schema, e)) return `the request's ${root} \`${uidText(e)}\` is not a valid entity of its type`;
@@ -172,7 +173,7 @@ export function requestNonconformance(schema: Schema, ev: Event): string | null 
  */
 export function unreadableEntityData(entities: ReadonlyMap<string, EntityData>): string | null {
   for (const [id, data] of entities) {
-    for (const [what, fields] of [['attribute', data.attrs], ['tag', data.tags]] as const) {
+    for (const [what, fields] of [['attribute', data.attrs], ['tag', own(data, 'tags')]] as const) {
       if (!fields) continue;
       for (const [name, v] of fields) {
         const u = unreadableIn(v);
@@ -198,7 +199,7 @@ export function entitiesNonconformance(schema: Schema, entities: ReadonlyMap<str
     state.set(start, 1);
     while (stack.length) {
       const top = stack.at(-1)!;
-      const next = entities.get(top[0])?.parents[top[1]++];
+      const next = entities.get(top[0])?.parents.at(top[1]++); // `at`: an index past the end is not looked up
       if (next === undefined) { state.set(top[0], 2); stack.pop(); continue; }
       const key = uid(next);
       if (state.get(key) === 1) return 'transitive closure computation/enforcement error';
@@ -277,9 +278,10 @@ function eachConforms(schema: Schema, entities: ReadonlyMap<string, EntityData>)
       // A parent must be of a type this entity type is declared `in`, directly or through other types.
       if (!memberOf(e.type, parent.type)) return false;
     }
-    if (data.tags?.size) {
+    const tags = own(data, 'tags');
+    if (tags?.size) {
       if (!type?.tags) return false;
-      for (const v of data.tags.values()) if (!typed(v, type.tags) || !validUids(v)) return false;
+      for (const v of tags.values()) if (!typed(v, type.tags) || !validUids(v)) return false;
     }
   }
   return true;
@@ -291,7 +293,7 @@ function eachConforms(schema: Schema, entities: ReadonlyMap<string, EntityData>)
  * reported first, as the reference orders the two.
  */
 export function nonconformingDecisionEvent(ev: Pick<Event, 'principal' | 'resource'>, why: string): string[] {
-  const scope = !ev.principal ? ['decision event has no principal in scope'] : !ev.resource ? ['decision event has no resource in scope'] : [];
+  const scope = !own(ev, 'principal') ? ['decision event has no principal in scope'] : !own(ev, 'resource') ? ['decision event has no resource in scope'] : [];
   return [...scope, `nonconforming decision event: ${why}`];
 }
 
@@ -300,8 +302,8 @@ export function nonconformingDecisionEvent(ev: Pick<Event, 'principal' | 'resour
  * null. In the reference's order and words.
  */
 export function failsClosed(schema: Schema, ev: Event): string | null {
-  if (!ev.principal) return 'decision event has no principal in scope';
-  if (!ev.resource) return 'decision event has no resource in scope';
+  if (!own(ev, 'principal')) return 'decision event has no principal in scope';
+  if (!own(ev, 'resource')) return 'decision event has no resource in scope';
   const request = requestNonconformance(schema, ev);
   if (request) return `nonconforming request: ${request}`;
   const unreadable = unreadableEntityData(ev.entities);

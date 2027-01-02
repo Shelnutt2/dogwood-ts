@@ -82,8 +82,13 @@ Nothing has been published to npm yet.
   fallback and as the oracle the incremental one is tested against; no verdict
   changes. `Options.incremental: false` turns it off.
 - `engine.plan()` and `PostgresEngine.plan()`: a machine-readable report of
-  how each temporal condition is evaluated (indexed, partly indexed or
-  rescanned, and why), the indexes kept per key, and how policies are filed.
+  how each temporal condition is evaluated (indexed, enumerating, partly
+  indexed or rescanned, and why), the indexes kept per key, and how policies
+  are filed. `enumerating` (and `summary.enumerating`, and the operator
+  access `enumerate`) is a count of distinct values or a sum over them: an
+  index drives it, and it reads every matching event of its window on every
+  decision. Such conditions were reported as `indexed` before; 189 of the
+  986 in the reference corpora are.
   The types `PlanReport`, `ConditionPlan`, `OperatorPlan` and `IndexSpec` are
   exported, and so are `HistoryIndex` and `HistoryIndexer`, which a custom
   `HistoryStore` sees in `RecordRequest.indexer` and returns in
@@ -106,9 +111,13 @@ Nothing has been published to npm yet.
   `onPolicyError: 'skip'` never skips it.
 - `test/incremental/`: a differential harness that decides every corpus trace
   and generated policy sets and traces incrementally and by rescanning, side
-  by side; a measurement script; and the debug switch
-  `DOGWOOD_ASSERT_INCREMENTAL=1`, under which every decision is reached both
-  ways and a difference is a deny.
+  by side; a measurement script; and assert mode, under which every decision
+  is reached both ways and a difference is a deny
+  (`node --import ./test/assert-incremental.ts ...`; a switch for this
+  repository's tests, absent from the package).
+- `ProviderOptions.version`: a string of the caller's that goes into the hash
+  an idempotent replay is bound to, for a change in a provider's code or data
+  (docs/providers.md, "Versions and replays").
 - `npm run pack:check` now also proves that no shipped file imports a package,
   that `dogwood-ts/postgres` loads and works without `pg` installed, that
   nothing but the two entry points can be imported, and that validation cannot
@@ -335,6 +344,61 @@ own behaviour (`onHistoryGap: 'report'`).
   ended by a bare carriage return was not read: a `forbid` there was dropped
   and the request it forbids was allowed. Found by the validator audit.
 
+Fixes for the budget and evaluator findings of the review's second pass.
+
+- **No read in the engine is answered by a prototype** (G-30). The engine
+  read its own objects through the prototype chain where a member was
+  optional: with `Object.prototype.target` set, a scope with no constraint
+  took it for one, and a request two `forbid`s deny was allowed; `indexAt`
+  and `sum` did the same to the incremental evaluator and the Postgres window
+  cache. Every object the engine builds now has every member of its type,
+  everything a caller hands in is read as an own property, and a name that
+  comes from a policy, a schema or a trace (`constructor`, `toString`) is
+  looked up as a name like any other. A static check of every property read
+  in `src/` and a test that sets every property name the source mentions on
+  `Object.prototype` and `Array.prototype` run in `npm test`.
+- **`in` and `like` cost what they are charged** (G-29). What an entity is a
+  descendant of is worked out once per decision, a step an edge, and every
+  `in` after that is a lookup; before, each policy walked the hierarchy again
+  for two steps, and 20,000 policies against a principal with 15,000 parents
+  ran for 35 seconds under the default budget. `like` is matched in one pass
+  over the text and charged a step for every 32 characters a search reads;
+  before, it took pattern times text turns at a step for 256. Also charged
+  now: putting the keys of nested sets in order, and a policy that ends in
+  an error (32 steps), and a row a predicate yields where rows are collected
+  (4 steps: a count of distinct values took a step for 1.5 microseconds, a
+  rescanned `count_within` over a day a step for 1.1). The worst decisions
+  measured under the default budget take about a quarter of a second, 0.42
+  for the slowest single one (`docs/incremental.md`, "Choosing the
+  default").
+  Verdicts change only for decisions that now run out of steps where they
+  ran long before: more than about 15,000 policies that each end in an error
+  on one request; `like` searches that read more than about 16 million
+  characters in one decision; an aggregate that is not read off the index
+  over more than about 100,000 matching events in its window; and, with
+  `incremental: false`, aggregates over long windows: a `sum_within` over a
+  day runs out at about 91,000 events on the key, a `count_within` over a
+  day at about 62,000, four typical rules together at about 66,000 (was
+  89,600).
+- **A limit ends the decision where it is met.** After a policy ran out of
+  steps (or met any other engine limit) every later policy was still
+  considered and failed the same way, which took time the budget did not
+  bound. `Decision.errors` now names the one policy that met the limit
+  rather than that policy and every one after it; the verdict (a deny,
+  `rules: []`, the limit's `code`) is the same.
+- **`maxReplayAgeSeconds` must be a positive, finite number** (G-39).
+  `Infinity` was accepted and made a stored allow replayable at any age; `0`
+  and negative numbers, which refused every replay, are now refused at
+  construction along with it.
+- **An idempotent replay is bound to the providers too** (G-39): the hash
+  stored with a decision covers the names of the providers implemented, the
+  `evaluation` mode and `providers.version`. A replay of an allow decided
+  under other providers is a deny with `code: 'stale-replay'`. An allow
+  recorded by an earlier development build replays as that deny once.
+- **The core reads no environment variable** (G-39). `DOGWOOD_ASSERT_INCREMENTAL`
+  was read when the engine was imported and made every decision run twice;
+  it does nothing now.
+
 ### Changed
 
 - `maxEventBytes` defaults to 4 MiB and `MemoryStore`'s `maxBytes` to
@@ -438,9 +502,21 @@ own behaviour (`onHistoryGap: 'report'`).
   of those is charged to one budget per decision, in both evaluators.
   Decisions that did more than 500,000 steps of work are denied where they
   were answered before; none in the reference corpora comes within a factor
-  of 3,000 of that. Without an index a decision takes a few steps per event
+  of 1,900 of that. Without an index a decision takes a few steps per event
   in its window: see `docs/incremental.md` before turning the index off on
   large keys.
+- **Role-based policy sets are inside the default budget** (G-39): 5,000
+  policies `permit (principal in Group::"...", ...)` and a principal in 100
+  groups were denied with `step-budget`; they take 10,100 steps of the
+  500,000 now, and 10,000 policies with 1,000 groups take 21,000.
+- **The budget error reads `evaluation step budget exceeded`** (was
+  `temporal evaluation budget exceeded`, also for decisions with no temporal
+  condition). `Decision.code` is `'step-budget'` as before; branch on that.
+- With `monotonicTime: false`, `previous` and `since` over a pinned history
+  whose own timestamps go backwards are read by position, where the
+  reference's `replay` reads them by time (G-33). Not changed; recorded from
+  the reference in 180 cases, 40 of which differ, and listed in the README's
+  deliberate differences. Nothing differs under the default options.
 - Set `==`, `containsAll` and `containsAny` take time linear in the sizes of
   the sets (they were quadratic). Results are unchanged.
 - A window whose timestamps are in order is bounded by binary search and a

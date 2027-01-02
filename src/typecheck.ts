@@ -21,6 +21,7 @@ import type { ActionScope, EntityScope, Expr, Policy } from './ast.ts';
 import { BOOL, LONG, STRING, actionUid, isActionType, showType, type ActionInfo, type Attr, type CedarSchema, type ExtName, type Ty, type WrittenSchema } from './cedar-schema.ts';
 import { EngineLimitError } from './errors.ts';
 import { DogwoodError } from './lexer.ts';
+import { own } from './own.ts';
 import { extension } from './values.ts';
 
 export interface TypecheckOptions {
@@ -62,7 +63,7 @@ type Core = { id: number } & (
   | { k: 'not' | 'neg' | 'isEmpty'; e: Core }
   | { k: 'bin'; op: BinOp; l: Core; r: Core }
   /** `bad`: why the argument of an extension constructor is not a valid literal. */
-  | { k: 'ext'; fn: string; args: Core[]; bad?: string }
+  | { k: 'ext'; fn: string; args: Core[]; bad: string | undefined }
   | { k: 'attr'; e: Core; name: string }
   | { k: 'has'; e: Core; attrs: string[] }
   | { k: 'like'; e: Core }
@@ -75,12 +76,13 @@ type Core = { id: number } & (
    * which is how Cedar's messages name it. `hoisted` says which of the
    * reference's two passes adds that attribute to the schema.
    */
-  | { k: 'leaf'; ty: Ty; path: string[]; hoisted?: 'temporal' | 'provider' }
+  | { k: 'leaf'; ty: Ty; path: string[]; hoisted: 'temporal' | 'provider' | undefined }
 );
 
 const ext = (name: ExtName): Ty => ({ k: 'ext', name });
 const IP = ext('ipaddr'), DECIMAL = ext('decimal'), DATETIME = ext('datetime'), DURATION = ext('duration');
 /** `variadic`: Cedar's type checker accepts further arguments of the last type. */
+/** A table entry: `ctor` and `variadic` are written only where set, and read with `own`. */
 interface ExtFn { args: Ty[]; ret: Ty; ctor?: string; variadic?: boolean }
 const EXT_FNS: Record<string, ExtFn> = {
   decimal: { args: [STRING], ret: DECIMAL, ctor: 'a decimal value' },
@@ -162,9 +164,10 @@ class Lowering {
         if (v.k === 'entity') return this.entity(v);
         if (v.k === 'set' || v.k === 'record') throw new DogwoodError('a set or record value is not a literal');
         // A folded extension constructor: in Cedar, a call with a literal argument.
-        const fn = e.ext?.[0] ?? (v.k === 'ip' ? 'ip' : v.k);
-        const arg = this.lit(e.ext?.[1] ?? JSON.stringify(v, (_k, x: unknown) => (typeof x === 'bigint' ? String(x) : x)));
-        return { k: 'ext', fn, args: [arg], id: this.intern(`X${fn}:${arg.id}`) };
+        const written = own(e, 'ext');
+        const fn = written?.[0] ?? (v.k === 'ip' ? 'ip' : v.k);
+        const arg = this.lit(written?.[1] ?? JSON.stringify(v, (_k, x: unknown) => (typeof x === 'bigint' ? String(x) : x)));
+        return { k: 'ext', fn, args: [arg], bad: undefined, id: this.intern(`X${fn}:${arg.id}`) };
       }
       case 'var':
         if (e.name === 'context') this.wholeContext = true;
@@ -209,12 +212,12 @@ class Lowering {
       }
       case 'method': {
         const core = Object.hasOwn(CORE_METHODS, e.name);
-        const f = Object.hasOwn(EXT_FNS, e.name) ? EXT_FNS[e.name]! : undefined;
-        if (core || (f && !f.ctor)) {
+        const f = own(EXT_FNS, e.name);
+        if (core || (f && !own(f, 'ctor'))) {
           const args = [go(e.e), ...e.args.map(go)];
           // The reference's parser fixes the arity of every built-in method. Cedar's parser does so
           // only for its own operators; an extension function's arity is left to its type checker.
-          const arity = core ? CORE_METHODS[e.name]! : f!.args.length - 1;
+          const arity = core ? own(CORE_METHODS, e.name)! : f!.args.length - 1;
           if (e.args.length !== arity) {
             const wrong = `\`${e.name}\` takes ${arity ? 'exactly one argument' : 'no arguments'}, got ${e.args.length}`;
             if (core) throw new DogwoodError(wrong);
@@ -222,7 +225,7 @@ class Lowering {
           }
           if (e.name === 'isEmpty') return { k: 'isEmpty', e: args[0]!, id: this.intern(`Y${args[0]!.id}`) };
           if (core) return this.bin(e.name as BinOp, args[0]!, args[1]!);
-          return { k: 'ext', fn: e.name, args, id: this.intern(`X${e.name}:${args.map((a) => a.id).join(',')}`) };
+          return { k: 'ext', fn: e.name, args, bad: undefined, id: this.intern(`X${e.name}:${args.map((a) => a.id).join(',')}`) };
         }
         if (f) throw new DogwoodError(`\`${e.name}\` is a function, not a method`);
         return this.leaf(e, `unknown method \`${e.name}\``, [`${this.rule}_leaf_${this.leaves}`]);
@@ -230,12 +233,12 @@ class Lowering {
       case 'ext': {
         const args = e.args.map(go);
         if (e.args.length !== 1) this.syntax.push(`\`${e.name}\` takes exactly one argument, got ${e.args.length}`);
-        const node: Core = { k: 'ext', fn: e.name, args, id: this.intern(`X${e.name}:${args.map((a) => a.id).join(',')}`) };
+        const node: Extract<Core, { k: 'ext' }> = { k: 'ext', fn: e.name, args, bad: undefined, id: this.intern(`X${e.name}:${args.map((a) => a.id).join(',')}`) };
         const only = e.args.length === 1 ? e.args[0]! : undefined;
         if (only?.t === 'lit' && typeof only.v === 'string') {
           try { extension(e.name, only.v); } catch (err) {
             if (!(err instanceof DogwoodError)) throw err;
-            node.bad = `failed to parse as ${EXT_FNS[e.name]?.ctor ?? e.name}: \`"${rustEscape(only.v)}"\``;
+            node.bad = `failed to parse as ${own(own(EXT_FNS, e.name), 'ctor') ?? e.name}: \`"${rustEscape(only.v)}"\``;
           }
         }
         return node;
@@ -257,9 +260,9 @@ class Lowering {
     }
   }
   private leaf(e: Expr, otherwise: string, path: string[], hoisted?: 'provider'): Core {
-    const ty = this.options.leafType?.(e);
+    const ty = own(this.options, 'leafType')?.(e);
     if (!ty) throw new DogwoodError(otherwise);
-    return { k: 'leaf', ty, path, ...(hoisted ? { hoisted } : {}), id: this.intern(`T${this.leaves++}`) };
+    return { k: 'leaf', ty, path, hoisted, id: this.intern(`T${this.leaves++}`) };
   }
 }
 
@@ -273,7 +276,7 @@ export function isHoistedName(name: string): boolean {
 // ---------------------------------------------------------------- types
 
 const TRUE: Ty = { k: 'bool', v: true }, FALSE: Ty = { k: 'bool', v: false };
-const ANY_ENTITY: Ty = { k: 'anyEntity' }, ANY_SET: Ty = { k: 'set' };
+const ANY_ENTITY: Ty = { k: 'anyEntity' }, ANY_SET: Ty = { k: 'set', of: undefined };
 const ANY_RECORD: Ty = { k: 'record', attrs: new Map(), open: true };
 const SET_OF_ENTITIES: Ty = { k: 'set', of: ANY_ENTITY };
 const isTrue = (t: Ty | null): boolean => t?.k === 'bool' && t.v === true;
@@ -408,7 +411,7 @@ const incompatible = (types: Ty[]): string => {
 function rustEscape(s: string, singleQuote = false): string {
   let out = '';
   for (const c of s) {
-    const simple = ({ '\0': '\\0', '\t': '\\t', '\r': '\\r', '\n': '\\n', '\\': '\\\\', '"': '\\"' } as Record<string, string>)[c];
+    const simple = own({ '\0': '\\0', '\t': '\\t', '\r': '\\r', '\n': '\\n', '\\': '\\\\', '"': '\\"' } as Record<string, string>, c);
     if (simple) out += simple;
     else if (c === "'" && singleQuote) out += "\\'";
     else out += c !== ' ' && /[\p{C}\p{Z}]/u.test(c) ? `\\u{${c.codePointAt(0)!.toString(16)}}` : c;
@@ -707,19 +710,20 @@ class EnvChecker {
   }
 
   private extension(prior: Caps, e: Extract<Core, { k: 'ext' }>, d: number): Ans {
-    const f = Object.hasOwn(EXT_FNS, e.fn) ? EXT_FNS[e.fn]! : undefined;
+    const f = own(EXT_FNS, e.fn);
     if (!f) {
       this.err(`undefined extension function: ${e.fn}`);
       for (const a of e.args) this.check(prior, a, d);
       return failed(null);
     }
     let bad = false;
-    if (f.variadic ? e.args.length < f.args.length : e.args.length !== f.args.length) {
+    const ctor = own(f, 'ctor');
+    if (own(f, 'variadic') ? e.args.length < f.args.length : e.args.length !== f.args.length) {
       this.err(`wrong number of arguments in extension function application. Expected ${f.args.length}, got ${e.args.length}`);
       bad = true;
     }
-    if (f.ctor && e.bad) { this.err(`error during extension function argument validation: ${e.bad}`); bad = true; }
-    if (f.ctor && !e.args.every((a) => a.k === 'lit')) { this.err('extension constructors may not be called with non-literal expressions'); bad = true; }
+    if (ctor && e.bad) { this.err(`error during extension function argument validation: ${e.bad}`); bad = true; }
+    if (ctor && !e.args.every((a) => a.k === 'lit')) { this.err('extension constructors may not be called with non-literal expressions'); bad = true; }
     if (bad) {
       for (const a of e.args) this.check(prior, a, d);
       return failed(f.ret);
@@ -966,7 +970,7 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
   const hasLeaves = policies.some((p) => p.conditions.some((c) => containsLeaf(c.expr)));
 
   // Every rule is lowered before the schema is looked at again, as in the reference.
-  const lowered = policies.map((p, index): { lower: Lowering; body?: Core; error?: string } => {
+  const lowered = policies.map((p, index): { lower: Lowering; body: Core | undefined; error: string | undefined } => {
     const lower = new Lowering(options, `policy_${index}`);
     try {
       // Clauses are conjoined as a balanced tree in clause order, as the reference lowers them.
@@ -976,10 +980,10 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
         for (let i = 0; i < level.length; i += 2) next.push(i + 1 < level.length ? lower.and(level[i]!, level[i + 1]!) : level[i]!);
         level = next;
       }
-      return { lower, body: level[0] ?? lower.lit(true) };
+      return { lower, body: level.at(0) ?? lower.lit(true), error: undefined };
     } catch (e) {
       if (!(e instanceof DogwoodError) || e instanceof EngineLimitError) throw e;
-      return { lower, error: e.message };
+      return { lower, body: undefined, error: e.message };
     }
   });
   // Where lowering succeeds, the reference next adds the leaves to the schema, and stops if a context already has one's name.
@@ -1053,9 +1057,9 @@ function containsLeaf(e: Expr): boolean {
     seen.add(x);
     // A loop, not an argument spread: a set literal may have a million elements.
     if (Array.isArray(x)) { for (const y of x) todo.push(y); continue; }
-    const t = (x as { t?: string }).t;
+    const t = own(x as { t?: string }, 't');
     if (t === 'temporal' || t === 'provider' || t === 'pcall') return true;
-    if ((x as { t?: string }).t !== undefined) for (const y of Object.values(x)) todo.push(y);
+    if (t !== undefined) for (const y of Object.values(x)) todo.push(y);
   }
   return false;
 }
