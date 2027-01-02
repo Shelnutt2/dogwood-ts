@@ -188,9 +188,13 @@ function fillToTheLimits(which: string): void {
   const engine = new Engine({ policies: which === 'indexed' ? INDEXED : PERMIT, schema: SCHEMA, store });
   const full = /the history store is full/;
   let sent = 0, recorded = 0, reason = '';
+  // The most heap the process had from the system while it filled (garbage included), looked at every 256 events and after every large one.
+  let peakTotal = 0;
+  const look = (): void => { const total = process.memoryUsage().heapTotal; if (total > peakTotal) peakTotal = total; };
   const send = (ev: Event): boolean => {
     const o = engine.process(ev);
     sent++;
+    if ((sent & 255) === 0 || which === 'records') look();
     if (o.recorded) { recorded++; return true; }
     reason = o.reason ?? '';
     return false;
@@ -212,11 +216,12 @@ function fillToTheLimits(which: string): void {
     for (let i = 0; !full.test(reason); i++) send(read(i, `principal-${i}`));
   } else if (which === 'gaps') {
     // Refused history events, a principal each: keys that hold a gap and nothing else, until there is no room for a key.
-    for (let i = 0; engine.gap('*') === null; i++) { engine.process(line(i, `principal-${i}`, 'Read', 'response', '{ doc: 7 }')); sent++; }
+    for (let i = 0; engine.gap('*') === null; i++) { engine.process(line(i, `principal-${i}`, 'Read', 'response', '{ doc: 7 }')); sent++; if ((sent & 255) === 0) look(); }
     reason = `the store-wide gap opened: ${engine.gap('*')!.cause}`;
   } else throw new Error(`no such shape: ${which}`);
+  look();
   const used = heap();
-  out({ shape: which, sent, recorded, keys: store.keysHeld, counted: store.byteSize, heapUsed: used, heapLimit: v8.getHeapStatistics().heap_size_limit, reason });
+  out({ shape: which, node: process.version, sent, recorded, keys: store.keysHeld, counted: store.byteSize, heapUsed: used, peakHeapTotal: peakTotal, heapLimit: v8.getHeapStatistics().heap_size_limit, reason });
   if (store.size !== recorded) throw new Error('the store lost count');
 }
 

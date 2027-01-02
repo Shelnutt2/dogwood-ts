@@ -27,10 +27,13 @@ const MiB = 1024 * 1024;
 /** The most the heap may hold over what is counted: 5%. (Measured: 0.02%.) */
 const UNDER = 1.05;
 /**
- * The most that may be counted over what the heap holds. (Measured: 2.00 for one event, 1.53 for a store, and 2.25
- * for an event decoded from its Postgres row, whose strings are flat where the boundary's copies are slices.)
+ * The most that may be counted over what the heap holds. This is not the safety property (`UNDER` is): it keeps the
+ * count from drifting into uselessness, and it depends on how a version of V8 lays objects out, so it is set wide of
+ * what was measured. Measured on Node 22.19, 24.24 and 26.15: 2.000, 2.001 and 2.000 for one event (text kept at one
+ * byte a character and counted at two); 2.247, 2.246 and 2.246 for an event decoded from its Postgres row, whose
+ * strings are flat where the boundary's copies are slices; 1.53, 1.57 and 1.67 for a store.
  */
-const OVER_EVENT = 2.1, OVER_STORE = 1.75, OVER_DECODED = 2.35;
+const OVER_EVENT = 2.25, OVER_STORE = 2.25, OVER_DECODED = 2.5;
 
 function measure(flags: string[], args: string[]): Promise<Record<string, unknown>[]> {
   return new Promise((done, failed) => {
@@ -101,13 +104,18 @@ test('G-28: a store filled to its default limits fits a 1 GiB heap, with room', 
   assert.deepEqual(rows.map((r) => r.shape), FILLS);
   const lines: string[] = [];
   for (const r of rows) {
-    const used = r.heapUsed as number, limit = r.heapLimit as number, counted = r.counted as number;
+    const used = r.heapUsed as number, peak = r.peakHeapTotal as number, limit = r.heapLimit as number, counted = r.counted as number;
     assert.match(r.reason as string, /the history store is full \(maxBytes: 536870912 bytes over all keys\)|the store-wide gap opened/, `${r.shape as string}: it filled`);
-    assert.ok(limit < 1200 * MiB, `the heap was limited to ${limit} bytes`);
+    // That the run was limited at all. Not the claim: `heap_size_limit` is the 1024 MiB of old space and whatever this version of
+    // V8 adds for its young generation (1072 MiB on Node 22.19, 1216 on 24.24, 1120 on 26.15).
+    assert.ok(limit >= 1024 * MiB && limit <= 1536 * MiB, `the heap was limited to ${limit} bytes`);
     assert.ok(counted <= DEFAULT_MAX_BYTES && counted > 0.98 * DEFAULT_MAX_BYTES, `${r.shape as string}: the store counts ${counted} bytes`);
     // The whole process, not the store alone: the engine, the test and Node are in it too.
     assert.ok(used <= 600 * MiB, `${r.shape as string}: ${(used / MiB).toFixed(0)} MiB of heap in use with the store full`);
-    lines.push(`${r.shape as string} ${(used / MiB).toFixed(0)} MiB`);
+    // The claim: it never had a gibibyte of heap, garbage and young generation included, while it filled. (That it did not run out
+    // is the child having ended with 0, which `measure` requires.)
+    assert.ok(peak >= used * 0.9 && peak < 1024 * MiB, `${r.shape as string}: the heap reached ${(peak / MiB).toFixed(0)} MiB while the store filled`);
+    lines.push(`${r.shape as string} ${(used / MiB).toFixed(0)} MiB in use, ${(peak / MiB).toFixed(0)} MiB at most`);
   }
-  console.log(`    heap in use with the default store full (512 MiB counted), under --max-old-space-size=1024: ${lines.join(', ')}`);
+  console.log(`    heap with the default store full (512 MiB counted), under --max-old-space-size=1024 (heap_size_limit ${((rows[0]!.heapLimit as number) / MiB).toFixed(0)} MiB on ${process.version}): ${lines.join(', ')}`);
 });

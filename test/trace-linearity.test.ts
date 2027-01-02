@@ -40,7 +40,13 @@ function measure(name: string, make: (n: number) => string, n: number): Measured
   const small = cpu(() => parseTrace(make(FIRST)), 1);
   assert.ok(small < FIRST_MS, `${name}: ${FIRST} characters took ${small.toFixed(0)} ms of processor time`);
   const a = make(n), b = make(4 * n);
-  const atN = cpu(() => parseTrace(a), 3), at4N = cpu(() => parseTrace(b), 3);
+  let atN = cpu(() => parseTrace(a), 3), at4N = cpu(() => parseTrace(b), 3);
+  // A ratio over the bound is measured again before it is believed: a busy machine does not survive the best of ten
+  // readings, and a quadratic reader does. (Measured on Node 22.19, 24.24 and 26.15: at most 6.8.)
+  if (at4N / Math.max(atN, FLOOR_MS) >= RATIO) {
+    atN = Math.min(atN, cpu(() => parseTrace(a), 7));
+    at4N = Math.min(at4N, cpu(() => parseTrace(b), 7));
+  }
   const ratio = at4N / Math.max(atN, FLOOR_MS);
   assert.ok(ratio < RATIO, `${name}: ${a.length} characters took ${atN.toFixed(1)} ms and ${b.length} took ${at4N.toFixed(1)} ms: a ratio of ${ratio.toFixed(1)}, which is not linear`);
   assert.ok(at4N < (b.length * MICROSECONDS_A_CHARACTER) / 1000, `${name}: ${b.length} characters took ${at4N.toFixed(0)} ms, more than ${MICROSECONDS_A_CHARACTER} microseconds a character`);

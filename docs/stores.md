@@ -399,27 +399,36 @@ of the overestimate: measured with `--expose-gc` over 27 shapes of event,
 counted bytes over heap bytes run from 1.00 (non-Latin text, numbers, empty
 records) to 2.00 (long ASCII text), and a small request of a few fields is
 counted at 1.4 times its heap. Over 19 shapes of store (many keys, indexes,
-gaps, eviction) a store's count runs from 1.00 to 1.53 times its heap. No
-shape is counted at less than it holds. `test/heap-accounting.test.ts` makes
-those measurements on every run and fails if any shape is counted at less
-than its heap (beyond 5% for the noise of measuring) or at more than 2.1
-times it.
+gaps, eviction) a store's count runs from 1.00 to 1.53 times its heap on
+Node 22.19 (to 1.57 on 24.24 and 1.67 on 26.15, whose V8 holds the same
+store in less). No shape is counted at less than it holds, on any of the
+three. `test/heap-accounting.test.ts` makes those measurements on every run
+and fails if any shape is counted at less than its heap (beyond 5% for the
+noise of measuring) or at more than 2.25 times it (2.5 for an event read
+back from Postgres, whose strings V8 holds more compactly than the
+boundary's copies).
 
-**What the defaults fit in.** A store filled to its default limits
-(`maxBytes` 512 MiB) was measured under `node --max-old-space-size=1024`,
-filled five ways until it refused: large records, small requests over 5,000
-keys, the same with an index per key, one event per key, and keys that hold
-only a gap. The heap in use at the end was between 348 and 544 MB, so the
-defaults fit a 1 GiB heap with room for the decision in progress (a window is
-read in place, not copied). They are sized for that, not for Node's default
-heap, which depends on the machine and can be smaller. To hold more, raise
-`maxBytes` and the heap together and keep `maxBytes` at half the heap or
-less: `node --max-old-space-size=4096` with
-`new MemoryStore({ maxBytes: 2 * 2 ** 30, maxEvents: 4_000_000 })`. The
-stored text of an event in Postgres is a different quantity and is not what
-any limit compares; for ASCII text it is about half the size, and it is never
-more than about three times it (a character that needs a `\uXXXX` escape is
-six bytes of stored text and two of size).
+**What the defaults fit in.** A store filled to its default limits (`maxBytes`
+512 MiB) was measured under `node --max-old-space-size=1024`, filled five ways
+until it refused: large records, small requests over 5,000 keys, the same with
+an index per key, one event per key, and keys that hold only a gap. The heap
+in use at the end was between 348 and 544 MB on Node 22.19 (331 to 519 MiB;
+336 to 524 on 24.24 and 335 to 523 on 26.15), and the most heap the process
+held at any moment while it filled, garbage and young generation included, was
+at most 574 MiB on 22.19, 647 on 24.24 and 600 on 26.15 over the runs made. So
+the defaults fit a 1 GiB heap with room for the decision in progress (a window
+is read in place, not copied). The test asserts those two figures (600 MiB in
+use, and under 1 GiB held), not `heap_size_limit`, which under the same flag
+is 1,072 MiB on Node 22.19, 1,216 on 24.24 and 1,120 on 26.15. The defaults
+are sized for a 1 GiB heap, not for Node's default heap, which depends on the
+machine and can be smaller. To hold more, raise `maxBytes` and the heap
+together and keep `maxBytes` at half the heap or less: `node
+--max-old-space-size=4096` with `new MemoryStore({ maxBytes: 2 * 2 ** 30,
+maxEvents: 4_000_000 })`. The stored text of an event in Postgres is a
+different quantity and is not what any limit compares; for ASCII text it is
+about half the size, and it is never more than about three times it (a
+character that needs a `\uXXXX` escape is six bytes of stored text and two of
+size).
 
 `Engine.process` stays synchronous with this store, so in one process
 decisions and appends cannot interleave.
