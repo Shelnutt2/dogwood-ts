@@ -38,7 +38,7 @@ import type { Binder, Cond, EntityScope, Expr, Policy, Term } from './ast.ts';
 import type { ActionInfo, Attr, CedarSchema, Ty } from './cedar-schema.ts';
 import { DogwoodError } from './lexer.ts';
 import { joinPath } from './providers.ts';
-import type { EventSchema, FieldSpec, Schema, Type } from './schema.ts';
+import { namedFieldType, type EventSchema, type FieldSpec, type Schema, type Type } from './schema.ts';
 import { uid } from './values.ts';
 
 const fail = (m: string): never => { throw new DogwoodError(m); };
@@ -243,24 +243,15 @@ export function binderType(s: CedarSchema, type: string): C | null {
  *   then as written, else a type nothing is known of. Common types are not
  *   followed.
  *
- * This is the validator's view. What an event must look like at run time is
- * `eventType` (schema.ts).
+ * This is the validator's view. The run-time check (`leaves` in engine.ts)
+ * reads the type of a named field with the same function, `namedFieldType`.
  */
 export type FieldNode = { group: Map<string, FieldNode> } | { leaf: C };
 export function eventFields(s: CedarSchema, action: ActionInfo, specs: FieldSpec[]): Map<string, FieldNode> {
-  const home = action.type.split('::').slice(0, -1).join('::');
-  const entity = (name: string): C => {
-    const qualified = home ? `${home}::${name}` : name;
-    const found = [qualified, name].find((n) => s.entityTypes.has(n));
-    return found === undefined ? { k: 'any' } : { k: 'entity', names: [found] };
-  };
-  const named = (t: Type): C => {
-    switch (t.k) {
-      case 'prim': return prim(t.name);
-      case 'set': return { k: 'set', of: named(t.of) };
-      case 'ref': return t.name === 'Boolean' ? prim('Bool') : entity(t.name);
-      case 'record': return { k: 'any' };
-    }
+  // One reading of a named field's type, shared with the run-time check (engine.ts).
+  const named = (f: { type: Type; written?: string }): C => {
+    const t = namedFieldType(s, action.type, f);
+    return t.k === 'prim' ? prim(t.name) : t.k === 'entity' ? { k: 'entity', names: [t.name] } : { k: 'any' };
   };
   const spliced = (t: Ty): FieldNode => (t.k === 'record' ? { group: new Map([...t.attrs].map(([n, a]) => [n, spliced(a.ty)])) } : { leaf: fromTy(t) });
   const group = (fields: FieldSpec[]): Map<string, FieldNode> => {
@@ -274,8 +265,7 @@ export function eventFields(s: CedarSchema, action: ActionInfo, specs: FieldSpec
       } else if (f.type === 'principal' || f.type === 'resource') {
         out.set(f.name, { leaf: { k: 'entity', names: f.type === 'principal' ? action.principals : action.resources } });
       } else if ('fields' in f.type) out.set(f.name, { group: group(f.type.fields) });
-      // The reference reads the type's text: `__cedar::String` is none of the built-in names, so nothing is known of it (`parseEventSchema` keeps reading it as `String` for evaluation).
-      else out.set(f.name, { leaf: f.written?.startsWith('__cedar::') ? { k: 'any' } : named(f.type) });
+      else out.set(f.name, { leaf: named(f as { type: Type; written?: string }) });
     }
     return out;
   };

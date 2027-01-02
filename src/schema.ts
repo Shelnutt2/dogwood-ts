@@ -312,20 +312,32 @@ export function parseEventSchema(src: string): EventSchema {
   return { kinds, maxWindow, maxHorizon };
 }
 
-/** The record type of one event kind for one action. */
-export function eventType(s: Schema, action: ActionDecl, specs: FieldSpec[]): Type {
-  const attrs = new Map<string, { type: Type; optional: boolean }>();
-  const context = action.context && resolve(s, action.context);
-  for (const f of specs) {
-    if (f.f === 'spread') {
-      const name = f.of === 'inputs' ? 'input' : 'output';
-      const a = context?.k === 'record' ? context.attrs.get(name) : undefined;
-      if (a) attrs.set(name, { type: a.type, optional: false });
-    } else if (f.type === 'principal' || f.type === 'resource') {
-      attrs.set(f.name, { type: { k: 'ref', name: '*' + f.type, ns: '' }, optional: false });
-    } else if ('fields' in f.type) {
-      attrs.set(f.name, { type: eventType(s, action, f.type.fields), optional: false });
-    } else attrs.set(f.name, { type: f.type, optional: false });
-  }
-  return { k: 'record', attrs };
+/**
+ * The type of a field an event schema declares by name (`flag: Boolean`,
+ * `who: User`), for an event of an action of the type `actionType`
+ * (`App::Action`). This is the reference's `CType::from_text`
+ * (conformance.rs), which its validator and its run-time conformance check
+ * share, so both read it here:
+ *
+ * - `String`, `Long`, `Bool` or `Boolean`, `decimal`, `ipaddr`, `datetime`
+ *   and `duration`, spelled exactly so, are those types;
+ * - any other name is an entity type, looked up in the action's namespace
+ *   first and then as written;
+ * - a name that is neither (a common type, `__cedar::String`, a type nothing
+ *   declares) is a type nothing is known of. At run time every value is an
+ *   instance of it; the validator lets no argument but a wildcard stand there.
+ *
+ * Common types are not followed: the reference reads the text, not the schema.
+ */
+export type NamedFieldType = Extract<Type, { k: 'prim' }> | { k: 'entity'; name: string } | { k: 'any' };
+export function namedFieldType(cedar: CedarSchema, actionType: string, f: { type: Type; written?: string }): NamedFieldType {
+  // `parseEventSchema` reads `__cedar::String` as the primitive; the reference's table has only the bare names.
+  if (f.written?.startsWith('__cedar::')) return { k: 'any' };
+  const t = f.type;
+  if (t.k === 'prim') return t;
+  if (t.k !== 'ref') return { k: 'any' };
+  if (t.name === 'Boolean') return PRIMS['Bool'] as Extract<Type, { k: 'prim' }>;
+  const home = actionType.split('::').slice(0, -1).join('::');
+  const found = [home ? `${home}::${t.name}` : t.name, t.name].find((n) => cedar.entityTypes.has(n));
+  return found === undefined ? { k: 'any' } : { k: 'entity', name: found };
 }
