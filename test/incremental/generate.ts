@@ -404,6 +404,9 @@ export function config(seed: number, n: number): Config {
     ...(r.chance(0.15) ? { onPolicyError: 'skip' as const } : {}),
     ...(r.chance(0.15) ? { monotonicTime: false } : {}),
     ...(r.chance(0.06) ? { historyLimit: r.pick([10, 40, 120]) } : {}),
+    // Mostly the reference's behaviour, so that decisions after a refused history event are evaluated; the rest under the
+    // default, where such a key is denied (before any policy) until the gap clears with `max_horizon`.
+    ...(r.chance(0.75) ? { onHistoryGap: 'report' as const } : {}),
   };
   return { n, options, schema, length: r.weighted([[5, 30], [5, 80], [2, 160], [0.3, 500]] as const), budget, r, world: w };
 }
@@ -412,7 +415,7 @@ export interface GeneratedOptions { verbose?: boolean; only?: number }
 
 /** Run generated configurations until `decisions` have been compared. Returns the number of differences. */
 export function generated(seed: number, decisions: number, o: GeneratedOptions = {}): number {
-  const t = { configs: 0, validated: 0, unvalidated: 0, notLoaded: 0, events: 0, decisions: 0, allowed: 0, withErrors: 0, determined: 0, refused: 0, evicting: 0, incrementalOut: 0, rescanOut: 0, unverified: 0, unsorted: 0 };
+  const t = { configs: 0, validated: 0, unvalidated: 0, notLoaded: 0, events: 0, decisions: 0, allowed: 0, withErrors: 0, determined: 0, refused: 0, evicting: 0, incrementalOut: 0, rescanOut: 0, unverified: 0, unsorted: 0, gapDenying: 0, gapDenied: 0, gapsOpened: 0 };
   const plans = newPlanTally();
   const differ: string[] = [], notLoaded: string[] = [];
   const refusals = new Map<string, number>(), errors = new Map<string, number>();
@@ -455,6 +458,7 @@ export function generated(seed: number, decisions: number, o: GeneratedOptions =
         differ.push(`seed ${seed} config ${n} event ${i}: the incremental evaluator took ${took} steps, the rescan ${rescanTook}`);
         break;
       }
+      if (a.gap) t.gapsOpened++;
       if (!a.recorded) { t.refused++; bump(refusals, (a.reason ?? '').replace(/`[^`]*`|'[^']*'|"[^"]*"/g, '_').slice(0, 60)); }
       for (const e of a.decision?.errors ?? []) bump(errors, e.replace(/^policy \d+: /, '').replace(/`[^`]*`|'[^']*'|"[^"]*"/g, '_').slice(0, 60));
       const out = (d: typeof a) => Boolean(d.decision?.errors.some((e) => e.endsWith('temporal evaluation budget exceeded')));
@@ -465,6 +469,7 @@ export function generated(seed: number, decisions: number, o: GeneratedOptions =
         if (a.decision.allowed) t.allowed++;
         if (a.decision.errors.length) t.withErrors++;
         if (a.decision.rules.length) t.determined++;
+        if (a.decision.code === 'history-gap') t.gapDenied++;
       }
       const result = compare(a, b, x, skip);
       if (result === 'unverified') t.unverified++;
@@ -476,12 +481,14 @@ export function generated(seed: number, decisions: number, o: GeneratedOptions =
       if (o.verbose && a.decision) console.log(`  ${i} @${ev.ts} ${ev.principal?.id} ${ev.action}::${ev.kind} -> ${JSON.stringify(a.decision)}`);
     }
     if (c.options.monotonicTime === false) t.unsorted++;
+    if (c.options.onHistoryGap !== 'report') t.gapDenying++;
     if (/max_horizon/.test(c.options.eventSchema!)) t.evicting++;
   }
   const secs = ((performance.now() - started) / 1000).toFixed(1);
   console.log(`incremental against rescanning evaluation, generated (seed ${seed}): ${t.configs} policy sets (${t.validated} pass validation, ${t.unvalidated} loaded without it, ${t.notLoaded} did not parse), ${t.events} events, ${t.decisions} decisions compared in ${secs} s`);
   console.log(`    ${t.allowed} allowed, ${t.decisions - t.allowed} denied (${t.withErrors} with errors; ${t.determined - t.allowed} by a forbid); ${t.refused} events refused; ${t.evicting} sets with max_horizon eviction, ${t.unsorted} with timestamps going backwards`);
   console.log(`    out of steps: incremental ${t.incrementalOut}, rescan ${t.rescanOut}; ${t.unverified} unverified (the roomy rescan ran out too)`);
+  console.log(`    history gaps: ${t.gapDenying} sets under the default onHistoryGap: 'deny' (the rest under 'report'); ${t.gapsOpened} refused history events opened or added to a gap, ${t.gapDenied} decisions denied for one`);
   console.log(`    ${planLine(plans)}`);
   for (const [why, k] of [...plans.reasons].sort((x, y) => y[1] - x[1]).slice(0, 5)) console.log(`      ${k} x ${why}`.slice(0, 220));
   const top = (m: Map<string, number>) => [...m].sort((x, y) => y[1] - x[1]).slice(0, 6).map(([k, v]) => `${v} x ${k}`).join('; ');

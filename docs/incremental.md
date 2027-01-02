@@ -221,9 +221,27 @@ rules.
 Every decision has one budget (`Options.stepBudget`, default 500,000), shared
 by everything that decision does: both temporal evaluators, Cedar expression
 evaluation, and the decision rule. A decision that runs out is a deny whose
-error ends in `temporal evaluation budget exceeded`; the exception is a
-`BudgetExceeded` (exported; `code: 'budget-exceeded'`), so that running out of
-steps can be told from an error in a policy by class, never by message.
+error ends in `temporal evaluation budget exceeded` and whose `code` is
+`'step-budget'`. The exception is the engine's one class for a limit reached,
+`EngineLimitError` (`src/errors.ts`), with that code: running out of steps is
+told from an error in a policy by class, never by message, and it is never
+one of the errors `onPolicyError: 'skip'` may skip.
+
+The step budget is the one bound on the work of evaluating a decision. The
+other limits bound something else, and stay separate for that reason:
+
+- `hierarchy-budget` (1,000,000 edges in one walk of the entity hierarchy,
+  fixed) is a backstop inside the walk itself. During a decision every edge
+  is also a step, so under the default step budget the walk runs out of steps
+  first; the fixed limit is what stops a walk made with no budget (a caller
+  of `isIn` outside a decision) or under a `stepBudget` raised above it.
+- The bounds on one event (100,000 values, 16 Mi characters, 128 levels,
+  `maxEventBytes`), on one key (`historyLimit`, `maxWindowBytes`), on macro
+  expansion and on the `processAsync` queue bound the size of what is taken
+  in, before evaluation. Work that is proportional to those and is not
+  evaluation (copying an event, reading and decoding a key's window from
+  Postgres, building a key's index on first use) is bounded by them and is
+  not charged in steps.
 
 A step is a unit of work that takes a small, bounded time whatever the events
 hold. What is charged (`src/budget.ts`):
@@ -271,14 +289,52 @@ takes 144 steps rescanning and 100 incrementally
 (`test/incremental/equivalence.ts --corpora` prints both and fails if either
 comes within a factor of 10 of the default).
 
-The rescanning evaluator takes two to four steps per event in the window per
-loop. So **without an index, the default budget denies decisions over large
-windows**: four typical rules over a key with 100,000 live events take about
-860,000 steps. That applies to `incremental: false`, to a custom store that
-keeps no index, and to the Postgres store with `cache: false`. If you run that
-way on purpose over large keys, raise `stepBudget` deliberately, knowing that
-it is also the bound on how long a hostile history can keep a decision busy.
-With the index the same decision takes under 20 steps.
+The proposed target "budget exhausted: a deny within 50 ms" is **not met**:
+decisions built to exhaust the default budget were denied after 78 to 214 ms
+in the measurements below. The default stays at 500,000; lowering it would
+meet the target at the price of the windows in the next section.
+
+### How large a window the default budget allows
+
+Measured on one key filled to the default per-key limits (99,800 events; at
+these events' size that is also 94% of the default `maxWindowBytes`), one
+permit and the rule named, steps for one decision:
+
+| Rule | From the index | Rescanning |
+|---|---:|---:|
+| `formerly within` one predicate | 4 | 199,610 |
+| `count_within` | 4 | 107,809 |
+| `sum_within` | 4 | 349,349 |
+| `!P since within A` | 5 | 199,635 |
+| all four together | 14 | 557,072 (denied at 500,000) |
+| a `partial` plan: `formerly within` over five negated predicates, never satisfied | 848,436 (denied at 500,000) | 948,272 (denied at 500,000) |
+
+So:
+
+- **With an index a key at the default `historyLimit` is nowhere near the
+  budget**: 14 steps of 500,000 for the four rules together, whatever the
+  size of the key. There is no window size at which an indexed plan runs out.
+- **Rescanning costs about 1 step per event once per decision** (finding out
+  whether the window is in time order) **plus 0.1 to 2.5 per event per rule**
+  (`count_within` 0.08, `formerly` and `since` 1.0, `sum_within` 2.5). One
+  such rule fits the default budget at any size a key can have by default
+  (the costliest, `sum_within`, would run out at about 143,000 events, past
+  `historyLimit`). The four together (5.6 steps per event) run out at about
+  **89,600 events**, inside the default `historyLimit`.
+- **A loop the planner could not give a driver** (`partial` in the plan
+  report) walks its window in both evaluators and costs one step per event
+  plus one per condition node evaluated there. The example above (8.5 steps
+  per event) runs out at about **58,800 events**. How many steps a loop takes
+  per event depends on the condition inside it; `engine.plan()` says which
+  conditions have such a loop.
+
+The deny in each case is recorded and reads `policy N: temporal evaluation
+budget exceeded` with `code: 'step-budget'`. This applies to
+`incremental: false`, to a custom store that keeps no index, to the Postgres
+store with `cache: false`, and to `partial` and `rescan` conditions with any
+store. If you run that way on purpose over large keys, raise `stepBudget`
+deliberately, knowing that it is also the bound on how long a hostile history
+can keep a decision busy, or lower `historyLimit` to what the budget covers.
 
 ## The in-memory store
 
@@ -309,23 +365,56 @@ the keys it has decided on recently, the decoded window and its index
 database only when that copy is missing or out of date.
 
 ```ts
-new PostgresEngine(options, { pool, cache: { maxEvents: 50_000, maxKeys: 5_000 } }); // the defaults
+new PostgresEngine(options, { pool, cache: { maxEvents: 200_000, maxBytes: 128 * 1024 * 1024, maxKeys: 5_000 } }); // the defaults
 new PostgresEngine(options, { pool, cache: false });                                 // read the window every time
-engine.store.cacheStats(); // { keys, events, hits, stale, misses, evicted }
+engine.store.cacheStats(); // { keys, events, bytes, hits, stale, misses, evicted }
 await engine.invalidateCaches();
 ```
 
-The cache is bounded by events and by keys, least recently used first out.
-`maxEvents` is the total over all cached keys, and a key whose window alone is
-larger is not kept at all: every decision on it then reads the window and
-rescans it, under the step budget. Size `maxEvents` for the windows of the
-keys that are busy at the same time (a retained event costs about 1.6 kB of
-heap in the measurements below).
+The cache is bounded over all the keys it holds: by events (`maxEvents`), by
+the bytes of their stored form (`maxBytes`, counted as the store counts
+`maxWindowBytes`) and by keys (`maxKeys`). Over a bound, the keys used longest
+ago are dropped. **The key used last always stays, whatever its size**: no
+key is too large to cache, so there is no size at which a key stops being
+decided from an index. What bounds one key is what bounds it in the database,
+`historyLimit` and `maxWindowBytes`, and the defaults hold two keys at those
+limits. Memory is therefore bounded by the larger of the cache's bounds and
+one key at its limits (plus the windows of decisions in flight, which exist
+with or without the cache). In memory a cached event and its share of the
+index took about 1.6 kB of heap in the measurements below, against about
+BYTES_PER_EVENT bytes stored: size `maxEvents` and `maxBytes` for the keys that
+are busy at the same time with that ratio in mind.
+
+### What is cached, and what is read every time
+
+The cache holds a key's decoded events and the index over them. Nothing else.
+Everything a decision or a refusal depends on besides the events is read from
+the key's row by the statement that stamps the event, under the key's lock, in
+every call, whether the window comes from the cache or not:
+
+| What #11's hardening denies or refuses on | Where it comes from | Rides on `gen`? |
+|---|---|---|
+| An open gap on the key (`history-gap`), opened or acknowledged by any engine | `keys.gap_at`, `gap_count`, `gap_cause`, read by the stamp statement under the lock | No: read every call. `openGap` and `acknowledgeGap` do not change `gen`, and need not |
+| A gap clearing by itself at `clearsAt` | the key's clock from the same statement | No |
+| A stale replay (`stale-replay`): other policies, too old, a gap since | the stored event's row and the key's row, read by the replay statement under the lock; a replay returns before the cache is looked at | No: the cache is not involved |
+| The key is full (`historyLimit`, `maxWindowBytes`) | `keys.live` and `keys.bytes` from the stamp statement, checked before the cache is looked at | No |
+| The clock-skew signal (`clockAheadSeconds`, `onClockSkew`) | `keys.last_ts` and the database clock from the stamp statement | No |
+| Which events are in the window | the cached copy, if current | **Yes**: this is the one thing `gen` vouches for |
+
+A cached window is used only if it holds exactly the number of events and the
+number of bytes the key's counters say, so a cached window is within
+`historyLimit` and `maxWindowBytes` exactly when the counters are, and those
+were just checked. `test/postgres/cache.pgtest.ts` has a test for each row:
+a gap opened by engine B while engine A holds the window (A denies, from its
+cached window), acknowledged by B (A allows again), a stale replay with the
+window cached, a key filled by B (A is refused), and the clock signal on a
+cache hit.
 
 ### Why a cached window can be trusted
 
 It is not trusted; it is checked, inside the transaction, under the key's
-lock, against state that every writer maintains. Schema version 2 adds:
+lock, against state that every writer maintains. The store's schema has, for
+this:
 
 - `keys.gen`, a random UUID per key row, replaced by every committed write to
   that key: every recorded event, and every `prune()` that deletes events of
@@ -343,10 +432,10 @@ used only if, with the key lock held:
 - the key row is the same row,
 - the row's previous `gen` is the cached one,
 - the new sequence number is the cached one plus one,
-- as many events have just expired in the database as expire from the cached
-  window at the same cutoff, and
-- the number of live events the key row counts is the number the cached
-  window holds.
+- as many events, of as many bytes, have just expired in the database as
+  expire from the cached window at the same cutoff, and
+- the numbers of live events and of bytes the key row counts are the numbers
+  the cached window holds.
 
 Otherwise it is discarded, counted as `stale`, and the window is read from the
 database as it would be with no cache.
@@ -365,9 +454,11 @@ fails, is refused, or whose commit outcome is unknown puts nothing back, so
 the next decision on that key reads the database. An idempotent replay
 (`idempotencyKey` seen before) writes nothing and leaves the cache alone.
 
-Code older than schema version 2 refuses a version 2 store, and this code
-refuses a version 1 store until `migrate()` has run, so there is no writer
-that does not maintain `gen`.
+Every writer maintains `gen`: the columns are part of schema version 1, which
+is the only version there is (nothing has been released). A store created by
+a development build from before these columns must be recreated; this code
+fails closed on one (the first statement fails on the missing column, and the
+request is refused and denied).
 
 ### What it catches and what it does not
 
@@ -377,9 +468,9 @@ that does not maintain `gen`.
 | `prune()` from any process deletes events of the key | Yes: new `gen` |
 | The key's row is deleted and recreated, or the tables are truncated | Yes: another row id and `gen`, or no row |
 | The database is restored from a backup | Yes: a key written to since the backup has another `gen` in the restored database than in any cache |
-| Events are deleted by hand and `keys.live` is corrected to match | Yes: the count differs |
+| Events are deleted by hand and `keys.live` or `keys.bytes` is corrected to match | Yes: the count or the bytes differ |
 | `invalidateCaches()` from any engine | Yes: new epoch; every process discards every cached window at its next decision on each key |
-| **Event rows are edited or deleted by hand while the key row (`gen`, `last_seq`, `live`) is left as it was** | **No** |
+| **Event rows are edited or deleted by hand while the key row (`gen`, `last_seq`, `live`, `bytes`) is left as it was** | **No** |
 
 The last row is the hazard. Nothing in a decision's transaction reads the
 event rows when the cache is valid, which is the point of the cache, so an
@@ -428,17 +519,21 @@ several times as provider results arrive. The decision is a pure function of
 ## How it is tested
 
 - `node test/incremental/equivalence.ts --corpora`: every trace of every
-  reference corpus and documentation example, under four option variants,
-  decided by an incremental and a rescanning engine side by side; every
-  outcome compared (allowed, determining rules, errors, recorded or refused).
-  With `--postgres`, the same through two Postgres stores, cache on and off.
+  reference corpus and documentation example, under five option variants
+  (both `onHistoryGap` settings among them), decided by an incremental and a
+  rescanning engine side by side; every outcome compared (allowed,
+  determining rules, errors, the limit code, recorded or refused, the gap a
+  refusal left). With `--postgres`, the same through two Postgres stores,
+  cache on and off, under both `onHistoryGap` settings.
 - `node test/incremental/equivalence.ts --seed N --decisions M`: generated
   policy sets and traces (`test/incremental/generate.ts`, a seeded generator
   with no dependencies): window edges, equal timestamps, timestamps going
   backwards, `max_horizon` eviction, many keys, thresholds at exactly N,
   `historyLimit` refusals, errors inside conditions, tiny step budgets,
   `onPolicyError: 'skip'`, policy sets that only load without validation,
-  values that are not keyable, shadowed binders.
+  values that are not keyable, shadowed binders, and refused history events
+  under both `onHistoryGap` settings (a quarter of the sets under the
+  default, `'deny'`).
 - `test/incremental/incremental.test.ts` (under `npm test`): the plan report,
   bucket keys against `equals`, index maintenance, stores without an index,
   wrong indexes, engines sharing a store, decisions that wait for providers,
@@ -446,7 +541,10 @@ several times as provider results arrive. The decision is a pure function of
 - `test/budget.test.ts`: the budget accounting, and the three reproducers of
   the finding that the budget did not bound a decision's work.
 - `test/postgres/cache.pgtest.ts`: the window cache, including every row of
-  the table above.
+  the two tables above.
+- CI runs the corpus run and a fixed-seed generated run in the `test` job,
+  and in the `postgres` job the Postgres suite with the cache on and off and
+  the corpus run through Postgres.
 - The generator was checked by mutation: 22 deliberate faults in the
   evaluators, the index and the policy index. 21 are caught by the generated
   runs or the unit tests. The one that is not removes a run-time guard for a
@@ -579,9 +677,12 @@ time spent waiting for that thread, and throughput is the figure to read.
   and so do lookups by values that are not keyable. They are bounded by the
   step budget like everything else.
 - **Without an index the default step budget denies decisions over large
-  windows** (see [the step budget](#the-step-budget)). With the Postgres store
-  that includes a key whose window is larger than the cache's `maxEvents`
-  (default 50,000): raise `maxEvents` before keys grow past it.
+  windows** (see [how large a window the default budget
+  allows](#how-large-a-window-the-default-budget-allows) for the figures):
+  several typical rules rescanned together run out at about 90,000 events on
+  a key, and a `partial` loop can run out sooner. With the Postgres store
+  that is `cache: false`; with the cache on, no key is too large to be cached
+  and indexed.
 - **Out-of-band edits to event rows** are not noticed by a process that has
   the key cached (see above).
 - **The eviction check is cheap, not complete**: it notices an evicted event

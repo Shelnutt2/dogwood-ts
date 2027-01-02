@@ -80,13 +80,18 @@ Nothing has been published to npm yet.
   match the request's action, principal and resource. `Decision.rules` and
   errors are unchanged.
 - A window cache in the Postgres store (on by default, `cache: false` to turn
-  it off, bounded by `cache.maxEvents` and `cache.maxKeys`): each process
-  keeps the decoded windows and indexes of recently used keys and validates
-  them inside every transaction, under the key lock, against a per-key
-  generation and a store epoch that every writer maintains.
-  `store.cacheStats()` and `engine.invalidateCaches()`.
-- `BudgetExceeded` (exported; `code: 'budget-exceeded'`): the error class of a
-  decision that ran out of steps, distinct from an error in a policy.
+  it off): each process keeps the decoded events and indexes of recently used
+  keys and validates them inside every transaction, under the key lock,
+  against a per-key generation and a store epoch that every writer maintains.
+  It is bounded over all keys (`cache.maxEvents`, 200,000; `cache.maxBytes`,
+  128 MiB of stored events; `cache.maxKeys`, 5,000), least recently used
+  dropped first, and the key used last always stays: no key within
+  `historyLimit` and `maxWindowBytes` is too large to cache. It holds events
+  only; a key's gap, clock and limits are read from the database by every
+  call. `store.cacheStats()` and `engine.invalidateCaches()`.
+- A decision that ran out of steps is an `EngineLimitError` with the code
+  `'step-budget'`, like every other limit: `Decision.code` says so, and
+  `onPolicyError: 'skip'` never skips it.
 - `test/incremental/`: a differential harness that decides every corpus trace
   and generated policy sets and traces incrementally and by rescanning, side
   by side; a measurement script; and the debug switch
@@ -275,9 +280,10 @@ own behaviour (`onHistoryGap: 'report'`).
 - A window whose timestamps are in order is bounded by binary search and a
   loop over it stops at the window's edge, instead of visiting every event
   the key holds.
-- The Postgres store's schema version is 2 (`keys.gen`, `meta.epoch`). Run
-  `migrate()`; code at the older version refuses a migrated store and this
-  code refuses a store that has not been migrated.
+- Postgres schema version 1 gains `keys.gen` and `meta.epoch` (what a cached
+  window is checked against). As with the other columns added before any
+  release, there is no upgrade path: a store created by an earlier
+  development build must be recreated.
 - "timestamp went backwards" is now checked by the store, after the event's
   fields. An event with a backwards timestamp and another fault is refused for
   the other fault; it is refused either way.

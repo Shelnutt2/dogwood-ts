@@ -574,20 +574,21 @@ export class PostgresStore implements AsyncHistoryStore {
       // Stamp: the key's clock never runs backwards, and seq orders equal stamps. The same statement reads,
       // with the lock held, what the store is bound to and everything the key's row says (counters, clock,
       // gap): none of that is ever taken from the cache. It also gives the key's events a new generation
-      // and returns the one they had (`o` is the row as the statement found it), which is what a cached
-      // window is checked against, with the store's epoch as of now.
+      // and returns the one they had, which is what a cached window is checked against, with the store's
+      // epoch as of now. (The generation they had is read by a subquery: a statement does not see the row
+      // versions it writes itself, so the subquery finds the row as the statement found it.)
       const clock = this.clock(4);
-      const returning = (prev: string) => `RETURNING k.key_id::text AS key_id, k.last_ts::text AS last_ts, k.last_seq::text AS last_seq, k.live::text AS live, k.bytes::text AS bytes,
-        k.gap_at::text AS gap_at, k.gap_count::text AS gap_count, k.gap_cause AS gap_cause, ${clock.sql}::text AS clock, ${this.bound},
-        k.gen::text AS gen, ${prev} AS prev_gen, (SELECT epoch::text FROM ${this.t.meta}) AS epoch`;
+      const returning = (prev: string) => `RETURNING key_id::text AS key_id, last_ts::text AS last_ts, last_seq::text AS last_seq, live::text AS live, bytes::text AS bytes,
+        gap_at::text AS gap_at, gap_count::text AS gap_count, gap_cause, ${clock.sql}::text AS clock, ${this.bound},
+        gen::text AS gen, ${prev} AS prev_gen, (SELECT epoch::text FROM ${this.t.meta}) AS epoch`;
       let stamped = await client.query(
-        `UPDATE ${keys} k SET last_ts = GREATEST(k.last_ts, ${clock.sql}), last_seq = k.last_seq + 1, live = k.live + 1, bytes = k.bytes + $3::bigint, gen = gen_random_uuid()
-           FROM ${keys} o WHERE k.key_hash = $1::bigint AND k.key = $2::text AND o.key_id = k.key_id ${returning('o.gen::text')}`,
+        `UPDATE ${keys} k SET last_ts = GREATEST(last_ts, ${clock.sql}), last_seq = last_seq + 1, live = live + 1, bytes = bytes + $3::bigint, gen = gen_random_uuid()
+          WHERE key_hash = $1::bigint AND key = $2::text ${returning(`(SELECT o.gen::text FROM ${keys} o WHERE o.key_id = k.key_id)`)}`,
         [keyHash, key, String(size), ...clock.values],
       );
       if (stamped.rows.length === 0) {
         stamped = await client.query(
-          `INSERT INTO ${keys} AS k (key_hash, key, last_ts, last_seq, live, bytes) VALUES ($1::bigint, $2::text, ${clock.sql}, 1, 1, $3::bigint) ${returning('NULL::text')}`,
+          `INSERT INTO ${keys} (key_hash, key, last_ts, last_seq, live, bytes) VALUES ($1::bigint, $2::text, ${clock.sql}, 1, 1, $3::bigint) ${returning('NULL::text')}`,
           [keyHash, key, String(size), ...clock.values],
         );
       }

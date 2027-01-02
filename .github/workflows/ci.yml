@@ -96,6 +96,16 @@ jobs:
           DOGWOOD_REPO: ${{ runner.temp }}/dogwood
         run: npm run conformance
 
+      # The rescanning evaluator is the oracle for the incremental one: every
+      # decision is reached both ways and any difference fails the job.
+      - name: Incremental against rescanning evaluation, on every reference corpus
+        env:
+          DOGWOOD_REPO: ${{ runner.temp }}/dogwood
+        run: node test/incremental/equivalence.ts --corpora
+
+      - name: Incremental against rescanning evaluation, on generated policies and traces (fixed seed)
+        run: node test/incremental/equivalence.ts --seed 1 --decisions 50000
+
   floor:
     name: Compiled package on the oldest supported Node
     runs-on: ubuntu-24.04
@@ -228,6 +238,14 @@ jobs:
           export "$(scripts/pg-test-cluster.sh url)"
           npm run test:postgres
 
+      - name: Postgres store tests again, with the window cache off
+        env:
+          DOGWOOD_PG_CACHE: 'off'
+        run: |
+          set -euo pipefail
+          export "$(scripts/pg-test-cluster.sh url)"
+          npm run test:postgres
+
       - name: Fetch the Dogwood reference at the pinned commit (data only)
         env:
           DOGWOOD_DIR: ${{ runner.temp }}/dogwood
@@ -251,6 +269,14 @@ jobs:
           set -euo pipefail
           export "$(scripts/pg-test-cluster.sh url)"
           node test/postgres/conformance-pg.ts
+
+      - name: Every reference corpus through the Postgres store with the window cache and without it, against the rescanning evaluator
+        env:
+          DOGWOOD_REPO: ${{ runner.temp }}/dogwood
+        run: |
+          set -euo pipefail
+          export "$(scripts/pg-test-cluster.sh url)"
+          node test/incremental/equivalence.ts --corpora --postgres
 
       - name: Show the end of the server log
         if: failure()

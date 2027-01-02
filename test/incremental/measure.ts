@@ -11,7 +11,11 @@
  * start, which turns fsync off: the numbers are not those of a durable server).
  *
  * What the runs change from the defaults, and why:
- * - `historyLimit` is raised to hold the history being measured (the default is 100,000).
+ * - The limits on one key and on the in-memory store are raised to hold the
+ *   history being measured: `historyLimit` (default 100,000 events per key),
+ *   `maxWindowBytes` (default 64 MiB per key; about 100,000 of these events),
+ *   and `MemoryStore`'s `maxEvents` and `maxBytes` (1,000,000 events, 1 GiB).
+ *   The Postgres rows up to 10,000 events change nothing but `historyLimit`.
  * - The rescanning engine gets a step budget large enough to finish: under the
  *   default (500,000 steps) a rescan of a large window is denied, which is
  *   the point of the budget but not what this measures. The incremental
@@ -42,6 +46,8 @@ const SHAPES: [name: string, policy: string][] = [
   ['not revoked since granted (since)', `forbid (principal, action == ${A('Pay')}, resource) unless temporal { !${A('Revoke')}::request{ input.doc: context.input.doc } since within 24h ${A('Grant')}::request{ input.doc: context.input.doc } };`],
 ];
 const PERMIT = 'permit (principal, action, resource);';
+/** No bound on the in-memory store as a whole: what is measured is larger than its defaults allow. */
+const UNBOUNDED = { maxEvents: Infinity, maxBytes: Infinity };
 const typical = [PERMIT, ...SHAPES.map(([, p]) => p)].join('\n');
 const DOCS = 1000;
 /** History is spread evenly over a day, and a day is what is kept: each new event then pushes out about one old one. */
@@ -130,11 +136,11 @@ function machine(): void {
  * together and under each alone.
  */
 function memory(n: number): void {
-  console.log(`\nin memory, ${n.toLocaleString('en-US')} live events on the key, max_horizon 24h (historyLimit raised to ${(n + 200_000).toLocaleString('en-US')}; rescan with stepBudget ${ROOMY})`);
-  const historyLimit = n + 200_000;
+  console.log(`\nin memory, ${n.toLocaleString('en-US')} live events on the key, max_horizon 24h (historyLimit raised to ${(n + 200_000).toLocaleString('en-US')}, maxWindowBytes and the store's limits lifted; rescan with stepBudget ${ROOMY})`);
+  const limits = { historyLimit: n + 200_000, maxWindowBytes: Infinity };
   const base = heap();
-  const store = new MemoryStore();
-  const loader = new Engine({ schema, eventSchema, policies: PERMIT, store, historyLimit });
+  const store = new MemoryStore(UNBOUNDED);
+  const loader = new Engine({ schema, eventSchema, policies: PERMIT, store, ...limits });
   const r = rand(n);
   const t0 = performance.now();
   for (let i = 0; i < n; i++) loader.process(history(r, i, n));
@@ -165,7 +171,7 @@ function memory(n: number): void {
   for (const [name, policy] of rows) {
     const policies = policy === typical ? typical : `${PERMIT}\n${policy}`;
     const before = heap();
-    const indexed = new Engine({ schema, eventSchema, policies, store, historyLimit });
+    const indexed = new Engine({ schema, eventSchema, policies, store, ...limits });
     const t1 = performance.now();
     indexed.process(history(r, made++, n));
     const build = performance.now() - t1;
@@ -173,7 +179,7 @@ function memory(n: number): void {
     const count = 2000;
     const runs = Array.from({ length: RUNS }, () => payments(indexed, count));
     line(name, `indexed   ${show(runs)}  ${mix()}`);
-    const rescan = new Engine({ schema, eventSchema, policies, store, historyLimit, incremental: false, stepBudget: ROOMY });
+    const rescan = new Engine({ schema, eventSchema, policies, store, ...limits, incremental: false, stepBudget: ROOMY });
     // A rescan costs time in proportion to the key: sample fewer where each one is slow.
     const samples = Math.max(3, Math.min(500, Math.floor(200_000 / n)));
     line('', `rescan    ${show(Array.from({ length: n >= 100_000 ? 1 : RUNS }, () => payments(rescan, samples)))}  ${mix()}`);
@@ -227,11 +233,10 @@ function rules(): void {
 function keys(): void {
   const k = quick ? 20_000 : 200_000, each = 10;
   console.log(`\nmany keys: ${k.toLocaleString('en-US')} partition keys (one a principal), ${each} events each`);
-  const historyLimit = k * each + 200_000;
   const r = rand(k);
   for (const incremental of [true, false]) {
     const base = heap();
-    const engine = new Engine({ schema, policies: typical, historyLimit, incremental });
+    const engine = new Engine({ schema, policies: typical, store: new MemoryStore(UNBOUNDED), incremental });
     const t0 = performance.now();
     for (let i = 0; i < k * each; i++) engine.process(history(r, i, k * each, `u${i % k}`));
     const loaded = performance.now() - t0;
@@ -275,7 +280,7 @@ async function postgres(): Promise<void> {
   const { cleanup, newPool, newPrefix } = await import('../postgres/helpers.ts');
   try {
     const sizes = !wanted('postgres') ? [] : quick ? [100, 1000, 10_000] : [100, 1000, 10_000, 100_000];
-    if (sizes.length) console.log(`\nPostgres, one key (local test cluster, fsync off; historyLimit raised to 2,000,000; cache.maxEvents raised to 2,000,000 from 50,000, under which a larger key is not cached; no-cache engine with stepBudget ${ROOMY})`);
+    if (sizes.length) console.log(`\nPostgres, one key (local test cluster, fsync off; historyLimit raised to 2,000,000, which only the 100,000 row needs; the cache at its defaults; no-cache engine with stepBudget ${ROOMY})`);
     if (sizes.length) console.log('  timestamps are the database clock, so every event stays live: each measured decision adds one to the key. Cache on and off run on stores of their own.');
     const options: Options = { schema, policies: typical, historyLimit: 2_000_000 };
     type Pg = InstanceType<typeof PostgresEngine>;
@@ -299,7 +304,7 @@ async function postgres(): Promise<void> {
       for (const cache of [true, false]) {
         const pool = newPool(4), prefix = newPrefix();
         // Both stores are filled through a caching engine: it is the faster way in.
-        const filler = new PostgresEngine(options, { pool, prefix, cache: { maxEvents: 2_000_000 } });
+        const filler = new PostgresEngine(options, { pool, prefix });
         await filler.migrate();
         const t0 = performance.now();
         for (let i = 0; i < n; i++) await filler.process(history(r, i, n));
@@ -327,10 +332,10 @@ async function postgres(): Promise<void> {
     if (!wanted('writers')) return;
     const writers = 16, keyCount = 2000, perWriter = quick ? 400 : 2000, perKey = quick ? 10 : 50;
     console.log(`\nPostgres, ${writers} concurrent writers in one process over ${keyCount.toLocaleString('en-US')} keys (pool of ${writers}; ${perWriter} decisions each; ${perKey} events on a key at the start)`);
-    // The default cache holds 50,000 events: the full run's working set is larger, and is also run with a cache that holds it.
+    // The default cache holds 200,000 events over all keys: a working set larger than that is also run with a cache that holds it.
     const working = keyCount * perKey + writers * perWriter;
-    const variants: [string, false | undefined | { maxEvents: number }][] = [['cache on (default bounds)', undefined], ['cache off', false]];
-    if (working > 50_000) variants.splice(1, 0, ['cache on, maxEvents 1,000,000', { maxEvents: 1_000_000 }]);
+    const variants: [string, false | undefined | { maxEvents: number; maxBytes: number }][] = [['cache on (default bounds)', undefined], ['cache off', false]];
+    if (working > 200_000) variants.splice(1, 0, ['cache on, maxEvents 2,000,000', { maxEvents: 2_000_000, maxBytes: 2 ** 31 }]);
     for (const [name, cache] of variants) {
       const pool = newPool(writers), prefix = newPrefix();
       const engine = new PostgresEngine({ schema, policies: typical, historyLimit: 2_000_000 }, cache === undefined ? { pool, prefix } : { pool, prefix, cache });

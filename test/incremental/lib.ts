@@ -112,9 +112,12 @@ export function stepsOf<T>(most: Most, at: string, run: () => T): T {
   return out;
 }
 const outOfSteps = (d: Decision | undefined) => Boolean(d?.errors.some((e) => e.endsWith(BUDGET)));
+/** The gap a refusal left, as both outcomes must report it. */
+const gapOf = (o: Outcome) => JSON.stringify([o.gap, o.gapError].map((g) => (g ? Object.entries(g).sort(([x], [y]) => (x < y ? -1 : 1)) : null)));
 const same = (a: Outcome, b: Outcome) =>
-  a.recorded === b.recorded && a.reason === b.reason && (a.decision === undefined) === (b.decision === undefined)
-  && (!a.decision || !b.decision || (a.decision.allowed === b.decision.allowed && a.decision.rules.join() === b.decision.rules.join() && a.decision.errors.join('\n') === b.decision.errors.join('\n')));
+  a.recorded === b.recorded && a.reason === b.reason && gapOf(a) === gapOf(b) && (a.decision === undefined) === (b.decision === undefined)
+  && (!a.decision || !b.decision || (a.decision.allowed === b.decision.allowed && a.decision.rules.join() === b.decision.rules.join()
+    && a.decision.errors.join('\n') === b.decision.errors.join('\n') && a.decision.code === b.decision.code));
 
 export type Compared = 'same' | 'unverified' | { differ: string };
 /**
@@ -140,7 +143,7 @@ export function compare(incremental: Outcome, rescan: Outcome, roomy: Outcome, s
     return 'unverified';
   }
   if (!outOfSteps(rescan.decision)) return { differ: `the incremental evaluator ran out of steps and the rescan did not: ${show()}` };
-  if (incremental.recorded !== rescan.recorded || incremental.reason !== rescan.reason) return { differ: show() };
+  if (incremental.recorded !== rescan.recorded || incremental.reason !== rescan.reason || gapOf(incremental) !== gapOf(rescan) || incremental.decision!.code !== rescan.decision!.code) return { differ: show() };
   if (!skip && (incremental.decision!.allowed || rescan.decision!.allowed || incremental.decision!.rules.length || rescan.decision!.rules.length)) return { differ: show() };
   return 'same';
 }

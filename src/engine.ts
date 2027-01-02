@@ -67,7 +67,7 @@ export interface Options extends ValidateOptions {
   maxEventBytes?: number;
   /**
    * Most bytes of events kept for one partition key, which is also the most
-   * one decision reads. Default 33554432 (32 MiB). A key that would go over
+   * one decision reads. Default 67108864 (64 MiB). A key that would go over
    * it is full: its events are refused and its requests denied.
    */
   maxWindowBytes?: number;

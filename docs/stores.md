@@ -829,21 +829,17 @@ are how an engine knows whether the copy of a key's events it holds in memory
 is still what the database holds
 ([docs/incremental.md](incremental.md#the-postgres-window-cache)).
 
-Nothing has been released, so these columns are part of schema version 1.
-`migrate()` creates them; it does not alter a version 1 store created by an
-earlier development build (one without them fails on its first statement
-with the database's "column does not exist"). Start such a store again under
+Nothing has been released, so these columns (`gen` and `epoch` included) are
+part of schema version 1. `migrate()` creates them; it does not alter a
+version 1 store created by an earlier development build (one without them
+fails on its first statement with the database's "column does not exist",
+and the request is refused and denied). Start such a store again under
 another `prefix`.
 
 `migrate()` is idempotent and safe to run from several processes at once (it
-takes an advisory lock of its own). It is versioned: `schema_version` is 2
-(version 2 added `gen` and `epoch`; adding `gen` rewrites the keys table once,
-one row per key). A store with a higher version than the code knows is
-refused by `migrate` and by every transaction, and a store with a lower one is
-refused by every transaction until `migrate()` has run: every engine writing
-to a store maintains the same columns. Going from version 1 to 2 is therefore
-not a rolling upgrade: once `migrate()` has run, engines still on the old code
-refuse every event. `process` never migrates: on a store that has not been
+takes an advisory lock of its own). It is versioned: `schema_version` is 1; a
+store with a higher version than the code knows is refused, by `migrate` and
+by every transaction. `process` never migrates: on a store that has not been
 migrated every event is refused with the reason.
 
 **The fingerprint.** A stored history only means something together with the
@@ -1007,8 +1003,8 @@ call `process` again with the same event and the same
 
 - **A decision reads its key's whole window from the database when this
   process has no current copy of it**: the first decision on a key, the first
-  after another process wrote to the key, a key larger than the cache, or
-  always with `cache: false`. That read and the index build are linear in the
+  after another process wrote to the key, a key the cache has dropped to make
+  room for others, or always with `cache: false`. That read and the index build are linear in the
   key's live events. With a current copy the cost of a decision does not
   depend on the size of the key
   ([docs/incremental.md](incremental.md#measurements)). What the cache does
