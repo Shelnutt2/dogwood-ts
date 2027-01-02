@@ -27,8 +27,8 @@ type Cmp = Extract<Cond, { c: 'cmp' }>;
 
 const ORDERS = new Set(['<', '<=', '>', '>=']);
 const symmetric = (p: Pin): boolean => p.ref.root === 'context' || p.ref.path.length === 0;
-const same = (a: string[], b: string[]): boolean => a.length === b.length && a.every((s, i) => s === b[i]);
-const samePin = (a: Pin, b: Pin): boolean => a.ref.root === b.ref.root && same(a.path, b.path) && same(a.ref.path, b.ref.path);
+/** A text that two pins share exactly when they pin one path to one part of the request. */
+const pinKey = (p: Pin): string => JSON.stringify([p.ref.root, p.path, p.ref.path]);
 
 const bind = (names: { name: string; type: string }[], scope: Scope): Scope => {
   for (const b of names) scope = { name: b.name, timepoint: b.type === 'Timepoint', outer: scope };
@@ -84,7 +84,9 @@ export function leafCosts(leaves: Cond[], schema: Schema, events: EventSchema): 
   const decls = [...events.kinds.values()];
   const derived = schema.actions.size * decls.length;
   // `universal_pins`: the symmetric pins of the first derived event that every derived event has.
-  const universal = derived ? decls[0]!.pins.filter((p) => symmetric(p) && decls.every((d) => d.pins.some((q) => samePin(p, q)))).length : 0;
+  // Looked up, not compared pin by pin: a declaration may have as many pins as its text has room for.
+  const keys = derived ? decls.map((d) => new Set(d.pins.map(pinKey))) : [];
+  const universal = derived ? decls[0]!.pins.filter((p) => { const key = pinKey(p); return symmetric(p) && keys.every((d) => d.has(key)); }).length : 0;
   // `mu`: one predicate per derived event, each with the universal pins as its arguments, joined by `or`.
   const mu = derived * (1 + universal) + (derived - 1);
   /** `guard_mine`: a body that can hold at another key's event is conjoined with `mu`. */

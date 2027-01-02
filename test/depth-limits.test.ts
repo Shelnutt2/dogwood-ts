@@ -291,13 +291,17 @@ test('max_window and max_horizon must fit a safe integer of seconds', () => {
 });
 
 test('many pins on one event are handled in linear time', () => {
+  // As many as show it: at 4,000 pins a comparison of every pin with every other was still hidden by the work that is linear.
+  const PINS = 32_768;
   let es = 'decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), ';
-  for (let i = 0; i < 4000; i++) es += `pin p${i}: String = context.input.invoice, `;
+  for (let i = 0; i < PINS; i++) es += `pin p${i}: String = context.input.invoice, `;
   es += 'z: String }';
-  const start = performance.now();
-  load(cedar('true'), { eventSchema: es });
-  const ms = performance.now() - start;
-  assert.ok(ms < PROMPT_MS, `4000 pins took ${ms.toFixed(0)} ms (it was quadratic: about 7 seconds)`);
+  // A temporal rule: the pins are counted into its leaf.
+  const policies = 'permit (principal, action, resource) when temporal { formerly within 1h Ops::Action::"Pay"::request{ input.invoice: context.input.invoice } };';
+  const start = process.cpuUsage();
+  load(policies, { eventSchema: es });
+  const used = process.cpuUsage(start), ms = (used.user + used.system) / 1000;
+  assert.ok(ms < PROMPT_MS, `${PINS} pins took ${ms.toFixed(0)} ms`);
 });
 
 // ---------------------------------------------------------------- traces and values
