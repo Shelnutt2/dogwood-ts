@@ -146,6 +146,23 @@ Nothing has been published to npm yet.
 - `test/validator-gen/`: a seeded generator of valid and near-valid policy
   sets and its accept/reject differential against the reference validator;
   one run of 3,000 cases is recorded and compared on every `npm test`.
+- `test/differential/` and `npm run differential`: generated schemas, policy
+  sets and traces, and mutants of every reference corpus case, replayed
+  through the reference CLI and through this engine, with every verdict,
+  every determining policy and every refused event compared, under the
+  reference's behaviour and again under this engine's defaults. Disagreements
+  are minimized to a reproducer. The reference's answers for 1,000 generated
+  cases are recorded (`test/fixtures/differential-reference.json`) and
+  compared on every `npm test` and in CI. `docs/testing.md`.
+- `test/fuzz/` and `npm run fuzz`: a fuzzer for the policy, schema, event
+  schema and trace readers and everything downstream of them, looking for
+  crashes, hangs and super-linear time, with its findings kept as fixtures
+  that every `npm test` replays. `test/property/`: properties of the engine
+  checked on generated cases.
+- Nesting limits at the reference's numbers (`src/limits.ts`): 32 levels in
+  policy text, temporal blocks, expression trees (before and after macro
+  expansion) and event schemas, 64 in a Cedar schema. Input nested 100,000
+  deep of any kind is a `DogwoodError`.
 
 ### Security
 
@@ -226,8 +243,8 @@ own behaviour (`onHistoryGap: 'report'`).
 ### Changed
 
 - **A policy set loads exactly when the reference loads it**, on every case
-  of the validator audit but the 64 it lists (`by design`, or the nesting
-  limits still open). 157 of its rows changed. Sets that loaded and are now
+  of the validator audit but the 33 it lists (`by design`). 171 of its rows
+  changed. Sets that loaded and are now
   refused: macro definitions with a fault, called or not (reserved names,
   one name in both dialects, macro-in-macro, undeclared parameters); event
   schemas the reference's derivation refuses; trailing commas, unparenthesized
@@ -248,6 +265,37 @@ own behaviour (`onHistoryGap: 'report'`).
   as nonconforming, so its request was denied where the reference allows it;
   a field typed by a common type was refused, or checked against the common
   type, where the reference checks nothing.
+- **A policy set nested deeper than the reference allows is refused**, as
+  the reference refuses it: more than 32 brackets and `if`s open at once in
+  policy text, more than 32 brackets and operand keywords in a temporal
+  block, a condition, scope operand or macro body whose tree is deeper than
+  32 before or after macro expansion, more than 32 brackets open in an event
+  schema, more than 64 in a Cedar schema. These loaded before.
+- **A window no condition uses is not checked**, as in the reference: a
+  negative one (`def temporal unused() { formerly within -5s ... }`) or one
+  longer than 2^53 - 1 seconds, in the body of a macro that nothing calls or
+  in an argument the macro drops, loads. The parser refused both wherever
+  they were written. A window a condition uses is refused as before (a
+  negative one now with the reference's words), and so is an amount outside
+  64 bits anywhere. Found by the differential tests.
+- **An `input` or `output` that is not a record gives an event no field.**
+  `...inputs(A)` spreads a record; where an action declares `input: Long`,
+  the reference checks nothing an event logs under that name. Here such an
+  event was refused as nonconforming (`field input has the wrong type`,
+  `required field input is not logged`), so its request was denied and later
+  decisions did not see it, where the reference allows. Found by the
+  differential tests.
+- **A policy set is refused when following its schema's hierarchies takes
+  more than 1,000,000 steps** (`hierarchy-budget`). The members of an entity
+  type or action group are now found when a scope first names the group,
+  instead of for every group at load: a chain of 8,000 action groups took 31
+  seconds to load and now takes a tenth of a second.
+- `like` runs in time linear in the pattern and the input (it was their
+  product, bounded by the step budget), so a long pattern against a long
+  string is answered instead of denied for the budget. Type comparison and
+  the printing of a type in a diagnostic are bounded for schemas whose common
+  types fan out; a diagnostic prints at most 1,000 nodes of a type, then
+  `<truncated>`, as Cedar does.
 - **The trace reader reads what the reference reads** (G-09). `parseTrace`
   and `parseTraceLine` are a port of the reference's trace reader: of the 59
   spellings the review's probe holds, 29 were read differently before and 2 are now (timestamps
