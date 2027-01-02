@@ -386,7 +386,7 @@ function aggregateRules(sc: ProbeScenario, res: ScenarioResult, io: Reporter): v
   const label = (n: number) => n.toLocaleString('en-US');
   const table: Table = {
     title: 'Default evaluator: one plain permit and one aggregation rule, decision p50 ms by the number of events on the key (one a second, so a window holds at most its length in seconds)',
-    columns: ['aggregate', 'window', 'plan', ...sizes.map((n) => `${label(n)} events`), `p99 at ${label(sizes[sizes.length - 1]!)}`, 'largest / smallest p50', `last step (${label(sizes[sizes.length - 1]!)} / ${label(sizes[sizes.length - 2]!)})`],
+    columns: ['aggregate', 'window', 'plan', ...sizes.map((n) => `${label(n)} events`), `p99 at ${label(sizes[sizes.length - 1]!)}`, 'largest / smallest p50', `last step (${label(sizes[sizes.length - 1]!)} / ${label(sizes[sizes.length - 2]!)})`, 'denied with an error, of all decisions'],
     rows: [],
   };
   res.tables = [table];
@@ -395,7 +395,7 @@ function aggregateRules(sc: ProbeScenario, res: ScenarioResult, io: Reporter): v
   for (const rule of cases) {
     const text = rule.text === '' ? permit : `${rule.text}\n\n${permit}`;
     const p50: number[] = [];
-    let plan = '', last = 0;
+    let plan = '', last = 0, errors = 0, decisions = 0;
     for (const n of sizes) {
       io.phase(`aggregate rules: ${rule.kind} ${rule.window}, ${n} events`);
       const driver = buildEngine({ policies: text, schema: cedarSchema(spec), eventSchema: eventSchema(spec), ...UNLIMITED_PER_KEY });
@@ -406,12 +406,15 @@ function aggregateRules(sc: ProbeScenario, res: ScenarioResult, io: Reporter): v
         if (!out.recorded) throw new Error(`a history event was refused at ${i}: ${out.reason}`);
       }
       for (let d = 0; d < 50; d++) timed(driver, requestEvent(spec, 0, n, 1000 + d)); // warm-up
-      const ms = summarize(Array.from({ length: 300 }, (_, d) => timed(driver, requestEvent(spec, 0, n, d)).ms));
+      const runs = Array.from({ length: 300 }, (_, d) => timed(driver, requestEvent(spec, 0, n, d)));
+      const ms = summarize(runs.map((r) => r.ms));
+      errors += runs.filter((r) => r.error !== '').length;
+      decisions += runs.length;
       p50.push(ms.p50);
       last = ms.p99;
       if (rule.text !== '') res.metrics[`${rule.kind} ${rule.window}@${n}`] = round(ms.p50, 3);
     }
-    table.rows.push([`${rule.kind}${rule.note}`, rule.window, plan, ...p50.map((v) => round(v, 3)), round(last, 3), `${(Math.max(...p50) / Math.min(...p50)).toFixed(1)}x`, `${(p50[p50.length - 1]! / p50[p50.length - 2]!).toFixed(1)}x`]);
+    table.rows.push([`${rule.kind}${rule.note}`, rule.window, plan, ...p50.map((v) => round(v, 3)), round(last, 3), `${(Math.max(...p50) / Math.min(...p50)).toFixed(1)}x`, `${(p50[p50.length - 1]! / p50[p50.length - 2]!).toFixed(1)}x`, `${errors} of ${decisions}`]);
     io.partial(res);
   }
   res.notes.push('a window of 1m holds 60 events, of 1h 3,600 and of 1d 86,400 once the key is that long; before that it holds the whole key');
