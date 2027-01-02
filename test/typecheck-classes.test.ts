@@ -348,12 +348,12 @@ test('policies that differ in one part of the scope only do not take each other\
 
 test('the two passes that add leaves to contexts are two questions', () => {
   // The first rule has the provider values added to every action. The second reads one, which both `a` and `m` have, and then
-  // a temporal leaf, which only `a` does: `m` is in a group of the empty namespace, where the reference's walk does not find it.
-  const schema = `action g; namespace N { entity U; action a appliesTo { principal: [U], resource: [U], context: { ${IN} } }; action m in [Action::"g"] appliesTo { principal: [U], resource: [U], context: { ${IN} } }; }`;
-  const both = `permit (principal, action in [Action::"g", N::Action::"a"], resource) when { P::Plain(context.input.document).ok } when temporal { formerly within 1h N::Action::"a"::request{ input.document: "x" } };`;
+  // a temporal leaf, which only `a` does: `m` is in `x` through a group of the empty namespace, where the reference's walk does not find it.
+  const schema = `action g in [N::Action::"x"]; namespace N { entity U; action x; action a in ["x"] appliesTo { principal: [U], resource: [U], context: { ${IN} } }; action m in [Action::"g"] appliesTo { principal: [U], resource: [U], context: { ${IN} } }; }`;
+  const both = `permit (principal, action in N::Action::"x", resource) when { P::Plain(context.input.document).ok } when temporal { formerly within 1h N::Action::"a"::request{ input.document: "x" } };`;
   const { result } = bothWaysCase({ corpus: 'classes', name: 'passes', schema, policies: `${CALL('action')}\n${both}`, providersJson: PROVIDERS }, 'both passes');
   assert.equal(result.accepted, false);
-  assert.match(result.messages.join(' | '), /attribute `policy_1__temporal_1` in context for N::Action::"m" not found/);
+  assert.deepEqual(result.messages, ['for policy `policy_1`, attribute `policy_1__temporal_1` in context for N::Action::"m" not found']);
 });
 
 // ---------------------------------------------------------------- the divisions themselves
