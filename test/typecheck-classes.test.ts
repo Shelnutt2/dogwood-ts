@@ -13,8 +13,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Engine, EngineLimitError } from '../src/index.ts';
+import { parseCedarSchema } from '../src/cedar-schema.ts';
 import { MAX_HIERARCHY_STEPS } from '../src/errors.ts';
 import { unsafeSetTypecheckMode } from '../src/internal/typecheck-mode.ts';
+import { EnvSet, EnvSpace, Kept, type EntityLiteral } from '../src/typecheck-envs.ts';
 import { ours, type Case, type Verdict } from './reference-validator.ts';
 import { HAND_WRITTEN } from './validator-cases/index.ts';
 import { generate } from './validator-gen/gen.ts';
@@ -234,6 +236,124 @@ test('a provider leaf: actions are told apart by the `providers` their contexts 
   assert.equal(same.accepted, true, same.messages.join(' | '));
   assert.equal(other.accepted, false);
   assert.match(other.messages.join(' | '), /attribute `providers\.policy_0_p_0` in context for M::Action::"b" not found/);
+});
+
+// ---------------------------------------------------------------- the divisions themselves
+
+function random(seed: number): (n: number) => number {
+  let x = seed;
+  return (n) => { x = (Math.imul(x, 1103515245) + 12345) & 0x7fffffff; return (x >>> 8) % n; };
+}
+type Key = string | number | boolean;
+const asLists = (parts: Map<Key, EnvSet>): [Key, number[]][] => [...parts].map(([k, s]): [Key, number[]] => [k, [...s.members()]]).sort((a, b) => a[1][0]! - b[1][0]!);
+/** What a division is by definition: the members in order, each put with those that answer as it does. */
+function divided(members: readonly number[], answerOf: (x: number) => Key): [Key, number[]][] {
+  const out = new Map<Key, number[]>();
+  for (const x of members) { const k = answerOf(x); const list = out.get(k); if (list) list.push(x); else out.set(k, [x]); }
+  return [...out];
+}
+
+test('a set of environments is divided as asking each member one by one divides it', () => {
+  let divisions = 0, whole = 0;
+  for (let seed = 1; seed <= 60; seed++) {
+    const r = random(seed * 7919);
+    const n = 1 + r(60);
+    // Nothing kept, a store that fills on the way, and everything kept.
+    const kept = new Kept([0, 300, Infinity][seed % 3]!);
+    const all = EnvSet.of(Array.from({ length: n }, (_, i) => i), kept);
+    const tables = Array.from({ length: 4 }, () => { const k = 1 + r(4); return Array.from({ length: n }, () => r(k)); });
+    const ranges = Array.from({ length: 12 }, (): [number, number] => { const lo = r(n); return [lo, Math.min(n, lo + r(4))]; });
+    for (let walk = 0; walk < 40; walk++) {
+      let set = all, members: readonly number[] = Array.from({ length: n }, (_, i) => i);
+      for (let step = 0; step < 8; step++) {
+        const q = r(ranges.length + tables.length * 2);
+        let parts: Map<Key, EnvSet>, want: [Key, number[]][];
+        if (q < ranges.length) {
+          const [lo, hi] = ranges[q]!;
+          const at = set;
+          parts = set.splitInside(`r${q}`, () => { const inside: number[] = []; assert.equal(at.within(lo, hi, inside), inside.length); return inside; }, 'yes', 'no');
+          want = divided(members, (x) => (x >= lo && x < hi ? 'yes' : 'no'));
+        } else {
+          const t = (q - ranges.length) >> 1, pure = (q - ranges.length) % 2 === 0;
+          const mine = new Set(members);
+          // A question that is not pure is asked of the set's own members and of nothing else.
+          parts = set.split(`t${t}${pure}`, (x) => { assert.ok(pure || mine.has(x)); return tables[t]![x]!; }, pure);
+          want = divided(members, (x) => tables[t]![x]!);
+        }
+        const label = `seed ${seed}, walk ${walk}, step ${step}`;
+        for (const part of parts.values()) assert.equal(part.first, [...part.members()][0], label);
+        // Counting the members out changes how a set is held, so only half of the walks do it before going on.
+        if (walk % 2) assert.deepEqual(asLists(parts), want, label);
+        else assert.deepEqual([...parts].map(([k, s]) => [k, s.size]).sort(), want.map(([k, l]) => [k, l.length]).sort(), label);
+        divisions++;
+        if (parts.size === 1) { whole++; assert.equal([...parts.values()][0], set, `${label}: a set that gives one answer stays itself`); }
+        const next = want[r(want.length)]!;
+        set = parts.get(next[0])!;
+        members = next[1];
+        assert.equal(set.first, members[0], label);
+        assert.equal(set.size, members.length, label);
+      }
+      assert.deepEqual([...set.members()], [...members]);
+    }
+    assert.ok(kept.limit > 0 || kept.entries === 0, 'nothing is kept when nothing may be');
+  }
+  assert.ok(whole > 1000 && divisions - whole > 1000, `${divisions} divisions, ${whole} of them in one part`);
+});
+
+test('`action in [...]` divides a set as the action hierarchy decides it for each member, and follows the same groups', () => {
+  const answers = new Map<string, number>();
+  for (let seed = 1; seed <= 300; seed++) {
+    const r = random(seed * 104729);
+    const groups = 1 + r(6), leaves = 1 + r(12);
+    const lines = ['entity U, V;', 'entity D;'];
+    const above = (k: number): string => { const l = Array.from({ length: k }, (_, i) => i).filter(() => r(3) === 0); return l.length ? ` in [${l.map((i) => `g${i}`).join(', ')}]` : ''; };
+    // A group may apply to something itself, and an action to nothing.
+    for (let i = 0; i < groups; i++) lines.push(`action g${i}${above(i)}${r(3) ? '' : ' appliesTo { principal: [U], resource: [D] }'};`);
+    for (let i = 0; i < leaves; i++) lines.push(`action t${i}${above(groups)}${r(8) ? ` appliesTo { principal: [${r(3) ? 'U' : 'U, V'}], resource: [D] }` : ''};`);
+    const literal = (type: string, id: string): EntityLiteral => ({ type, id, uid: `${type}::${JSON.stringify(id)}` });
+    const pick = (): EntityLiteral => (r(25) === 0 ? literal('Action', 'nope') : r(12) === 0 ? literal('U', 'u') : r(2) ? literal('Action', `g${r(groups)}`) : literal('Action', `t${r(leaves)}`));
+    /** One copy of the schema for each way, telling which groups' members were asked for. */
+    const copy = (): { space: EnvSpace; asked: string[] } => {
+      const schema = parseCedarSchema(lines.join('\n') + '\n');
+      const asked: string[] = [];
+      for (const a of schema.actions.values()) {
+        const members = a.descendants;
+        const note = (): typeof members => { if (!asked.includes(a.uid)) asked.push(a.uid); return members; };
+        a.descendants = { has: (x) => note().has(x), get size() { return note().size; }, [Symbol.iterator]: () => note()[Symbol.iterator]() };
+      }
+      return { space: new EnvSpace(schema, new Set()), asked };
+    };
+    const one = copy(), each = copy();
+    const start = one.space.start()[0];
+    if (!start) continue;
+    let set = start.set, members = [...set.members()];
+    for (let step = 0; step < 4; step++) {
+      const targets = Array.from({ length: 1 + r(4) }, pick);
+      const parts = one.space.splitIn(set, `k${step}`, targets);
+      const want = divided(members, (env) => each.space.actionIn(env, null, targets));
+      assert.deepEqual(asLists(parts), want, `seed ${seed}, step ${step}: ${JSON.stringify(targets)}\n${lines.join('\n')}`);
+      assert.deepEqual([...one.asked].sort(), [...each.asked].sort(), `seed ${seed}, step ${step}: the groups whose members were found`);
+      for (const [k] of want) answers.set(String(k), (answers.get(String(k)) ?? 0) + 1);
+      const next = want[r(want.length)]!;
+      set = parts.get(next[0])!;
+      members = next[1];
+    }
+  }
+  for (const k of ['in', 'not-in', 'no-action-target', 'undeclared-target']) assert.ok(answers.get(k)! > 10, `${k}: ${answers.get(k)}`);
+});
+
+test('with the store of divisions full, the next policy starts on an empty one', () => {
+  const schema = parseCedarSchema(world(20));
+  const space = new EnvSpace(schema, new Set(), 100);
+  const first = space.start()[0]!.set;
+  assert.equal(space.start()[0]!.set, first, 'the set is kept while there is room');
+  first.split('P', space.principalOf, true);
+  for (let i = 0; i < 10; i++) first.split(`q${i}`, (env) => env % 2, true);
+  assert.equal(first.full, true);
+  const second = space.start()[0]!.set;
+  assert.notEqual(second, first);
+  assert.equal(second.full, false);
+  assert.deepEqual([...second.members()], [...first.members()]);
 });
 
 // ---------------------------------------------------------------- the hierarchy budget

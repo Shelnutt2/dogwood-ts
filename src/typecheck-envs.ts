@@ -111,6 +111,23 @@ function merge(a: readonly number[], b: readonly number[]): number[] {
 }
 
 /**
+ * How much the divisions of one schema's environments have in store, in
+ * numbers held. Keeping a division only saves working it out again, so over
+ * the limit none is kept: a policy set of many long lists of actions then
+ * loads in more time, not in more memory.
+ */
+export class Kept {
+  entries = 0;
+  readonly limit: number;
+  constructor(limit: number) { this.limit = limit; }
+  get full(): boolean { return this.entries >= this.limit; }
+}
+/** About 64 MB. */
+const MAX_KEPT = 4_000_000;
+/** What one division takes beside the numbers in its parts. */
+const DIVISION = 32;
+
+/**
  * A set of environments, by index, with its divisions.
  *
  * It is either a list, ascending, or a larger set (`base`, which is a list)
@@ -127,22 +144,34 @@ export class EnvSet {
   private base: EnvSet | undefined;
   private without: readonly number[] | undefined;
   /** Question -> answer -> the members that give it. */
-  private readonly splits = new Map<string, Map<Answer, EnvSet>>();
+  private splits: Map<string, Map<Answer, EnvSet>> | undefined;
+  private readonly kept: Kept;
 
-  private constructor(size: number, list: number[] | undefined, base: EnvSet | undefined, without: readonly number[] | undefined) {
+  private constructor(kept: Kept, size: number, list: number[] | undefined, base: EnvSet | undefined, without: readonly number[] | undefined) {
+    this.kept = kept;
     this.size = size;
     this.list = list;
     this.base = base;
     this.without = without;
   }
-  static of(list: number[]): EnvSet { return new EnvSet(list.length, list, undefined, undefined); }
+  /** `list` is ascending and not empty. */
+  static of(list: number[], kept: Kept): EnvSet { return new EnvSet(kept, list.length, list, undefined, undefined); }
   /** `base` less `without` (ascending, every one of them in `base`, and not all of it). */
   private static except(base: EnvSet, without: readonly number[]): EnvSet {
     // The base of such a set is a list: one that is itself a set less some members is counted out first.
     base.members();
-    return new EnvSet(base.size - without.length, undefined, base, without);
+    return new EnvSet(base.kept, base.size - without.length, undefined, base, without);
+  }
+  private keep(key: string, parts: Map<Answer, EnvSet>): Map<Answer, EnvSet> {
+    if (this.kept.full) return parts;
+    (this.splits ??= new Map()).set(key, parts);
+    this.kept.entries += DIVISION;
+    for (const part of parts.values()) if (part !== this) this.kept.entries += part.list ? part.list.length : part.without!.length;
+    return parts;
   }
 
+  /** Is the store of divisions full? */
+  get full(): boolean { return this.kept.full; }
   /** The first member. The set is not empty. */
   get first(): number {
     if (this.list) return this.list[0]!;
@@ -176,9 +205,9 @@ export class EnvSet {
    * few, and is not counted out.
    */
   split(key: string, answerOf: (env: number) => Answer, pure: boolean): Map<Answer, EnvSet> {
-    let parts = this.splits.get(key);
-    if (parts) return parts;
-    parts = new Map();
+    const known = this.splits?.get(key);
+    if (known) return known;
+    const parts = new Map<Answer, EnvSet>();
     if (pure && !this.list) {
       const base = this.base!;
       const gone = new Map<Answer, number[]>();
@@ -201,36 +230,38 @@ export class EnvSet {
         if (list) list.push(env); else lists.set(answer, [env]);
       }
       if (lists.size === 1) for (const answer of lists.keys()) parts.set(answer, this);
-      else for (const [answer, list] of lists) parts.set(answer, EnvSet.of(list));
+      else for (const [answer, list] of lists) parts.set(answer, EnvSet.of(list, this.kept));
     }
-    this.splits.set(key, parts);
-    return parts;
+    return this.keep(key, parts);
   }
 
   /**
-   * The division by a question that the environments `lo` up to `hi`
-   * answer `true` and every other `false`, in time that does not depend on
-   * how many members answer `false`.
+   * The division by a question that the members `inside` picks out answer
+   * `yes` and every other answers `no`, in time that does not depend on how
+   * many others there are. `inside` gives them ascending.
    */
-  splitRange(key: string, lo: number, hi: number): Map<Answer, EnvSet> {
-    let parts = this.splits.get(key);
-    if (parts) return parts;
-    const base = this.list ? this : this.base!;
-    const from = base.list!;
-    const without = this.list ? undefined : this.without!;
-    const inside: number[] = [];
-    for (let i = lowerBound(from, lo); i < from.length && from[i]! < hi; i++) {
-      if (!without || !includes(without, from[i]!)) inside.push(from[i]!);
-    }
-    parts = new Map();
-    if (inside.length === 0) parts.set(false, this);
-    else if (inside.length === this.size) parts.set(true, this);
+  splitInside(key: string, inside: () => number[], yes: Answer, no: Answer): Map<Answer, EnvSet> {
+    const known = this.splits?.get(key);
+    if (known) return known;
+    const found = inside();
+    const parts = new Map<Answer, EnvSet>();
+    if (found.length === 0) parts.set(no, this);
+    else if (found.length === this.size) parts.set(yes, this);
     else {
-      parts.set(true, EnvSet.of(inside));
-      parts.set(false, EnvSet.except(base, without ? merge(without, inside) : inside));
+      parts.set(yes, EnvSet.of(found, this.kept));
+      parts.set(no, this.list ? EnvSet.except(this, found) : EnvSet.except(this.base!, merge(this.without!, found)));
     }
-    this.splits.set(key, parts);
-    return parts;
+    return this.keep(key, parts);
+  }
+  /** Adds the members from `lo` up to `hi` to `out`, ascending, and says how many they are. */
+  within(lo: number, hi: number, out: number[]): number {
+    const from = this.list ?? this.base!.list!;
+    const without = this.without;
+    const before = out.length;
+    for (let i = lowerBound(from, lo); i < from.length && from[i]! < hi; i++) {
+      if (!without || !includes(without, from[i]!)) out.push(from[i]!);
+    }
+    return out.length - before;
   }
 }
 
@@ -246,8 +277,20 @@ export interface Pending {
   answer: Answer | undefined;
 }
 
+/**
+ * What a check is given beside its `EnvReader`: the same for every
+ * environment. (`EnvSpace` has more, and a check is not to see it.)
+ */
+export interface SharedFacts {
+  readonly schema: CedarSchema;
+  /** The actions the lowering adds the provider values to: one set for the whole policy set. */
+  readonly provider: ReadonlySet<string>;
+  /** The schema's actions of each action type, in the schema's order. */
+  readonly actionsOfType: ReadonlyMap<string, readonly ActionInfo[]>;
+}
+
 /** The request environments of one schema, for one policy set. */
-export class EnvSpace {
+export class EnvSpace implements SharedFacts {
   readonly schema: CedarSchema;
   /** The actions the lowering adds the provider values to: one set for the whole policy set. */
   readonly provider: ReadonlySet<string>;
@@ -261,7 +304,10 @@ export class EnvSpace {
   readonly actionsOfType = new Map<string, ActionInfo[]>();
   /** Key -> the environments of the action with that key, first and one past the last; null when two actions have the key. */
   private readonly ranges = new Map<string, readonly [number, number] | null>();
-  private readonly all: EnvSet;
+  /** Does no key belong to two actions, and is every action of an action type? So for every schema parsed from text. */
+  private readonly regular: boolean;
+  private all: EnvSet;
+  private readonly limit: number;
   private readonly typeIds = new WeakMap<Ty, number>();
   private readonly shapes = new Map<string, number>();
   private readonly setIds = new Map<ReadonlySet<string>, number>();
@@ -271,7 +317,9 @@ export class EnvSpace {
   readonly actionTypeOf = (env: number): Answer => this.action[env]!.type;
   readonly contextOf = (env: number): Answer => this.typeId(this.action[env]!.context);
 
-  constructor(schema: CedarSchema, provider: ReadonlySet<string>) {
+  /** `limit`: how much of the divisions is kept (`Kept`). */
+  constructor(schema: CedarSchema, provider: ReadonlySet<string>, limit = MAX_KEPT) {
+    this.limit = limit;
     this.schema = schema;
     this.provider = provider;
     for (const action of schema.actions.values()) {
@@ -289,13 +337,16 @@ export class EnvSpace {
       }
       this.ranges.set(key, this.ranges.has(key) ? null : [lo, this.action.length]);
     }
-    this.all = EnvSet.of(this.action.map((_, env) => env));
+    this.regular = [...this.ranges.values()].every((r) => r !== null) && [...this.actionsOfType.keys()].every(isActionType);
+    this.all = EnvSet.of(this.action.map((_, env) => env), new Kept(this.limit));
   }
 
   /** How many environments there are. */
   get size(): number { return this.action.length; }
   /** Every environment, as the one set a policy's checks start from; nothing when there is none. */
   start(): Pending[] {
+    // Divisions are for the policies to come: with the store full of earlier ones' they start on an empty one.
+    if (this.all.full) this.all = EnvSet.of([...this.all.members()], new Kept(this.limit));
     return this.all.size ? [{ set: this.all, keys: [], answers: [], prefix: 0, answer: undefined }] : [];
   }
   /** The environments of the action with this key; null when two actions have it, undefined when none has. */
@@ -365,6 +416,36 @@ export class EnvSpace {
     for (const a of actions) if (a!.uid === me || a!.descendants.has(me)) return 'in';
     return 'not-in';
   }
+  /**
+   * The division of `set` by `action in targets`, every target a literal:
+   * `actionIn` of each member, found from the members of the targets and not
+   * by asking every environment. A target's members are found only when some
+   * member of the set is left that is neither in an earlier target nor the
+   * target itself, which is when `actionIn` would ask for them.
+   */
+  splitIn(set: EnvSet, key: string, targets: readonly EntityLiteral[]): Map<Answer, EnvSet> {
+    if (!this.regular) return set.split(key, (env) => this.actionIn(env, null, targets), false);
+    const actions = targets.filter((t) => isActionType(t.type)).map((t) => this.schema.actions.get(t.uid));
+    // These two answers are every environment's.
+    if (!actions.length) return new Map<Answer, EnvSet>([['no-action-target', set]]);
+    if (actions.some((a) => !a)) return new Map<Answer, EnvSet>([['undeclared-target', set]]);
+    return set.splitInside(key, () => {
+      const inside: number[] = [];
+      const seen = new Set<string>();
+      let left = set.size;
+      const take = (uid: string): void => {
+        if (seen.has(uid)) return;
+        seen.add(uid);
+        const range = this.ranges.get(uid);
+        if (range) left -= set.within(range[0], range[1], inside);
+      };
+      for (const a of actions) {
+        if (left) take(a!.uid);
+        if (left) for (const d of a!.descendants) take(d);
+      }
+      return inside.sort((x, y) => x - y);
+    }, 'in', 'not-in');
+  }
 }
 
 /** One environment, read directly: the check of a policy as Cedar defines it. */
@@ -420,16 +501,19 @@ export class ClassReader implements EnvReader {
   get retraced(): boolean { return this.keys.length >= this.from.prefix; }
 
   /**
-   * Record a question. True while the check is retracing the one that put
-   * its set aside: the set is already the members that answer so, and all
-   * there is to do is see that the question and the answer are the recorded
-   * ones.
+   * Record a question. True when that is all there is to do. Either the
+   * check is still retracing the one that put its set aside, so the set is
+   * already the members that answer so, and the question and the answer have
+   * only to be the recorded ones; or the set is this one environment, and
+   * the check stands for nothing but itself.
    */
-  private retracing(key: string, answer: Answer): boolean {
+  private settled(key: string, answer: Answer): boolean {
     const at = this.keys.length;
+    const from = this.from;
+    // Nothing is put aside from here on, so nobody will read what is recorded.
+    if (at >= from.prefix && this.set.size === 1) return true;
     this.keys.push(key);
     this.answers.push(answer);
-    const from = this.from;
     if (at >= from.prefix) return false;
     if (from.keys[at] !== key || (at + 1 === from.prefix ? from.answer : from.answers[at]) !== answer) this.unshared = true;
     return true;
@@ -445,46 +529,49 @@ export class ClassReader implements EnvReader {
     }
     this.set = mine;
   }
-  /** `pure`: `answerOf` reads nothing but the environment it is given (see `EnvSet.split`). */
-  private ask(key: string, answer: Answer, answerOf: (env: number) => Answer, pure: boolean): void {
-    if (!this.retracing(key, answer)) this.keep(this.set.split(key, answerOf, pure), answer);
+  /** A question whose answer reads nothing but the environment it is asked of (`pure`, see `EnvSet.split`). */
+  private ask(key: string, answer: Answer, answerOf: (env: number) => Answer): void {
+    if (!this.settled(key, answer)) this.keep(this.set.split(key, answerOf, true), answer);
   }
 
   principal(): string {
     const v = this.space.principal[this.env]!;
-    this.ask('P', v, this.space.principalOf, true);
+    this.ask('P', v, this.space.principalOf);
     return v;
   }
   resource(): string {
     const v = this.space.resource[this.env]!;
-    this.ask('R', v, this.space.resourceOf, true);
+    this.ask('R', v, this.space.resourceOf);
     return v;
   }
   actionType(): string {
     const v = this.space.action[this.env]!.type;
-    this.ask('T', v, this.space.actionTypeOf, true);
+    this.ask('T', v, this.space.actionTypeOf);
     return v;
   }
   context(): Ty {
     const v = this.space.action[this.env]!.context;
-    this.ask('C', this.space.typeId(v), this.space.contextOf, true);
+    this.ask('C', this.space.typeId(v), this.space.contextOf);
     return v;
   }
   contextAttr(name: string): Attr | undefined {
     const space = this.space;
     const v = space.contextAttr(this.env, name);
-    this.ask(`A${name}`, space.attrAnswer(v), (env) => space.attrAnswer(space.contextAttr(env, name)), true);
+    this.ask(`A${name}`, space.attrAnswer(v), (env) => space.attrAnswer(space.contextAttr(env, name)));
     return v;
   }
   actionIs(uid: string): boolean {
     const space = this.space;
     const v = space.key[this.env] === uid;
     const key = `E${uid}`;
-    if (this.retracing(key, v)) return v;
+    if (this.settled(key, v)) return v;
     const range = space.range(uid);
     // No action has the key: every environment answers no, and the set stays whole.
     if (range === undefined) return v;
-    this.keep(range === null ? this.set.split(key, (env) => space.key[env] === uid, true) : this.set.splitRange(key, range[0], range[1]), v);
+    const set = this.set;
+    this.keep(range === null
+      ? set.split(key, (env) => space.key[env] === uid, true)
+      : set.splitInside(key, () => { const inside: number[] = []; set.within(range[0], range[1], inside); return inside; }, true, false), v);
     return v;
   }
   actionIn(subject: EntityLiteral | null, targets: readonly (EntityLiteral | null)[]): ActionIn {
@@ -494,15 +581,20 @@ export class ClassReader implements EnvReader {
     if (subject !== null && !targets.includes(null)) return v;
     const uids: (string | null)[] = [subject === null ? null : subject.uid];
     for (const t of targets) uids.push(t === null ? null : t.uid);
+    const key = `I${JSON.stringify(uids)}`;
+    if (this.settled(key, v)) return v;
+    const literal = targets.filter((t) => t !== null);
     // Not pure: answering follows the action hierarchy, so only the set's own members may be asked.
-    this.ask(`I${JSON.stringify(uids)}`, v, (env) => space.actionIn(env, subject, targets), false);
+    this.keep(subject === null && literal.length === targets.length
+      ? space.splitIn(this.set, key, literal)
+      : this.set.split(key, (env) => space.actionIn(env, subject, targets), false), v);
     return v;
   }
   grafted(pass: 'temporal' | 'provider'): boolean {
     const space = this.space;
     const set = pass === 'temporal' ? this.graft.temporal : this.graft.provider;
     const v = set.has(space.action[this.env]!.uid);
-    this.ask(`G${space.setId(set)}`, v, (env) => set.has(space.action[env]!.uid), true);
+    this.ask(`G${space.setId(set)}`, v, (env) => set.has(space.action[env]!.uid));
     return v;
   }
   named(): { type: string; id: string } {

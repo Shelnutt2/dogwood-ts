@@ -25,7 +25,7 @@ import { EngineLimitError } from './errors.ts';
 import { checksEveryEnvironment, typecheckObserver } from './internal/typecheck-mode.ts';
 import { DogwoodError } from './lexer.ts';
 import { own } from './own.ts';
-import { ClassReader, EnvSpace, OneEnv, type EntityLiteral, type EnvReader, type Grafted } from './typecheck-envs.ts';
+import { ClassReader, EnvSpace, OneEnv, type EntityLiteral, type EnvReader, type Grafted, type SharedFacts } from './typecheck-envs.ts';
 import { extension } from './values.ts';
 
 export interface TypecheckOptions {
@@ -462,10 +462,10 @@ class EnvChecker {
   /** The type each checked node was given, for naming attribute chains in diagnostics. */
   private types = new Map<Core, Ty | null>();
   private s: CedarSchema;
-  private space: EnvSpace;
+  private shared: SharedFacts;
   private env: EnvReader;
   private lower: Lowering;
-  constructor(space: EnvSpace, env: EnvReader, lower: Lowering) { this.s = space.schema; this.space = space; this.env = env; this.lower = lower; }
+  constructor(shared: SharedFacts, env: EnvReader, lower: Lowering) { this.s = shared.schema; this.shared = shared; this.env = env; this.lower = lower; }
 
   private err(m: string): void { this.errors.push(m); }
   /** Where a context attribute is read, as a finding says it: the one thing a finding takes from its environment. */
@@ -535,7 +535,7 @@ class EnvChecker {
   private descendentOf(l: string, r: string): boolean {
     if (l === r || this.s.entityTypes.get(r)?.descendants.has(l)) return true;
     // Only an action of the type `r` has members to look among.
-    for (const a of this.space.actionsOfType.get(r) ?? []) {
+    for (const a of this.shared.actionsOfType.get(r) ?? []) {
       for (const d of a.descendants) if (this.s.actions.get(d)!.type === l) return true;
     }
     return false;
@@ -673,7 +673,7 @@ class EnvChecker {
       this.err(`unable to guarantee safety of access to optional attribute \`providers\` ${this.inContext()}`);
       return failed(e.ty);
     }
-    if (this.space.provider.size) return succ(e.ty);
+    if (this.shared.provider.size) return succ(e.ty);
     const field = e.path[1]!;
     if (declared.ty.k !== 'record' && declared.ty.k !== 'entity') {
       this.err(`unexpected type: expected ${showType(ANY_ENTITY)}, or ${showType(ANY_RECORD)} but saw ${showType(declared.ty)}`);
