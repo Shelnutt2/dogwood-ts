@@ -428,6 +428,10 @@ test('toolchain digests: the JavaScript computes what the shell in the workflows
   assert.deepEqual(found.problems, []);
   assert.equal(found.files, Object.keys(NPM_FILES).length);
   assert.equal(found.nodeSha256, createHash('sha256').update('#!/bin/sh\necho v0.0.0\n').digest('hex'));
+  // The npm version is the one that npm's own package.json states, not what an `npm` on the PATH would say.
+  assert.equal(found.npmVersion, undefined);
+  assert.equal(toolchainDigests(join(fakeNode('node-versioned', { ...NPM_FILES, 'package.json': '{"version":"1.2.3"}\n' }), 'bin', 'node')).npmVersion, '1.2.3');
+  assert.equal(toolchainDigests(join(fakeNode('node-unversioned', { ...NPM_FILES, 'package.json': 'not JSON' }), 'bin', 'node')).npmVersion, undefined);
   // The workflow's own script, with these digests as its expectation, on a PATH that holds only this installation.
   const run = (/** @type {Record<string, string>} */ expected) => spawnSync('bash', ['--noprofile', '--norc', '-c', TOOLCHAIN_SCRIPT], {
     encoding: 'utf8', env: { PATH: `${join(root, 'bin')}:/usr/bin:/bin`, EXPECTED_NODE: 'v0.0.0', EXPECTED_NPM: '0.0.0', EXPECTED_NODE_SHA256: String(found.nodeSha256), EXPECTED_NPM_SHA256: String(found.npmSha256), ...expected },
@@ -474,7 +478,10 @@ test('toolchain: a pinned version is compared by content, anything else is said 
   assert.match(check().note, /are the pinned ones by content/);
   assert.match(check({ nodeSha256: '0'.repeat(64) }).problems.join(' '), /the node binary at \/x\/bin\/node is not the one pinned/);
   assert.match(check({ npmSha256: '0'.repeat(64) }).problems.join(' '), /the npm at \/x\/lib\/node_modules\/npm is not the one pinned/);
-  assert.match(check({}, { npm: () => '0.0.1' }).problems.join(' '), /npm is 0\.0\.1/);
+  assert.match(check({}, { npm: () => '0.0.1' }).problems.join(' '), /the npm in use is 0\.0\.1/);
+  // Describing an installation that is not the one in use leaves the npm in use out of it.
+  assert.deepEqual(check({}, { npm: false }).problems, []);
+  assert.match(check({ npmSha256: '0'.repeat(64) }, { npm: false }).problems.join(' '), /is not the one pinned/);
   assert.equal(check({ problems: ['x is neither a file nor a directory'] }).problems.length, 1);
   // Another version, or the pinned version on another platform, is not compared, and the note says so.
   for (const options of [{ version: 'v0.0.1' }, { platform: 'darwin' }, { arch: 'arm64' }]) {

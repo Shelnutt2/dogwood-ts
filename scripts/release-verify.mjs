@@ -338,7 +338,8 @@ export async function verifyRelease(options) {
  * ships beside it the SHA-256 of the list `sha256sum` prints for every file,
  * sorted by path as bytes.
  * @param {string} [nodeBinary] Defaults to the Node running this.
- * @returns {{ node: string, npmDir: string, nodeSha256?: string, npmSha256?: string, files: number, problems: string[] }}
+ * `npmVersion` is what that npm's own package.json says, whatever `npm` is on the PATH.
+ * @returns {{ node: string, npmDir: string, nodeSha256?: string, npmSha256?: string, npmVersion?: string, files: number, problems: string[] }}
  */
 export function toolchainDigests(nodeBinary = process.execPath) {
   /** @type {string[]} */
@@ -366,14 +367,24 @@ export function toolchainDigests(nodeBinary = process.execPath) {
   visit('.');
   paths.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
   const listing = paths.map((path) => `${sha256(readFileSync(join(npmDir, path)))}  ${path}\n`).join('');
-  return { node, npmDir, nodeSha256: sha256(readFileSync(node)), npmSha256: sha256(listing), files: paths.length, problems };
+  /** @type {string | undefined} */
+  let npmVersion;
+  try {
+    const manifest = JSON.parse(readFileSync(join(npmDir, 'package.json'), 'utf8'));
+    if (typeof manifest?.version === 'string') npmVersion = manifest.version;
+  } catch {
+    // No readable package.json: there is then no version to report, and the digest will not be a pinned one.
+  }
+  return { node, npmDir, nodeSha256: sha256(readFileSync(node)), npmSha256: sha256(listing), npmVersion, files: paths.length, problems };
 }
 
 /**
  * Whether the Node running this is a pinned toolchain by content. Only a
  * linux-x64 build of a pinned version can be compared: the digests are of
- * those binaries.
- * @param {{ version?: string, platform?: string, arch?: string, digests?: () => ReturnType<typeof toolchainDigests>, npm?: () => string }} [options] For tests.
+ * those binaries. `npm` is the version of the npm in use (the one on the PATH, or
+ * the one running this), which must be the pinned one too; `false` leaves that
+ * out, for describing an installation that is not the one in use.
+ * @param {{ version?: string, platform?: string, arch?: string, digests?: () => ReturnType<typeof toolchainDigests>, npm?: (() => string) | false }} [options]
  * @returns {{ problems: string[], note: string }}
  */
 export function toolchainProblems(options = {}) {
@@ -387,8 +398,10 @@ export function toolchainProblems(options = {}) {
   const problems = [...found.problems];
   if (found.nodeSha256 !== pinned.nodeSha256) problems.push(`the node binary at ${found.node} is not the one pinned for ${version}: its SHA-256 is ${found.nodeSha256}, and ${pinned.nodeSha256} is expected (TOOLCHAINS in scripts/check-workflows.mjs)`);
   if (found.npmSha256 !== pinned.npmSha256) problems.push(`the npm at ${found.npmDir} is not the one pinned for Node ${version} (npm ${pinned.npm}): its digest is ${found.npmSha256}, and ${pinned.npmSha256} is expected`);
-  const npm = (options.npm ?? npmVersion)();
-  if (npm !== pinned.npm) problems.push(`npm is ${npm}, and Node ${version} is pinned with npm ${pinned.npm}`);
+  if (options.npm !== false) {
+    const npm = (options.npm ?? npmVersion)();
+    if (npm !== pinned.npm) problems.push(`the npm in use is ${npm}, and Node ${version} is pinned with npm ${pinned.npm}`);
+  }
   return { problems, note: `toolchain: Node ${version} and npm ${pinned.npm} are the pinned ones by content (node ${pinned.nodeSha256.slice(0, 12)}..., npm ${pinned.npmSha256.slice(0, 12)}..., ${found.files} files)` };
 }
 
@@ -485,8 +498,9 @@ async function main() {
     const found = toolchainDigests();
     finish(found.problems, false);
     console.log(`node ${found.node}\nnpm  ${found.npmDir} (${found.files} files)\n`);
-    console.log(`  '${process.version.replace(/^v/, '')}': {\n    npm: '${npmVersion()}',\n    nodeSha256: '${found.nodeSha256}',\n    npmSha256: '${found.npmSha256}',\n  },`);
-    const compared = toolchainProblems();
+    // This describes the installation of the Node running it: its own npm, whatever `npm` the PATH has.
+    console.log(`  '${process.version.replace(/^v/, '')}': {\n    npm: '${found.npmVersion ?? 'unknown'}',\n    nodeSha256: '${found.nodeSha256}',\n    npmSha256: '${found.npmSha256}',\n  },`);
+    const compared = toolchainProblems({ digests: () => found, npm: false });
     console.log(`\nrelease-verify: ${compared.note}`);
     finish(compared.problems, false);
     return;
