@@ -28,11 +28,14 @@ assert.ok(modules.size >= 20, 'every shipped module was imported by path');
 const suspicious = [], symbols = [];
 for (const [path, module] of modules) {
   for (const name of Object.keys(module)) {
-    if (/unsafe|hook|unvalidated|validation|skip|assert\w*incremental/i.test(name)) suspicious.push(`${path}: ${name}`);
+    if (/unsafe|hook|unvalidated|validation|skip|assert\w*incremental|everyenvironment|observer|typecheckmode/i.test(name)) suspicious.push(`${path}: ${name}`);
     if (typeof module[name] === 'symbol') symbols.push(`${path}: ${name}`);
   }
 }
-assert.deepEqual(suspicious, ['internal/assert-incremental.js: assertsIncremental', 'internal/test-hooks.js: testHooks', 'internal/unvalidated.js: validationIsOff']);
+assert.deepEqual(suspicious, [
+  'internal/assert-incremental.js: assertsIncremental', 'internal/test-hooks.js: testHooks',
+  'internal/typecheck-mode.js: checksEveryEnvironment', 'internal/typecheck-mode.js: typecheckObserver', 'internal/unvalidated.js: validationIsOff',
+]);
 assert.deepEqual(symbols, []);
 
 // 2. The two internal modules, imported by path, are inert.
@@ -49,6 +52,12 @@ assert.equal(Object.getPrototypeOf(none), null);
 assert.equal(Object.isFrozen(none), true);
 assert.deepEqual(Reflect.ownKeys(none), []);
 assert.throws(() => { none.skipKeyLock = true; }, TypeError, 'the answer cannot be written to');
+// The type checker's test switch (check every request environment one at a time, and count) is not there either.
+const typecheckMode = modules.get('internal/typecheck-mode.js');
+assert.deepEqual(Object.keys(typecheckMode), ['checksEveryEnvironment', 'typecheckObserver']);
+assert.equal(typecheckMode.checksEveryEnvironment(), false);
+assert.equal(typecheckMode.typecheckObserver(), undefined);
+assert.throws(() => { typecheckMode.typecheckObserver = () => () => undefined; }, TypeError);
 // A module's exports cannot be replaced from outside it.
 assert.throws(() => { validation.validationIsOff = () => true; }, TypeError);
 assert.throws(() => { hooks.testHooks = () => ({ skipKeyLock: true }); }, TypeError);

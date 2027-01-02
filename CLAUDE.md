@@ -41,6 +41,10 @@ binaries installed; no Docker):
 - src/temporal-validity.ts: the temporal checks that need request environments (optional reads and `has` guards, scope paths, pins, binders)
 - src/cedar-schema.ts: the Cedar schema as Cedar resolves it (types, hierarchy, actions)
 - src/typecheck.ts: Cedar's strict-mode validator for scopes and plain `when { ... }`
+- src/typecheck-envs.ts: the request environments a policy is type checked in, and how one check
+  stands for every environment it cannot tell apart
+- src/internal/typecheck-mode.ts: test-only switch that checks every environment one at a time; stubbed
+  in the package. test/typecheck-classes.test.ts compares the two ways, finding for finding
 - src/internal/unvalidated.ts: the key to loading without validation; tests only, never exported
 - src/internal/test-hooks.ts: `unsafeSetTestHooks` (the Postgres store's test clock, hash and lock
   switches); tests only, never exported
@@ -167,6 +171,9 @@ binaries installed; no Docker):
   test/validator-parity.ts; a new rule gets a row and cases (one the reference refuses, its nearest
   neighbour the reference accepts) in test/validator-cases/, then
   `DOGWOOD_BIN=... node test/validator-recorded.ts --record`.
+- The type checker reads its request environment only through `EnvReader` (src/typecheck-envs.ts), and
+  `ClassReader` divides by each answer. A new question gets a case in test/typecheck-classes.test.ts
+  that fails without the division.
 - A decision fails closed where the reference's does. A change to request-conformance.ts or to
   what engine.ts records gets a case in test/reference-differential.ts, recorded from the reference.
   test/postgres/reference.pgtest.ts runs the same cases through the Postgres store: every store

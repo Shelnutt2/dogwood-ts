@@ -8,6 +8,8 @@
  * once per request environment (each action, times the principal and resource
  * types it applies to), as the conjunction
  * `principal-scope && (action-scope && (resource-scope && conditions))`.
+ * Environments a check cannot tell apart are checked once between them
+ * (`typecheck-envs.ts`); the findings are those of checking each.
  *
  * Like the reference (`dogwood-language/src/validate.rs`), two findings that
  * Cedar itself only warns about are errors here: a scope no action applies
@@ -20,8 +22,10 @@
 import type { ActionScope, EntityScope, Expr, Policy } from './ast.ts';
 import { BOOL, LONG, STRING, actionUid, isActionType, showType, type ActionInfo, type Attr, type CedarSchema, type ExtName, type Ty, type WrittenSchema } from './cedar-schema.ts';
 import { EngineLimitError } from './errors.ts';
+import { checksEveryEnvironment, typecheckObserver } from './internal/typecheck-mode.ts';
 import { DogwoodError } from './lexer.ts';
 import { own } from './own.ts';
+import { ClassReader, EnvSpace, OneEnv, type EntityLiteral, type EnvReader, type Grafted, type SharedFacts } from './typecheck-envs.ts';
 import { extension } from './values.ts';
 
 export interface TypecheckOptions {
@@ -52,7 +56,8 @@ export const MAX_EXPR_DEPTH = 128;
 
 // ---------------------------------------------------------------- the Cedar core expression
 
-type Lit = boolean | string | { k: 'long'; v: bigint } | { k: 'entity'; type: string; id: string };
+/** An entity literal carries `uid`, which is `actionUid(type, id)`: the key of the action it names, if it names one. */
+type Lit = boolean | string | { k: 'long'; v: bigint } | { k: 'entity'; type: string; id: string; uid: string };
 type BinOp = '==' | '<' | '<=' | '+' | '-' | '*' | 'in' | 'contains' | 'containsAll' | 'containsAny' | 'hasTag' | 'getTag';
 /** `id` identifies the expression's shape: two nodes share it exactly when Cedar would call them the same expression. */
 type Core = { id: number } & (
@@ -107,7 +112,7 @@ class Lowering {
   private shapes = new Map<string, number>();
   private leaves = 0;
   /** Entity literals and `is` types met in conditions; checked once per rule. */
-  uids: { type: string; id: string }[] = [];
+  uids: EntityLiteral[] = [];
   isTypes: string[] = [];
   /** Does the rule read `context` other than through one of its attributes? */
   wholeContext = false;
@@ -129,7 +134,7 @@ class Lowering {
     return id;
   }
   lit(v: Lit): Core {
-    const key = typeof v === 'object' ? (v.k === 'long' ? `n${v.v}` : `e${actionUid(v.type, v.id)}`) : `${typeof v === 'string' ? 's' : 'b'}${v}`;
+    const key = typeof v === 'object' ? (v.k === 'long' ? `n${v.v}` : `e${v.uid}`) : `${typeof v === 'string' ? 's' : 'b'}${v}`;
     return { k: 'lit', v, id: this.intern(`L${key}`) };
   }
   variable(name: 'principal' | 'action' | 'resource' | 'context'): Core { return { k: 'var', name, id: this.intern(`V${name}`) }; }
@@ -142,7 +147,11 @@ class Lowering {
   has(e: Core, attrs: string[]): Core { return { k: 'has', e, attrs, id: this.intern(`H${e.id}:${JSON.stringify(attrs)}`) }; }
   is(e: Core, type: string): Core { this.isTypes.push(type); return { k: 'is', e, type, id: this.intern(`S${e.id}:${type}`) }; }
   set(items: Core[]): Core { return { k: 'set', items, id: this.intern(`[${items.map((x) => x.id).join(',')}]`) }; }
-  entity(u: { type: string; id: string }): Core { this.uids.push(u); return this.lit({ k: 'entity', type: u.type, id: u.id }); }
+  entity(u: { type: string; id: string }): Core {
+    const uid = actionUid(u.type, u.id);
+    this.uids.push({ type: u.type, id: u.id, uid });
+    return this.lit({ k: 'entity', type: u.type, id: u.id, uid });
+  }
 
   /** The base of `base.attr` or `base has attr`: reading `context` through an attribute is what hoisting preserves. */
   private base(e: Expr, attr: string, depth: number): Core {
@@ -439,19 +448,31 @@ const failed = (ty: Ty | null): Ans => ({ ok: false, ty, caps: NO_CAPS });
 const intoFail = (a: Ans): Ans => (a.ok ? failed(a.ty) : a);
 const then = (a: Ans, f: (ty: Ty | null, caps: Caps) => Ans): Ans => (a.ok ? f(a.ty, a.caps) : intoFail(f(a.ty, NO_CAPS)));
 
-interface Env { principal: string; resource: string; action: ActionInfo }
+const isAction = (e: Core): boolean => e.k === 'var' && e.name === 'action';
 
+/**
+ * The check of one policy in one request environment. It learns about the
+ * environment from `env` and from nothing else, which is what lets one check
+ * stand for every environment that answers as its own does
+ * (`typecheck-envs.ts`): anything added here that depends on the environment
+ * is to be a method of `EnvReader`.
+ */
 class EnvChecker {
   errors: string[] = [];
   /** The type each checked node was given, for naming attribute chains in diagnostics. */
   private types = new Map<Core, Ty | null>();
   private s: CedarSchema;
-  private env: Env;
+  private shared: SharedFacts;
+  private env: EnvReader;
   private lower: Lowering;
-  private grafted: Grafted;
-  constructor(s: CedarSchema, env: Env, lower: Lowering, grafted: Grafted) { this.s = s; this.env = env; this.lower = lower; this.grafted = grafted; }
+  constructor(shared: SharedFacts, env: EnvReader, lower: Lowering) { this.s = shared.schema; this.shared = shared; this.env = env; this.lower = lower; }
 
   private err(m: string): void { this.errors.push(m); }
+  /** Where a context attribute is read, as a finding says it: the one thing a finding takes from its environment. */
+  private inContext(): string {
+    const action = this.env.named();
+    return `in context for ${action.type}::"${rustEscape(action.id, true)}"`;
+  }
 
   private lookupAttr(t: Ty, attr: string): Attr | undefined {
     if (t.k === 'record') return t.attrs.get(attr);
@@ -472,7 +493,7 @@ class EnvChecker {
     for (let e = base, ty = t; ; ty = this.types.get(e) ?? null) {
       if (ty?.k === 'entity') { where = ` on entity type \`${ty.name}\``; break; }
       if (e.k === 'leaf') attrs.push(...[...e.path].reverse());
-      if (e.k === 'leaf' || (e.k === 'var' && e.name === 'context')) { where = ` in context for ${this.env.action.type}::"${rustEscape(this.env.action.id, true)}"`; break; }
+      if (e.k === 'leaf' || (e.k === 'var' && e.name === 'context')) { where = ` ${this.inContext()}`; break; }
       if (e.k !== 'attr') break;
       attrs.push(e.name);
       e = e.e;
@@ -491,19 +512,30 @@ class EnvChecker {
     if (!acc) this.err(incompatible(types as Ty[]));
     return acc;
   }
-  /** `action` stands for the action of this environment wherever Cedar decides a comparison from literals. */
-  private literal(e: Core): Lit | undefined {
-    if (e.k === 'var' && e.name === 'action') return { k: 'entity', type: this.env.action.type, id: this.env.action.id };
-    return e.k === 'lit' ? e.v : undefined;
+  /**
+   * Whether two operands are equal, where Cedar decides it from literals, and
+   * undefined where it does not. `action` stands for the action of this
+   * environment: it equals itself, and an entity literal that names it.
+   */
+  private literalsEqual(l: Core, r: Core): boolean | undefined {
+    const la = isAction(l), ra = isAction(r);
+    if (la && ra) return true;
+    if (la || ra) {
+      const other = la ? r : l;
+      if (other.k !== 'lit') return undefined;
+      return typeof other.v === 'object' && other.v.k === 'entity' ? this.env.actionIs(other.v.uid) : false;
+    }
+    return l.k === 'lit' && r.k === 'lit' ? literalEquals(l.v, r.v) : undefined;
   }
-  private entityLiteral(e: Core): { type: string; id: string } | undefined {
-    const l = this.literal(e);
-    return typeof l === 'object' && l.k === 'entity' ? l : undefined;
+  /** An operand of `in` that is an entity literal, `null` for `action` (the action of this environment), undefined for anything else. */
+  private entityOperand(e: Core): EntityLiteral | null | undefined {
+    if (isAction(e)) return null;
+    return e.k === 'lit' && typeof e.v === 'object' && e.v.k === 'entity' ? e.v : undefined;
   }
   private descendentOf(l: string, r: string): boolean {
     if (l === r || this.s.entityTypes.get(r)?.descendants.has(l)) return true;
-    for (const a of this.s.actions.values()) {
-      if (a.type !== r) continue;
+    // Only an action of the type `r` has members to look among.
+    for (const a of this.shared.actionsOfType.get(r) ?? []) {
       for (const d of a.descendants) if (this.s.actions.get(d)!.type === l) return true;
     }
     return false;
@@ -536,12 +568,12 @@ class EnvChecker {
         if (typeof v === 'string') return succ(STRING);
         if (v.k === 'long') return succ(LONG);
         // An undeclared type or action is reported once per rule, not per environment.
-        const known = isActionType(v.type) ? this.s.actions.has(actionUid(v.type, v.id)) : this.s.entityTypes.has(v.type);
+        const known = isActionType(v.type) ? this.s.actions.has(v.uid) : this.s.entityTypes.has(v.type);
         return known ? succ({ k: 'entity', name: v.type }) : failed(null);
       }
       case 'var':
-        if (e.name === 'context') return succ(this.env.action.context);
-        return succ({ k: 'entity', name: e.name === 'action' ? this.env.action.type : this.env[e.name] });
+        if (e.name === 'context') return succ(this.env.context());
+        return succ({ k: 'entity', name: e.name === 'action' ? this.env.actionType() : e.name === 'principal' ? this.env.principal() : this.env.resource() });
       case 'leaf': return e.hoisted ? this.hoisted(e, e.hoisted) : succ(e.ty);
       case 'if':
         return then(this.expect(prior, e.c, [BOOL], d), (test, testCaps) => {
@@ -631,28 +663,26 @@ class EnvChecker {
    * case it changes nothing and the declaration is all there is.
    */
   private hoisted(e: Extract<Core, { k: 'leaf' }>, pass: 'temporal' | 'provider'): Ans {
-    const where = `in context for ${this.env.action.type}::"${rustEscape(this.env.action.id, true)}"`;
-    const context = this.env.action.context;
-    const declared = pass === 'provider' && context.k === 'record' ? context.attrs.get('providers') : undefined;
+    const declared = pass === 'provider' ? this.env.contextAttr('providers') : undefined;
     if (!declared) {
-      if (this.grafted[pass].has(this.env.action.uid)) return succ(e.ty);
-      this.err(`attribute \`${e.path[0]}\` ${where} not found`);
+      if (this.env.grafted(pass)) return succ(e.ty);
+      this.err(`attribute \`${e.path[0]}\` ${this.inContext()} not found`);
       return failed(null);
     }
     if (!declared.required) {
-      this.err(`unable to guarantee safety of access to optional attribute \`providers\` ${where}`);
+      this.err(`unable to guarantee safety of access to optional attribute \`providers\` ${this.inContext()}`);
       return failed(e.ty);
     }
-    if (this.grafted.provider.size) return succ(e.ty);
+    if (this.shared.provider.size) return succ(e.ty);
     const field = e.path[1]!;
     if (declared.ty.k !== 'record' && declared.ty.k !== 'entity') {
       this.err(`unexpected type: expected ${showType(ANY_ENTITY)}, or ${showType(ANY_RECORD)} but saw ${showType(declared.ty)}`);
       return failed(null);
     }
     const a = this.lookupAttr(declared.ty, field);
-    if (!a) { this.err(`attribute \`providers.${field}\`${declared.ty.k === 'entity' ? ` on entity type \`${declared.ty.name}\`` : ` ${where}`} not found`); return failed(null); }
+    if (!a) { this.err(`attribute \`providers.${field}\`${declared.ty.k === 'entity' ? ` on entity type \`${declared.ty.name}\`` : ` ${this.inContext()}`} not found`); return failed(null); }
     if (a.required) return succ(a.ty);
-    this.err(`unable to guarantee safety of access to optional attribute \`providers.${field}\` ${where}`);
+    this.err(`unable to guarantee safety of access to optional attribute \`providers.${field}\` ${this.inContext()}`);
     return failed(a.ty);
   }
 
@@ -753,8 +783,8 @@ class EnvChecker {
           // Two different entity types share no value, so the comparison is known to be false.
           if (l?.k === 'entity' && r?.k === 'entity' && l.name !== r.name) ty = FALSE;
           else {
-            const a = this.literal(e.l), b = this.literal(e.r);
-            if (a !== undefined && b !== undefined) ty = literalEquals(a, b) ? TRUE : FALSE;
+            const equal = this.literalsEqual(e.l, e.r);
+            if (equal !== undefined) ty = equal ? TRUE : FALSE;
           }
           return this.strictEquality(ty, l, r, 'both operands to a `==` expression');
         }));
@@ -784,16 +814,15 @@ class EnvChecker {
         const rhs = this.expect(prior, e.r, [SET_OF_ENTITIES, ANY_ENTITY], d);
         return then(lhs, (l) => then(rhs, (r) => {
           if (!lhs.ok || !rhs.ok) return failed(BOOL);
-          const subject = this.entityLiteral(e.l);
-          const one = this.entityLiteral(e.r);
-          const targets = one ? [one] : e.r.k === 'set' ? e.r.items.map((x) => this.entityLiteral(x)) : [undefined];
-          if (subject && isActionType(subject.type) && targets.every((t) => t !== undefined)) {
+          const subject = this.entityOperand(e.l);
+          const one = this.entityOperand(e.r);
+          const targets = one !== undefined ? [one] : e.r.k === 'set' ? e.r.items.map((x) => this.entityOperand(x)) : [undefined];
+          if (subject !== undefined && targets.every((t) => t !== undefined)) {
             // An action against literals: the schema's action hierarchy decides it exactly.
-            const actions = targets.filter((t) => isActionType(t!.type)).map((t) => this.s.actions.get(actionUid(t!.type, t!.id)));
-            if (!actions.length) return succ(FALSE);
-            if (actions.some((a) => !a)) return failed(BOOL);
-            const me = actionUid(subject.type, subject.id);
-            return succ(actions.some((a) => a!.uid === me || a!.descendants.has(me)) ? TRUE : FALSE);
+            const among = this.env.actionIn(subject, targets as (EntityLiteral | null)[]);
+            if (among === 'no-action-target' || among === 'not-in') return succ(FALSE);
+            if (among === 'undeclared-target') return failed(BOOL);
+            if (among === 'in') return succ(TRUE);
           }
           const lt = l?.k === 'entity' ? l.name : undefined;
           const rt = r?.k === 'entity' ? r.name : r?.k === 'set' && r.of?.k === 'entity' ? r.of.name : undefined;
@@ -866,9 +895,6 @@ function actionExpr(l: Lowering, c: ActionScope): Core {
   if (c.op === '==') return l.bin('==', v, l.entity(c.targets[0]!));
   return l.bin('in', v, c.targets.length === 1 ? l.entity(c.targets[0]!) : l.set(c.targets.map((t) => l.entity(t))));
 }
-
-/** The actions whose context the reference's lowering adds a rule's leaves to, by uid: one set for each of its two passes. */
-interface Grafted { temporal: ReadonlySet<string>; provider: ReadonlySet<string> }
 
 /**
  * The actions the reference's lowering adds the leaves of a rule with this
@@ -943,8 +969,14 @@ function declaredLeafName(s: CedarSchema, leaves: string[]): string | undefined 
     const m = namespace(a), n = namespace(b);
     return (m === n ? 0 : !m ? -1 : !n ? 1 : compareNames(m, n)) || str(a.id, b.id);
   });
+  // Asked of each attribute, not of each leaf: a set has a leaf for every temporal rule, a context a handful of attributes.
+  const names = new Set(leaves);
+  const declares = (attrs: Map<string, Attr>): boolean => {
+    for (const name of attrs.keys()) if (names.has(name)) return true;
+    return false;
+  };
   for (const a of actions) {
-    if (a.context.k !== 'record') continue;
+    if (a.context.k !== 'record' || !declares(a.context.attrs)) continue;
     const attrs = a.context.attrs;
     const leaf = leaves.find((name) => attrs.has(name));
     if (leaf !== undefined) {
@@ -962,10 +994,6 @@ function declaredLeafName(s: CedarSchema, leaves: string[]): string | undefined 
  */
 export function typecheckPolicies(policies: Policy[], schema: CedarSchema, options: TypecheckOptions = {}): TypeFinding[] {
   const out: TypeFinding[] = [];
-  const envs: Env[] = [];
-  for (const action of schema.actions.values()) {
-    for (const principal of action.principals) for (const resource of action.resources) envs.push({ principal, resource, action });
-  }
   // Lowering adds each leaf's value to the context, so a set with leaves may not read the context whole.
   const hasLeaves = policies.some((p) => p.conditions.some((c) => containsLeaf(c.expr)));
 
@@ -991,10 +1019,31 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
     const declared = declaredLeafName(schema, lowered.flatMap((l) => l.lower.temporal));
     if (declared !== undefined) return [{ policy: -1, kind: 'schema', message: declared }];
   }
-  const targets = (c: ActionScope): Set<string> => graftTargets(schema, c);
+  const every = checksEveryEnvironment();
+  // One set for each scope as written: a thousand rules on every action share the one set of every action.
+  const targetsOf = new Map<string, ReadonlySet<string>>();
+  const targets = (c: ActionScope): ReadonlySet<string> => {
+    const key = c.op === 'any' ? '' : c.op + JSON.stringify(c.targets.map((t) => [t.type, t.id]));
+    let found = every ? undefined : targetsOf.get(key);
+    if (!found) targetsOf.set(key, (found = graftTargets(schema, c)));
+    return found;
+  };
   // The provider values are one record, added to every action some rule with a provider leaf reaches.
   const provider = new Set<string>();
-  policies.forEach((p, index) => { if (lowered[index]!.lower.provider) for (const u of targets(p.action)) provider.add(u); });
+  const added = new Set<ReadonlySet<string>>();
+  policies.forEach((p, index) => {
+    if (!lowered[index]!.lower.provider) return;
+    const reached = targets(p.action);
+    if (added.has(reached)) return;
+    added.add(reached);
+    for (const u of reached) provider.add(u);
+  });
+
+  const space = new EnvSpace(schema, provider);
+  const count = { policies: 0, environments: space.size, classChecks: 0, everyEnvironment: 0, diverged: 0 };
+  const NO_TARGETS: ReadonlySet<string> = new Set<string>();
+  /** Does a scope with these three parts have an action it applies to? One answer for each scope as written. */
+  const applicable = new Map<string, boolean>();
 
   policies.forEach((p, index) => {
     const found = new Map<string, TypeFinding['kind']>();
@@ -1018,19 +1067,58 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
         else if (type.enum && !type.enum.includes(u.id)) report(`entity \`${name}\` is of an enumerated entity type, but \`${JSON.stringify(u.id)}\` is not declared as a valid eid`);
       }
 
-      const principals = scopeTypes(schema, p.principal), resources = scopeTypes(schema, p.resource);
-      if (!scopeActions(schema, p.action).some((a) => a.principals.some((t) => principals.has(t)) && a.resources.some((t) => resources.has(t)))) {
-        report('unable to find an applicable action given the policy scope constraints', 'promoted');
+      // What the answer depends on: the types each entity scope admits (not the entity it names) and the actions the action scope names.
+      const scope = JSON.stringify([scopeKey(p.principal), scopeKey(p.resource), p.action.op === 'any' ? 0 : [p.action.op, p.action.targets.map((t) => [t.type, t.id])]]);
+      let applies = every ? undefined : applicable.get(scope);
+      if (applies === undefined) {
+        const principals = scopeTypes(schema, p.principal), resources = scopeTypes(schema, p.resource);
+        applies = scopeActions(schema, p.action).some((a) => a.principals.some((t) => principals.has(t)) && a.resources.some((t) => resources.has(t)));
+        applicable.set(scope, applies);
       }
+      if (!applies) report('unable to find an applicable action given the policy scope constraints', 'promoted');
 
-      const grafted: Grafted = { temporal: lower.temporal.length ? targets(p.action) : new Set(), provider };
-      let impossible = true;
-      for (const env of envs) {
-        const checker = new EnvChecker(schema, env, lower, grafted);
-        const answer = checker.expect(NO_CAPS, condition, [BOOL], 0);
-        for (const m of checker.errors) report(m);
-        if (!isFalse(answer.ty)) impossible = false;
-      }
+      const grafted: Grafted = { temporal: lower.temporal.length ? targets(p.action) : NO_TARGETS, provider };
+      count.policies++;
+      /** The policy in every environment, in Cedar's order: the definition, and the only pass that reports a finding. */
+      const inEveryEnvironment = (): boolean => {
+        count.everyEnvironment++;
+        let impossible = true;
+        const env = new OneEnv(space, grafted);
+        for (env.env = 0; env.env < space.size; env.env++) {
+          const checker = new EnvChecker(space, env, lower);
+          const answer = checker.expect(NO_CAPS, condition, [BOOL], 0);
+          for (const m of checker.errors) report(m);
+          if (!isFalse(answer.ty)) impossible = false;
+        }
+        return impossible;
+      };
+      /**
+       * The policy once for each class of environments its check cannot tell apart. Undefined when that
+       * does not settle it: a check had a finding (whose text names its action), threw, or did not stand
+       * for its class. Nothing is reported from here.
+       */
+      const inEveryClass = (): boolean | undefined => {
+        let impossible = true;
+        const work = space.start();
+        while (work.length) {
+          const env = new ClassReader(space, grafted, work.pop()!, work);
+          const checker = new EnvChecker(space, env, lower);
+          count.classChecks++;
+          let answer: Ans;
+          try {
+            answer = checker.expect(NO_CAPS, condition, [BOOL], 0);
+          } catch (e) {
+            // Whatever the first environment to throw reports before it does is for the pass over every environment to say.
+            if (!(e instanceof DogwoodError) || e instanceof EngineLimitError) throw e;
+            return undefined;
+          }
+          if (checker.errors.length) return undefined;
+          if (env.unshared || !env.retraced) { count.diverged++; return undefined; }
+          if (!isFalse(answer.ty)) impossible = false;
+        }
+        return impossible;
+      };
+      const impossible = (every ? undefined : inEveryClass()) ?? inEveryEnvironment();
       if (impossible) report('policy is impossible: the policy expression evaluates to false for all valid requests', 'promoted');
     } catch (e) {
       // A limit of ours is no finding about one policy: the set is refused for it, once.
@@ -1044,8 +1132,11 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
   for (const t of [...schema.entityTypes.values()].sort((a, b) => (a.name < b.name ? -1 : 1))) {
     if (t.enum && t.descendants.size) out.push({ policy: -1, kind: 'schema', message: `the enumerated entity type \`${t.name}\` is an ancestor of ${[...t.descendants].sort().map((d) => `\`${d}\``).join(', ')}; every ancestor of an entity type must be a standard entity type` });
   }
+  typecheckObserver()?.(count);
   return out;
 }
+/** What `scopeTypes` reads of a principal or resource scope. */
+const scopeKey = (c: EntityScope): (string | undefined)[] => [c.is, c.op, c.target === undefined ? undefined : c.target.type];
 
 function containsLeaf(e: Expr): boolean {
   const todo: unknown[] = [e];

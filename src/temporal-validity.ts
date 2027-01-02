@@ -36,9 +36,11 @@
  */
 import type { Binder, Cond, EntityScope, Expr, Policy, Term } from './ast.ts';
 import type { ActionInfo, Attr, CedarSchema, Ty } from './cedar-schema.ts';
+import { checksEveryEnvironment } from './internal/typecheck-mode.ts';
 import { DogwoodError } from './lexer.ts';
 import { joinPath } from './providers.ts';
 import { namedFieldType, type EventSchema, type FieldSpec, type Schema, type Type } from './schema.ts';
+import { TypeIds } from './typecheck-envs.ts';
 import { uid } from './values.ts';
 import { hasOwn, own } from './own.ts';
 
@@ -123,6 +125,44 @@ function targetActions(s: CedarSchema, p: Policy): ActionInfo[] {
     .filter((a) => a.principals.length > 0 && a.resources.length > 0)
     .filter((a) => a.principals.some((t) => admits(s, p.principal, t)) && a.resources.some((t) => admits(s, p.resource, t)))
     .sort((a, b) => (a.uid < b.uid ? -1 : a.uid > b.uid ? 1 : 0));
+}
+
+/**
+ * `targetActions`, less every action alike in all these rules read of one to
+ * an action before it: its context type and the entity types it applies to.
+ *
+ * Leaving those out changes no finding. Each rule takes the actions in order
+ * and the first finding ends the check, and what it finds of an action
+ * depends on the three parts named here, its uid only being put in the text.
+ * So the first action with a finding is never one that is left out: the
+ * action like it that comes before would have had the finding.
+ */
+class TargetActions {
+  private readonly s: CedarSchema;
+  private readonly types = new TypeIds();
+  private readonly kinds = new Map<ActionInfo, string>();
+  private readonly known = new Map<string, ActionInfo[]>();
+  private readonly every = checksEveryEnvironment();
+  constructor(s: CedarSchema) { this.s = s; }
+
+  private kind(a: ActionInfo): string {
+    let kind = this.kinds.get(a);
+    if (kind === undefined) this.kinds.set(a, (kind = JSON.stringify([this.types.of(a.context), a.principals, a.resources])));
+    return kind;
+  }
+  of(p: Policy): ActionInfo[] {
+    if (this.every) return targetActions(this.s, p);
+    // All that `targetActions` reads of the policy: the scope, and of an entity it names only the type.
+    const entity = (c: EntityScope) => [c.is, c.op, c.target === undefined ? undefined : c.target.type];
+    const key = JSON.stringify([entity(p.principal), entity(p.resource), p.action.op === 'any' ? 0 : [p.action.op, p.action.targets.map((t) => [t.type, t.id])]]);
+    let found = this.known.get(key);
+    if (!found) {
+      const seen = new Set<string>();
+      found = targetActions(this.s, p).filter((a) => { const kind = this.kind(a); return !seen.has(kind) && seen.add(kind); });
+      this.known.set(key, found);
+    }
+    return found;
+  }
 }
 
 // ---------------------------------------------------------------- types, as far as these rules compare them
@@ -327,10 +367,11 @@ function requiredPathType(attrs: Map<string, Attr> | undefined, path: readonly s
 /** Check every temporal condition of every policy; throws the first finding. */
 export function checkTemporalValidity(policies: Policy[], schema: Schema, events: EventSchema): void {
   const s = schema.cedar;
+  const targets = new TargetActions(s);
   for (const p of policies) {
     const facts = leafFacts(p);
     if (!facts.size) continue;
-    const actions = targetActions(s, p);
+    const actions = targets.of(p);
     const scopeOf = { principal: p.principal, resource: p.resource };
     /** The entity types the rule may see as `root` in requests of `action`, in the order of their names. */
     const admitted = (action: ActionInfo, root: 'principal' | 'resource'): string[] =>

@@ -184,7 +184,53 @@ class Gen {
       actions.push({ id: 'All', principals: [], resources: [], context: null, parents: [] });
       for (const a of actions.slice(0, -1)) if (r.chance(0.6)) a.parents.push('All');
     }
+    // A wide world: many more actions. Most are alike in everything a type check reads of a request
+    // environment, and the rest differ from them in one such thing: the context (an attribute more or fewer,
+    // optional or of another type), what the action applies to, or the groups it is in. The type checker
+    // checks a policy once for the actions it cannot tell apart, so these are the worlds that say whether
+    // it tells apart what it must.
+    if (r.chance(0.3)) {
+      this.wide = true;
+      this.tag('world:wide');
+      const shapes = Array.from({ length: 1 + r.int(3) }, () => context());
+      const vary = (c: Attr[]): Attr[] => {
+        const i = r.int(c.length || 1);
+        return r.weighted<() => Attr[]>([
+          [3, () => c.map((a, k) => (k === i ? { ...a, opt: !a.opt } : a))],
+          [2, () => c.filter((_, k) => k !== i)],
+          [2, () => [...c, { name: 'extra', ty: r.pick([LONG, STRING]), opt: r.chance(0.3) }]],
+          [2, () => c.map((a, k) => (k === i && a.ty.k !== 'record' ? { ...a, ty: a.ty.k === 'Long' ? STRING : LONG } : a))],
+          // The same attributes in another order: the same type to Cedar.
+          [1, () => [...c].reverse()],
+        ])();
+      };
+      const groups = r.sample(['Tools', 'Batch', 'Risky', 'Audited'], 1 + r.int(4));
+      groups.forEach((g, k) => actions.push({ id: g, principals: [], resources: [], context: null, parents: k > 0 && r.chance(0.4) ? [groups[r.int(k)]!] : [] }));
+      const all = actions.some((a) => a.id === 'All');
+      const count = 4 + r.int(r.chance(0.2) ? 60 : 20);
+      for (let i = 0; i < count; i++) {
+        const base = r.pick(shapes);
+        actions.push({
+          id: `Tool${i}`,
+          principals: r.weighted([[7, ['User']], [2, ['User', 'Bot']], [1, ['Bot']]]),
+          resources: r.weighted([[8, ['Doc']], [1, ['Doc', 'Team']], [1, ['Team']]]),
+          context: r.chance(0.75) ? base : r.chance(0.1) ? null : vary(base),
+          parents: [...groups.filter(() => r.chance(0.25)), ...(all && r.chance(0.3) ? ['All'] : [])],
+        });
+      }
+    }
     this.world = { ns, entities, actions };
+  }
+  /** Whether the world has many actions (see `makeWorld`). */
+  wide = false;
+  /** The actions a request can name that are `group` or, through any number of groups, in it. */
+  members(group: ActionDecl): ActionDecl[] {
+    const inGroup = new Set([group.id]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const a of this.world.actions) if (!inGroup.has(a.id) && a.parents.some((p) => inGroup.has(p))) { inGroup.add(a.id); grew = true; }
+    }
+    return this.world.actions.filter((a) => inGroup.has(a.id) && a.principals.length > 0);
   }
 
   renderTy(t: Ty): string {
@@ -369,6 +415,8 @@ class Gen {
 
   /** What a policy is written against: the action its scope names (null: any), and the variables in scope. */
   scopeAction: ActionDecl | null = null;
+  /** Every action the policy's scope admits (or, inside a test of `action`, every action the test selects). */
+  admitted: ActionDecl[] = [];
   vars: { name: string; ty: Ty | 'Timepoint' }[] = [];
   /** Optional context attributes a temporal term read, which the Cedar side must guard: `context.input has note`. */
   guards = new Set<string>();
@@ -384,17 +432,27 @@ class Gen {
   }
   /** Context paths of the policy's action with a scalar type, for `context.<path>` terms. */
   contextPaths(): { path: string; ty: Ty; optional: string[] }[] {
-    const out: { path: string; ty: Ty; optional: string[] }[] = [];
-    const walk = (path: string, attrs: Attr[], optional: string[]) => {
-      for (const a of attrs) {
-        const p = `${path}.${a.name}`;
-        const opt = a.opt ? [...optional, `${path} has ${a.name}`] : optional;
-        if (a.ty.k === 'record') walk(p, a.ty.attrs, opt);
-        else out.push({ path: p, ty: a.ty, optional: opt });
-      }
+    type Path = { path: string; ty: Ty; optional: string[] };
+    const of = (action: ActionDecl): Path[] => {
+      const out: Path[] = [];
+      const walk = (path: string, attrs: Attr[], optional: string[]) => {
+        for (const a of attrs) {
+          const p = `${path}.${a.name}`;
+          const opt = a.opt ? [...optional, `${path} has ${a.name}`] : optional;
+          if (a.ty.k === 'record') walk(p, a.ty.attrs, opt);
+          else out.push({ path: p, ty: a.ty, optional: opt });
+        }
+      };
+      if (action.context) walk('context', action.context, []);
+      return out;
     };
-    if (this.scopeAction?.context) walk('context', this.scopeAction.context, []);
-    return out;
+    if (this.scopeAction) return of(this.scopeAction);
+    // A scope that admits several actions: the paths every one of them declares alike.
+    if (!this.wide || !this.admitted.length) return [];
+    const key = (p: Path) => `${p.path} ${JSON.stringify(p.ty)} ${p.optional.join('&')}`;
+    const [first, ...rest] = this.admitted.map((a) => of(a));
+    const others = rest.map((paths) => new Set(paths.map(key)));
+    return first!.filter((p) => others.every((keys) => keys.has(key(p))));
   }
   contextTerm(ty: Ty): string | null {
     const all = this.contextPaths();
@@ -685,8 +743,11 @@ class Gen {
     const ctx = this.contextPaths().filter((p) => p.optional.length === 0);
     const of = (k: string) => ctx.filter((p) => p.ty.k === k);
     const user = this.world.entities.find((e) => e.name === 'User')!;
-    const principalIsUser = a?.principals.length === 1 && a.principals[0] === 'User';
+    const isUser = (x: ActionDecl) => x.principals.length === 1 && x.principals[0] === 'User';
+    const principalIsUser = a ? isUser(a) : this.wide && this.admitted.length > 0 && this.admitted.every(isUser);
     const options: [number, () => string][] = [
+      [this.wide ? 4 : 0, () => this.actionTest()],
+      [this.wide && depth < 2 ? 5 : 0, () => this.actionGuarded(depth)],
       [of('Long').length ? 5 : 0, () => { this.tag('policy:comparison'); return `${r.pick(of('Long')).path}${this.o() || ' '}${r.pick(['<', '<=', '>', '>=', '==', '!='])}${this.o() || ' '}${this.literal(LONG, false)}`; }],
       [of('Long').length ? 2 : 0, () => { this.tag('policy:arithmetic'); const p = r.pick(of('Long')).path; return r.pick([`${p} + 1 > 2`, `${p} - ${p} == 0`, `${p} * 2 < 100`, `-${p} < 0`, `- - ${p} > 0`, `2 * ${p} + 1 != 3`]); }],
       [of('String').length ? 4 : 0, () => { this.tag('policy:string-test'); const p = r.pick(of('String')).path; if (r.chance(0.08)) { this.tag('policy:string-continuation'); return `${p} != "a\\\n      b"`; } return r.pick([`${p} == ${this.literal(STRING, false)}`, `${p} like "a*"`, `${p} like "*"`, `${p} like "a\\*b"`, `${p} != "x"`, `[${this.str('a')}, "b"].contains(${p})`]); }],
@@ -747,6 +808,56 @@ class Gen {
     return expr;
   }
 
+  /** A test of `action` itself: against an action, a list or a group, and the forms Cedar types but nobody writes. */
+  actionTest(): string {
+    const r = this.r;
+    this.tag('policy:action-test');
+    const lit = () => this.action(r.pick(this.world.actions).id);
+    const list = () => `[${r.sample(this.world.actions, 1 + r.int(3)).map((x) => this.action(x.id)).join(', ')}]`;
+    return r.weighted<() => string>([
+      [4, () => `action ${r.pick(['==', '!='])} ${lit()}`],
+      [4, () => `action in ${lit()}`],
+      [4, () => `${r.chance(0.3) ? '!' : ''}(action in ${list()})`],
+      [1, () => `${lit()} ${r.pick(['==', '!=', 'in'])} ${r.pick(['action', lit()])}`],
+      [1, () => `action in [action, ${lit()}]`],
+      [1, () => `${lit()} in [action, ${lit()}]`],
+      [1, () => 'action == action'],
+      [1, () => `${list()}.contains(action)`],
+      [1, () => `action is ${this.q('Action')}`],
+      [1, () => `action is ${this.q('Action')} in ${lit()}`],
+      [1, () => `action has ${r.pick(['name', 'level'])}`],
+      [0.5, () => `action.${r.pick(['name', 'level'])} == 1`],
+      [0.5, () => 'action in principal'],
+      [0.5, () => `principal in ${lit()}`],
+      [0.5, () => `action in ${this.uid('Team', 'g')}`],
+    ])();
+  }
+  /**
+   * A condition written for some of the actions the scope admits, under a test of `action` that selects
+   * them. Cedar types the test True or False in each request environment, so the condition is checked
+   * only where the test holds, and may read what only those actions' contexts declare.
+   */
+  actionGuarded(depth: number): string {
+    const r = this.r;
+    this.tag('policy:action-guarded');
+    const from = this.admitted.length ? this.admitted : this.world.actions.filter((a) => a.principals.length > 0);
+    const groups = this.world.actions.filter((a) => a.principals.length === 0);
+    const kind = r.weighted([[5, 'eq'], [3, 'list'], [groups.length ? 3 : 0, 'group']]);
+    let test: string, chosen: ActionDecl[];
+    if (kind === 'eq') { chosen = [r.pick(from)]; test = `action == ${this.action(chosen[0]!.id)}`; }
+    else if (kind === 'list') { chosen = r.sample(from, 1 + r.int(3)); test = `action in [${chosen.map((x) => this.action(x.id)).join(', ')}]`; }
+    else { const g = r.pick(groups); chosen = this.members(g); test = `action in ${this.action(g.id)}`; }
+    const save = { scopeAction: this.scopeAction, admitted: this.admitted };
+    this.scopeAction = chosen.length === 1 ? chosen[0]! : null;
+    this.admitted = chosen;
+    const body = this.cedarBool(depth + 1);
+    this.scopeAction = save.scopeAction;
+    this.admitted = save.admitted;
+    const otherwise = r.pick(['true', 'false']);
+    // The last form checks the condition where the test does not hold: valid only when it reads nothing of the context.
+    return r.weighted([[4, `(${test} && ${body})`], [3, `(if ${test} then ${body} else ${otherwise})`], [2, `(!(${test}) || ${body})`], [1, `(${test} || ${body})`]]);
+  }
+
   // ------------------------------------------------------------ policies
 
   entityScope(v: 'principal' | 'resource', types: string[]): string {
@@ -775,18 +886,30 @@ class Gen {
     const r = this.r;
     const actions = this.world.actions.filter((a) => a.principals.length > 0);
     // Most policies name one action, so that context paths mean one thing.
-    const form = r.weighted([[10, 'eq'], [2, 'in-list'], [1, 'in-group'], [2, 'any']]);
+    // In a wide world a scope admits several actions as often as one: that is where one check stands for many.
+    const form = r.weighted(this.wide ? [[6, 'eq'], [4, 'in-list'], [4, 'in-group'], [5, 'any']] : [[10, 'eq'], [2, 'in-list'], [1, 'in-group'], [2, 'any']]);
     const one = r.pick(actions);
     this.scopeAction = form === 'eq' ? one : null;
+    this.admitted = form === 'eq' ? [one] : actions;
     this.vars = [];
     this.guards = new Set();
     let actionScope: string;
     this.tag(`policy:action-${form}`);
+    const groups = this.world.actions.filter((a) => a.principals.length === 0);
     if (this.take('unknown-scope-action')) actionScope = `action == ${this.action('Nope')}`;
     else if (form === 'eq') actionScope = `action${this.o() || ' '}==${this.o() || ' '}${this.paren(this.action(one.id))}`;
-    else if (form === 'in-list') actionScope = `action in ${this.paren(`[${this.list(r.sample(actions, 1 + r.int(2)).map((a) => this.paren(this.action(a.id))))}]`)}`;
-    else if (form === 'in-group') { const g = this.world.actions.find((a) => a.id === 'All'); actionScope = g ? `action in ${this.action('All')}` : `action in ${this.action(one.id)}`; }
-    else actionScope = 'action';
+    else if (form === 'in-list') {
+      // Now and then a group among the listed actions, in a wide world.
+      const listed = r.sample(this.wide && r.chance(0.3) ? this.world.actions : actions, 1 + r.int(this.wide ? 4 : 2));
+      this.admitted = [...new Set(listed.flatMap((a) => this.members(a)))];
+      actionScope = `action in ${this.paren(`[${this.list(listed.map((a) => this.paren(this.action(a.id))))}]`)}`;
+    } else if (form === 'in-group') {
+      const g = this.wide ? (groups.length ? r.pick(groups) : undefined) : this.world.actions.find((a) => a.id === 'All');
+      this.admitted = this.members(g ?? one);
+      actionScope = `action in ${this.action((g ?? one).id)}`;
+    } else actionScope = 'action';
+    // Most policies over several actions read what every one of them declares; a few are written for one of them only.
+    if (this.wide && !this.scopeAction && this.admitted.length && r.chance(0.12)) { this.tag('policy:written-for-one-action'); this.scopeAction = r.pick(this.admitted); }
     const principal = this.entityScope('principal', this.scopeAction?.principals ?? ['User']);
     const resource = this.entityScope('resource', this.scopeAction?.resources ?? ['Doc']);
 

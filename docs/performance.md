@@ -39,8 +39,11 @@ change; the column beside each says what was measured.
   from 10 to 10,000 rules; with 200 in scope, 0.92 ms (p99 2.7 ms); with 1,000
   in scope, 6.5 ms (p99 9.3 ms).
 - **Policy load time follows the number of actions, not only the number of
-  rules**: 10,000 rules load in 1.9 s over 50 actions and in 12.5 s over
-  1,000 actions ([Open](#open), 3).
+  rules**, in the run on this page: 10,000 rules load in 1.9 s over 50
+  actions and in 12.5 s over 1,000 actions. Since then the type checker
+  checks a policy once for the actions it cannot tell apart, and the same
+  rules load in about 1.1 s whatever the number of actions
+  ([Open](#open), 3).
 - **Other keys cost nothing**: p50 0.08 to 0.10 ms on a small key among 100
   to 20,000 keys, and 0.22 ms among 10,000 keys holding 1,000,000 events
   between them.
@@ -65,10 +68,11 @@ change; the column beside each says what was measured.
   from the cache: 233 events a second.
 - **The reference's verdicts matched** on all 520 decisions replayed through
   its CLI and all 504 made by its wasm build, determining rules included.
-- **Still open.** Four have a section each under [Open](#open): a count of
+- **Still open.** Three have a section each under [Open](#open): a count of
   distinct values costs what its window holds; the rescanning evaluator reads
-  every event of the key on each decision; policy load time is proportional
-  to rules times actions; a budget deny takes longer on a longer key. Three
+  every event of the key on each decision; a budget deny takes longer on a
+  longer key. (The fourth section there, policy load time in proportion to
+  rules times actions, is fixed since.) Three
   more have their tables in section 6: `like` with a pathological pattern
   (3.0 s for one decision, inside the budget); deeply nested policy text
   overflows the stack; a key stops recording at 86,591 of these events under
@@ -290,7 +294,7 @@ loaded in 1.9 s (2.0 s the second time). The import commit loaded its
 10,000-rule set over 1,000 actions in 2.8 s
 (`bench/results/import-commit-49e7131/`), before the type checker and the
 validator audit. [Open](#open), 3 has the same rules over 10 to 1,000
-actions.
+actions, before and after the change that took the actions out of it.
 
 **How many temporal rules a pinned event schema admits.** The reference
 rewrites every temporal condition to a key-local form when the event schema
@@ -777,7 +781,7 @@ the run on this page.
 | In memory, 1,000,000 events on a key, typical rules: p50 at most 0.2 ms, p99 at most 2 ms | p50 0.078 ms, p99 0.242 ms (windows of 1m to 24h); 0.076 / 0.219 (every window 1m); 0.069 / 0.183 (windows over the whole history). Slowest single decision 28.8 ms. | met |
 | The same for aggregation-heavy rules | p50 1.62 ms, p99 7.67 ms | **not met** |
 | 10,000 rules: decision p99 at most 10 ms | ten in scope: 0.43 ms (pinned), 0.54 ms (no pin); 200 in scope: 2.70 ms; the five-shape set, 10,000 without a pin: 1.33 ms, 5,000 pinned: 0.71 ms | met |
-| 10,000 rules load in at most 2 s (5,000 where a pinned event schema admits no more) | five-shape set over 50 actions: 0.69 s for 5,000 pinned, 1.38 s for 10,000 without the pin; this suite's set, 10,000 over 50 actions: 1.92 s and 2.02 s; over 1,000 actions: 12.5 s | met over 50 actions, at the limit; **not met** over 1,000 actions |
+| 10,000 rules load in at most 2 s (5,000 where a pinned event schema admits no more) | five-shape set over 50 actions: 0.69 s for 5,000 pinned, 1.38 s for 10,000 without the pin; this suite's set, 10,000 over 50 actions: 1.92 s and 2.02 s; over 1,000 actions: 12.5 s, and 1.2 s since ([Open](#open), 3) | met over 50 actions, at the limit, in this run; met from 10 to 1,000 actions since |
 | Postgres, concurrent writers: decision p99 at most 25 ms | many keys: 5.7 ms (1 in flight), 7.0 ms (4), 30.1 ms (16), 31.1 ms (16 from four processes), 108 ms (64); one hot key: 15.9 ms (4), 33.7 ms (16). Test cluster, no durable commit; machine shared. | met up to 4 in flight; **not met** at 16 and above, where the loop is saturated |
 | A decision that runs out of steps is denied within 50 ms | default evaluator: 98.5 to 261.6 ms (slowest decision of each case that ran out); rescanning: 19.1 to 113.0 ms. Since the second security pass, on these cases: 41.7 to 53.5 ms and 4.4 to 76.1 ms; the worst decision the default options allow (`probe-budget-worst`): 141 ms at the median, 168 ms at the slowest | **not met** |
 | Single-digit-millisecond p99 for typical rules on large histories (BRIEF.md) | 0.24 ms at 1,000,000 events | met |
@@ -1023,7 +1027,7 @@ each stored event, where the first table of this section has 80 to 109). A
 stored event also takes about 350 bytes less heap than in the memory figures
 above.
 
-### 3. Policy load time is proportional to rules times actions
+### 3. Policy load time was proportional to rules times actions (fixed since)
 
 `node --expose-gc bench/run.ts --only probe-load-actions`
 
@@ -1061,6 +1065,34 @@ a schema that declares many actions:
   load times of `rules-wide-5k` and `rules-wide-10k`. The proposed target is
   10,000 rules in 2 s; over 1,000 actions it is missed by a factor of 6 to
   8.
+
+**Since then.** Cedar checks a policy in every request environment (each
+action, times the principal and resource types it applies to). The type
+checker now checks it once for all the environments that check cannot tell
+apart (`src/typecheck-envs.ts` says why no verdict or finding can differ), and
+the rules on temporal conditions are checked once for the actions alike in
+all they read. The same probe on the tree before the change and the tree with
+it, three runs of each, alternated, at a load average of 7 to 9 from other
+work (median of the three):
+
+| rules | actions declared | load ms, before | load ms, now |
+| --- | --- | --- | --- |
+| 10,000 | 10 | 1,239 | 1,163 |
+| 10,000 | 50 | 1,702 | 1,021 |
+| 10,000 | 200 | 3,533 | 1,097 |
+| 10,000 | 500 | 7,365 | 1,112 |
+| 10,000 | 1,000 | 13,879 | 1,180 |
+| 10 | 1 | 2.0 | 1.6 |
+| 10 | 1,000 | 50.5 | 38.3 |
+
+- Load time no longer follows the number of actions: the exponent over the
+  last three rows is 0.05.
+- What is left is paid for each rule (parsing is the largest part of it), and
+  for each declared action once (the last row: reading the schema).
+- **Where the time still follows the actions**: a policy that the actions'
+  contexts do tell apart is checked once for each different context it reads,
+  and a policy with a finding is checked in every environment, because each
+  finding names its action. A set with a finding does not load.
 
 ### 4. A decision that runs out of steps takes longer on a longer history
 
