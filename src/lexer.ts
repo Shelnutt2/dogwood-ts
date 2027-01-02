@@ -11,11 +11,10 @@ export class DogwoodError extends Error {}
  * byte-order mark is dropped, a `//` comment ends at LF or CR, and a string
  * takes Rust string-literal escapes (a bare CR is refused; a backslash before
  * LF continues the string after the white space that follows).
- * `lenient` keeps the looser rules trace lines have always been read with.
  */
-export function lex(src: string, lenient = false): Tok[] {
+export function lex(src: string): Tok[] {
   const out: Tok[] = [];
-  let i = !lenient && src.charCodeAt(0) === 0xfeff ? 1 : 0;
+  let i = src.charCodeAt(0) === 0xfeff ? 1 : 0;
   const word = /[A-Za-z_][A-Za-z0-9_]*/y;
   const num = /[0-9]+/y;
   const take = (re: RegExp, at: number): string | null => {
@@ -25,9 +24,9 @@ export function lex(src: string, lenient = false): Tok[] {
   };
   while (i < src.length) {
     const c = src[i]!;
-    if (lenient ? /\s/.test(c) || c === '\uFEFF' : c === ' ' || c === '\t' || c === '\r' || c === '\n') { i++; continue; }
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') { i++; continue; }
     if (src.startsWith('//', i)) {
-      while (i < src.length && src[i] !== '\n' && (lenient || src[i] !== '\r')) i++;
+      while (i < src.length && src[i] !== '\n' && src[i] !== '\r') i++;
       continue;
     }
     const pos = i;
@@ -39,10 +38,10 @@ export function lex(src: string, lenient = false): Tok[] {
         if (i >= src.length) throw new DogwoodError(`unterminated string at ${pos}`);
         const d = src[i++]!;
         if (d === '"') break;
-        if (d === '\r' && !lenient) throw new DogwoodError(`a bare carriage return in a string is not a valid escape (write \\r) at ${i - 1}`);
+        if (d === '\r') throw new DogwoodError(`a bare carriage return in a string is not a valid escape (write \\r) at ${i - 1}`);
         if (d !== '\\') { s += d; continue; }
         const e = src[i++];
-        if (e === '\n' && !lenient) { while (i < src.length && ' \t\n\r'.includes(src[i]!)) i++; continue; }
+        if (e === '\n') { while (i < src.length && ' \t\n\r'.includes(src[i]!)) i++; continue; }
         const simple: Record<string, string> = { n: '\n', t: '\t', r: '\r', '0': '\0', '"': '"', "'": "'", '\\': '\\' };
         if (e === 'u') {
           const m = /\{([0-9a-fA-F_]+)\}/y;
@@ -68,7 +67,7 @@ export function lex(src: string, lenient = false): Tok[] {
     if (c === '?' || c === '$' || c === '@') {
       const w = take(word, i + 1);
       // White space and comments may follow the `@` of an annotation: the parser reads its name.
-      if (!w && c === '@' && !lenient) { out.push({ k: 'punct', v: c, pos }); i++; continue; }
+      if (!w && c === '@') { out.push({ k: 'punct', v: c, pos }); i++; continue; }
       if (!w) throw new DogwoodError(`expected a name after ${c} at ${pos}`);
       out.push({ k: c === '?' ? 'param' : c === '$' ? 'binder' : 'annot', v: w, pos });
       i += 1 + w.length;
