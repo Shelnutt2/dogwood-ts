@@ -442,7 +442,7 @@ machine's, for one process doing nothing else):
 | No pins | 1, of any kind that is not known to be a request (`process(null)` too) | Everyone: there is one key | The same, for the key `[]` |
 | Pins, `MemoryStore` | 699,151 on distinct keys with short ids (8 s); 60,513 with ids of the greatest length (3 s) | Everyone: the store is full of keys that hold a gap (`storeFull`), and the last of those events opened the store-wide gap | `acknowledgeGaps()` (0.4 s); or, with `max_horizon`, `prune(now, { dropEmptyKeys: true })` (0.6 s) a horizon after a first `prune`: these keys have no clock, so that first call is what dates their gaps. `acknowledgeGap('*')` alone does not help |
 | Pins, a store without gap methods | 10,001 on distinct keys (0.3 s) | Every key on that engine (`storeWideGap`) | `acknowledgeGaps()` or `acknowledgeGap('*')`; or, with `max_horizon`, `prune(now)` twice, a horizon apart |
-| Pins, Postgres, reachable | No number: 20,000 left 20,000 rows and no store-wide gap | Decisions on those keys | `acknowledgeGaps()`: about 13 s for 715,000 gaps; `prune()` with `max_horizon` |
+| Pins, Postgres, reachable | No number: 20,000 left 20,000 rows and no store-wide gap | Decisions on those keys | `acknowledgeGaps()`: about 11 s for 715,000 gaps; `prune()` with `max_horizon` |
 | Pins, Postgres, unreachable | 10,001 on distinct keys through one engine (0.5 s) | While it is unreachable, everyone anyway. Afterwards every key on every engine (`storeWideGap`) | `acknowledgeGaps()` on that engine, which clears what it still holds too; or as above |
 
 To use many keys someone has to get history events refused *as* many
@@ -1093,12 +1093,13 @@ every engine on the store sees it.
   gaps of every key no transaction is writing to with one statement, which
   waits for nobody, and then each of the few it passed over under its key's
   lock; the gaps this engine has pending are cleared with them. It resolves
-  with the number cleared. What happens meanwhile: a history event lost after
-  the call stays pending or opens its gap again, and denies; a pending gap
+  with the number cleared. What happens meanwhile: a history event lost once
+  that statement has begun stays pending or is added to its key's gap, which
+  then stands, earlier losses included, and denies; a pending gap
   that another transaction was writing at that moment commits afterwards and
   stands; another engine's pending gaps are its own, and are written when it
   can. So look at `gaps()` afterwards, and call it again if it lists something
-  you meant to clear. 715,000 gaps took about 13 s: a `statement_timeout` or
+  you meant to clear. 715,000 gaps took about 11 s: a `statement_timeout` or
   `query_timeout` on the pool must allow for that (when one strikes, nothing
   is cleared), or use an engine on a pool without them for this one call.
 - **Listing.** `await engine.gaps({ limit? })` (default 1,000; a partial

@@ -782,6 +782,26 @@ test('G-42: acknowledgeGaps clears every idle key without waiting for a busy one
   assert.deepEqual((await engine.process(pay(0, 'b', 1))).decision, ALLOW);
 });
 
+test('G-42: a loss that commits while acknowledgeGaps runs keeps its gap, also when the key had one already', async () => {
+  const { engine, prefix } = await fresh(options);
+  for (const who of ['a', 'b', 'c']) await engine.process(malformed(who));
+  const admin = newPool(1);
+  const client = await admin.connect();
+  try {
+    // Another loss on b, by a transaction that has written and not committed when the acknowledgement reads the table.
+    await client.query('BEGIN');
+    await client.query(`UPDATE public."${prefix}keys" SET gap_count = gap_count + 1 WHERE key = $1`, [keyOf('b')]);
+    const ack = engine.acknowledgeGaps();
+    await new Promise((r) => setTimeout(r, 200));
+    await client.query('COMMIT');
+    assert.equal(await ack, 2);
+  } finally { client.release(); await admin.end(); }
+  assert.deepEqual((await engine.gaps()).map((g) => [g.key, g.count]), [[keyOf('b'), 2]]);
+  assert.equal((await engine.process(pay(0, 'b', 1))).decision!.code, 'history-gap');
+  assert.equal(await engine.acknowledgeGaps(), 1);
+  assert.deepEqual((await engine.process(pay(0, 'b', 1))).decision, ALLOW);
+});
+
 test('G-42: acknowledgeGaps, decisions, losses and prune at once: no deadlock, and every loss after the last acknowledgement denies', async () => {
   const { engine, prefix } = await fresh(options, { maxPendingGaps: 1 });
   const other = attach(options, prefix, {}, { maxPendingGaps: 1 });
