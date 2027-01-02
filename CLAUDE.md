@@ -105,6 +105,8 @@ binaries installed; no Docker):
 - test/store.test.ts, test/store-async.test.ts: the store interface, the in-memory store, `processAsync` ordering
 - test/hardening.test.ts, test/postgres/hardening.pgtest.ts: one regression test per engine, store and
   package finding of the security review, and the history-gap tests
+- test/lost-events.ts: every way the boundary refuses an event, and whether that leaves a gap; a new
+  refusal gets a row
 - test/heap-accounting.ts, test/heap-accounting.test.ts: counted bytes against measured heap (never
   undercounted); test/trace-linearity.test.ts: the trace reader at n and 4n
 - scripts/check-repo-settings.mjs (`npm run check:settings`), scripts/check-release-path.mjs
@@ -194,6 +196,10 @@ binaries installed; no Docker):
   test/heap-accounting.test.ts, on every Node version CI runs.
 - A lost history event always leaves a gap that denies: in the store, or pending in the Postgres
   engine until a confirmed commit settles it, or held by the engine when the store cannot record it.
+- A refused event leaves a gap unless its kind is known to be a decision kind, its pinned fields cannot
+  be read or contradict the request, or its partition key is longer than `MAX_KEY_LENGTH` (requests on
+  such a key are refused too). One refused event costs at most its own key. Text kept with a gap goes
+  through `gapCause`, and a message quotes a caller's text through `quotable`.
 - The release path is `.github/workflows/release.yml`, `.github/CODEOWNERS` and
   `scripts/release-shape.json`. GitHub does not hold back a pull request from the owner's account
   that touches them (docs/repo-settings.md), so an agent session never merges one without the
