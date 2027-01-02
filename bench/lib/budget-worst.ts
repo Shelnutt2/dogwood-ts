@@ -8,7 +8,9 @@
  * default retention limits, the default event schema. Each case is built to
  * spend the whole budget on one row of the charge table (docs/incremental.md,
  * "The step budget"); the long-key cases fill one key as far as the default
- * limits let it grow, and say how far that was. Each case has an engine of
+ * limits let it grow, and say how far that was. A second family puts one long
+ * value, or many, in every place an event can hold one and has a policy set
+ * read it (long-values.ts), whether or not that spends the budget. Each case has an engine of
  * its own, on which the same request is decided several times; the first of
  * those decisions is reported beside the median.
  *
@@ -19,8 +21,9 @@
  */
 import { MemoryStore, parseTraceLine, type Event, type Options } from '../../src/index.ts';
 import { buildEngine, type Driver } from './driver.ts';
+import { LONG, READS, longValues } from './long-values.ts';
 import { summaryText } from './measure.ts';
-import type { ProbeScenario, Reporter, ScenarioResult, Table } from './types.ts';
+import type { ProbeScenario, Reporter, ScenarioResult, Shaped, Table } from './types.ts';
 
 /**
  * The engine's default (`DEFAULT_STEP_BUDGET` in src/budget.ts, which the
@@ -29,13 +32,6 @@ import type { ProbeScenario, Reporter, ScenarioResult, Table } from './types.ts'
  * be a budget deny.
  */
 const DEFAULT_BUDGET = 500_000;
-
-/** One decision to measure: the last event of `trace` is decided; the ones before it are its history. */
-interface Shaped {
-  name: string; schema: string; policies: string; trace: () => Event[]; options?: Partial<Options>;
-  /** A key filled as far as the default limits allow with `history(i)`, one event a second; then `decide(n)` is decided on it. */
-  long?: { history: (i: number) => Event; decide: (n: number) => Event };
-}
 
 const PERMIT = 'permit (principal, action, resource);';
 const A = (name: string) => `App::Action::"${name}"`;
@@ -343,7 +339,11 @@ export function budgetWorst(sc: ProbeScenario, res: ScenarioResult, io: Reporter
     title: 'The largest events the bounds on one event admit, under one unconditional permit: work done before any step is charged',
     columns: ['event', 'decision median ms', 'max ms', 'outcome'], rows: [],
   };
-  res.tables = [worst, admits, largest];
+  const long_: Table = {
+    title: `A long value (${label(LONG)} characters, or many of 16,384) read by ${label(READS)} policies, under the default options`,
+    columns: ['case', 'decision median ms', 'max ms', 'outcome', 'ns a step, where it spent the budget'], rows: [],
+  };
+  res.tables = [worst, long_, admits, largest];
 
   let slowest = { ms: 0, max: 0, name: '' };
   const maxes: number[] = [];
@@ -360,6 +360,19 @@ export function budgetWorst(sc: ProbeScenario, res: ScenarioResult, io: Reporter
   res.metrics['worstBudgetDenyMedianMs'] = round(slowest.ms);
   res.metrics['worstBudgetDenyMaxMs'] = round(Math.max(...maxes));
   res.notes.push(`the slowest budget deny: ${round(slowest.ms)} ms at the median of ${runs} decisions (${round(slowest.max)} ms at most), ${slowest.name}; the slowest single decision of any case: ${round(Math.max(...maxes))} ms`);
+
+  let longest = { ms: 0, max: 0, name: '' };
+  for (const shaped of longValues()) {
+    io.phase(`a long value: ${shaped.name}`);
+    const m = measure(shaped, runs, false, full);
+    const median = mid(m.ms), max = m.ms[m.ms.length - 1]!;
+    if (!m.evaluated) res.notes.push(`a long value: ${shaped.name}: this case is refused, so it measures nothing: ${m.outcome}`);
+    if (median > longest.ms) longest = { ms: median, max, name: shaped.name };
+    long_.rows.push([shaped.name, round(median), round(max), m.outcome.slice(0, 120), m.budgetDeny ? Math.round(median * 1e6 / DEFAULT_BUDGET) : '']);
+    io.partial(res);
+  }
+  res.metrics['longValueWorstMedianMs'] = round(longest.ms);
+  res.notes.push(`the slowest decision that reads a long value: ${round(longest.ms)} ms at the median of ${runs} decisions (${round(longest.max)} ms at most), ${longest.name}`);
 
   for (const shaped of ADMITS) {
     io.phase(`admits: ${shaped.name}`);

@@ -1,4 +1,5 @@
 /** The shapes written to `bench/results/*.json`. `compare.ts` and `report.ts` read nothing else. */
+import type { Event, Options } from '../../src/index.ts';
 import type { Machine } from './machine.ts';
 import type { Summary } from './stats.ts';
 import type { WorkloadSpec } from './workload.ts';
@@ -187,4 +188,11 @@ export interface Reporter {
   phase(name: string): void;
   /** Hand the runner what has been measured so far, in case the budget ends the process. */
   partial(result: ScenarioResult): void;
+}
+
+/** One decision to measure: the last event of `trace` is decided; the ones before it are its history. */
+export interface Shaped {
+  name: string; schema: string; policies: string; trace: () => Event[]; options?: Partial<Options>;
+  /** A key filled as far as the default limits allow with `history(i)`, one event a second; then `decide(n)` is decided on it. */
+  long?: { history: (i: number) => Event; decide: (n: number) => Event };
 }
