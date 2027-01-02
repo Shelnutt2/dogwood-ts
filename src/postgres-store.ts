@@ -390,6 +390,8 @@ export class PostgresStore implements AsyncHistoryStore {
   private maxPendingGaps: number;
   private retry: { timer: ReturnType<typeof setTimeout> | undefined; delay: number; running: Promise<void> | undefined } = { timer: undefined, delay: RETRY_FIRST_MS, running: undefined };
   private closed = false;
+  /** Calls of `acknowledgeGaps` in progress. While there is one, the background retry begins no new write. */
+  private acknowledging = 0;
 
   constructor(options: PostgresStoreOptions) {
     // Own properties only, read once: nothing inherited can pass for an option.
@@ -1085,6 +1087,8 @@ export class PostgresStore implements AsyncHistoryStore {
   private async flush(): Promise<void> {
     const keys = [...this.pending.keys()].sort((a, b) => Number(b === STORE_WIDE) - Number(a === STORE_WIDE));
     for (const key of keys) {
+      // An operator is clearing gaps: what was pending is being acknowledged, not written behind that statement's back.
+      if (this.acknowledging > 0) return;
       const entry = this.pending.get(key);
       if (!entry) continue;
       try { await this.writeNow(key, undefined, 0, false, false); } catch (e) {
@@ -1176,9 +1180,10 @@ export class PostgresStore implements AsyncHistoryStore {
    *
    * Nothing refused after the call is cleared from the pending list: a loss
    * that arrives while this runs stays pending, and denies. Nor is a pending
-   * gap that another transaction (the background retry, a call on the key)
-   * is writing at this moment: it commits after this, and its key has a gap
-   * again. Look at `gaps()` and `pendingGaps()` afterwards.
+   * gap that another transaction (a call on the key, the one write the
+   * background retry may have begun) is writing at this moment: it commits
+   * after this, and its key has a gap again. Look at `gaps()` and
+   * `pendingGaps()` afterwards.
    *
    * No key's lock is taken: the statement locks the rows it clears, each key's
    * before the store-wide one, which is the order every other writer takes
@@ -1191,26 +1196,33 @@ export class PostgresStore implements AsyncHistoryStore {
     // What is acknowledged of the pending list is what is on it now, before the database is asked.
     const acknowledged = [...this.pending].filter(([, entry]) => entry.cause.startsWith(prefix ?? '')).map(([key, entry]): Wrote => ({ key, entry, upTo: entry.total }));
     const { keys } = this.t;
-    const cleared = await this.transaction(async (client) => {
-      this.checkBinding(one(await client.query(`SELECT ${this.bound}`, []), 'binding'));
-      const r = await client.query(
-        `WITH old AS (SELECT key_id FROM ${keys}
-                       WHERE gap_at IS NOT NULL AND ($1::text IS NULL OR left(gap_cause, char_length($1::text)) = $1::text)
-                       ORDER BY (key = '${STORE_WIDE}'), key_id FOR UPDATE),
-              cleared AS (UPDATE ${keys} k SET gap_at = NULL, gap_count = 0, gap_cause = NULL FROM old WHERE k.key_id = old.key_id RETURNING 1)
-         SELECT count(*)::text AS n FROM cleared`,
-        [prefix ?? null],
-      );
-      return int(one(r, 'acknowledge gaps')['n'], 'gaps cleared');
-    });
-    let pending = 0;
-    for (const { key, entry, upTo } of acknowledged) {
-      // Written by another transaction since: it is in the database, and was cleared there or stands.
-      if (this.pending.get(key) !== entry || upTo <= entry.written) continue;
-      this.dealtWith(key, entry, upTo);
-      pending++;
+    this.acknowledging++;
+    try {
+      const cleared = await this.transaction(async (client) => {
+        this.checkBinding(one(await client.query(`SELECT ${this.bound}`, []), 'binding'));
+        const r = await client.query(
+          `WITH old AS (SELECT key_id FROM ${keys}
+                         WHERE gap_at IS NOT NULL AND ($1::text IS NULL OR left(gap_cause, char_length($1::text)) = $1::text)
+                         ORDER BY (key = '${STORE_WIDE}'), key_id FOR UPDATE),
+                cleared AS (UPDATE ${keys} k SET gap_at = NULL, gap_count = 0, gap_cause = NULL FROM old WHERE k.key_id = old.key_id RETURNING 1)
+           SELECT count(*)::text AS n FROM cleared`,
+          [prefix ?? null],
+        );
+        return int(one(r, 'acknowledge gaps')['n'], 'gaps cleared');
+      });
+      let pending = 0;
+      for (const { key, entry, upTo } of acknowledged) {
+        // Written by another transaction since: it is in the database, and was cleared there or stands.
+        if (this.pending.get(key) !== entry || upTo <= entry.written) continue;
+        this.dealtWith(key, entry, upTo);
+        pending++;
+      }
+      return cleared + pending;
+    } finally {
+      this.acknowledging--;
+      // Whatever is still pending is the retry's again.
+      this.schedule();
     }
-    return cleared + pending;
   }
 
   /**
