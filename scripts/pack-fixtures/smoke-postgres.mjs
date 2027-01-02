@@ -43,11 +43,14 @@ function standIn(fingerprint, commitTag) {
   const client = {
     async query(text, values = []) {
       statements.push(text);
-      if (/pg_advisory_xact_lock/.test(text)) return { rows: [{ fingerprint, schema_version: '1' }] };
+      // The lock statement reads nothing: what the store is bound to comes back with the key's row, read under the lock.
+      if (/pg_advisory_xact_lock/.test(text)) { assert.equal(text, 'SELECT pg_advisory_xact_lock($1::bigint)'); return { rows: [{}] }; }
       if (/^\s*UPDATE /.test(text)) return { rows: [], rowCount: 0 };
-      if (/^\s*INSERT INTO .*keys/.test(text)) return { rows: [{ key_id: '1', last_ts: '1700000000', last_seq: '1', live: '1' }], rowCount: 1 };
+      if (/^\s*INSERT INTO .*keys/.test(text)) {
+        return { rows: [{ key_id: '1', last_ts: '1700000000', last_seq: '1', live: '1', bytes: String(values[2]), gap_at: null, gap_count: '0', gap_cause: null, clock: '1700000000', fingerprint, schema_version: '1' }], rowCount: 1 };
+      }
       if (/^\s*SELECT ts::text/.test(text)) return { rows: [] };
-      if (/^\s*INSERT INTO .*events/.test(text)) { assert.equal(values.length, 6); return { rows: [], rowCount: 1 }; }
+      if (/^\s*INSERT INTO .*events/.test(text)) { assert.equal(values.length, 7); return { rows: [], rowCount: 1 }; }
       if (text === 'COMMIT') return { rows: [], command: commitTag };
       return { rows: [], command: text.split(' ')[0] };
     },
@@ -85,8 +88,8 @@ for (const specifier of internals) {
   await assert.rejects(import(specifier), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' }, `${specifier} must not be importable`);
 }
 
-// Validation cannot be switched off through this entry point either. The key the package's own tests
-// use is a symbol in an internal module: the entry exports no symbol, and nothing else is the key.
+// Validation cannot be switched off through this entry point either: it exports no key for that, and the
+// published package has no switch (smoke-internals.mjs proves that by importing the internal files by path).
 assert.deepEqual(Object.keys(postgres).filter((name) => typeof postgres[name] === 'symbol'), [], 'the Postgres entry point exports no symbol');
 const illTyped = { policies: 'permit (principal, action == Ops::Action::"Read", resource) when { principal.nope == 1 };', schema, eventSchema };
 const anyPool = { pool: standIn('', 'COMMIT').pool };

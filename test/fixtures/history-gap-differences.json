@@ -1,0 +1,8 @@
+{
+  "about": "Corpus cases in which the reference allows a request after a history-only event was refused, and dogwood-ts, under its default `onHistoryGap: 'deny'`, denies it. Each is a difference by design (README, \"Deliberate differences from the reference\"). test/conformance.ts replays every corpus case both ways: with `onHistoryGap: 'report'`, which must give the reference's verdicts everywhere, and with the default, which may differ from that only by a `history-gap` denial and only in the cases listed here. A case that starts or stops differing fails the run.",
+  "cases": {
+    "temporal_only/0236_null_required_field_temporal_join": "A `Login` response whose required `input.user` is null is refused at @1. The corpus event schema has no pins, so all history is one partition key, and that key has a gap when bob's `Read` arrives at @30. The reference allows it on bob's own login; the missing response is not what the permit looks for, but the engine cannot know which fact was lost.",
+    "temporal_only/0237_null_field_one_permit_errors": "The same refused `Login` response at @1. The reference allows alice's `Read` at @10 through the second permit, which the lost event does not bear on.",
+    "temporal_only/0238_null_field_forbid_errors_permit_fires": "A `Suspend` response whose required `input.user` is null is refused at @6, and the reference then allows alice's `Read` at @10: the `forbid` on a suspension has nothing to match. This is the case the default exists for: a fact that a `forbid` depends on did not enter history, and the request it would have denied is allowed."
+  }
+}

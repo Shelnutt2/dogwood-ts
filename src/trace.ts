@@ -1,6 +1,15 @@
-/** Events, and Dogwood's `.log` trace format. */
-import { Cursor, DogwoodError, lex } from './lexer.ts';
-import { entity, extension, long, uid, type Value } from './values.ts';
+/**
+ * Events, and Dogwood's `.log` trace format.
+ *
+ * The reader follows the reference's (`interpreter/log_parse.rs`) step for
+ * step, because what a trace line means is whatever the reference reads it
+ * as: it splits on top-level commas and colons, and anything that is not a
+ * recognised value form is a string. A line the reference reads must read
+ * the same here, and a line it refuses must be refused here.
+ */
+import { DogwoodError } from './lexer.ts';
+import { UnreadableValue } from './snapshot.ts';
+import { entity, extension, uid, type Value } from './values.ts';
 
 export type EntityUid = { type: string; id: string };
 export interface EntityData { attrs: Map<string, Value>; parents: EntityUid[]; tags?: Map<string, Value> }
@@ -21,95 +30,387 @@ export interface Event {
   entities: Map<string, EntityData>;
 }
 
-function value(c: Cursor): Value {
-  const t = c.peek();
-  if (c.eat('-')) {
-    const v = value(c);
-    if (typeof v !== 'object' || (v.k !== 'long' && v.k !== 'decimal')) c.fail('expected a number');
-    return { k: v.k, v: -v.v };
+const fail = (m: string): never => { throw new DogwoodError(m); };
+
+/** The reference's limit on the nesting of one value. */
+const MAX_VALUE_DEPTH = 128;
+
+// Rust's `char::is_whitespace` (Unicode White_Space). Not JavaScript's `\s`: that has U+FEFF and lacks U+0085.
+const WS = '\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
+const TRIM = new RegExp(`^[${WS}]+|[${WS}]+$`, 'g');
+const TRIM_START = new RegExp(`^[${WS}]+`);
+const TRIM_END = new RegExp(`[${WS}]+$`);
+const FIRST_WS = new RegExp(`[${WS}]`);
+const trim = (s: string): string => s.replace(TRIM, '');
+
+/** What a value position holds: a value, `null`, or text that claims an extension type Cedar does not accept. */
+type Read = Value | UnreadableValue | null;
+
+/** Split on top-level occurrences of `delim`, ignoring those inside `()`, `[]`, `{}` or double quotes. */
+function splitTopLevel(s: string, delim: string): string[] {
+  const out: string[] = [];
+  let depth = 0, inStr = false, from = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === '\\' && inStr) i++;
+    else if (c === '"') inStr = !inStr;
+    else if (inStr) continue;
+    else if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === delim && depth === 0) { out.push(s.slice(from, i)); from = i + 1; }
   }
-  if (t.k === 'int') {
-    c.next();
-    if (c.eat('.')) return extension('decimal', `${t.v}.${c.next().v}`);
-    return long(BigInt(t.v));
+  out.push(s.slice(from));
+  return out;
+}
+/** Split on the first top-level `delim`, or null. */
+function splitTopLevelOnce(s: string, delim: string): [string, string] | null {
+  let depth = 0, inStr = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === '\\' && inStr) i++;
+    else if (c === '"') inStr = !inStr;
+    else if (inStr) continue;
+    else if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === delim && depth === 0) return [s.slice(0, i), s.slice(i + 1)];
   }
-  if (t.k === 'string') { if (t.stars) c.fail('bad escape'); return c.next().v; }
-  if (c.eat('[')) {
+  return null;
+}
+/** Index of the `)` that closes an already-consumed `(`, honouring nesting and strings; -1 if there is none. */
+function matchingParen(s: string): number {
+  let depth = 0, inStr = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === '\\' && inStr) i++;
+    else if (c === '"') inStr = !inStr;
+    else if (inStr) continue;
+    else if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') {
+      if (depth === 0 && c === ')') return i;
+      depth--;
+    }
+  }
+  return -1;
+}
+/** Index of the `}` that matches the leading `{` of `s`; -1 if there is none. */
+function matchingBrace(s: string): number {
+  let depth = 0, inStr = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === '\\' && inStr) i++;
+    else if (c === '"') inStr = !inStr;
+    else if (inStr) continue;
+    else if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) return i;
+  }
+  return -1;
+}
+/** Index of the first top-level `target`; -1 if there is none. */
+function topLevelChar(s: string, target: string): number {
+  let depth = 0, inStr = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === '\\' && inStr) i++;
+    else if (c === '"') inStr = !inStr;
+    else if (inStr) continue;
+    else if (c === target && depth === 0) return i;
+    else if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+  }
+  return -1;
+}
+/** Index of the first unescaped `"` in `s`; -1 if there is none. */
+function findUnescapedQuote(s: string): number {
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\') i++;
+    else if (s[i] === '"') return i;
+  }
+  return -1;
+}
+/** In `Ns::Type::"id"`, the index of the `::` before the id's opening quote: the one whose string runs to the end of `s`. */
+function findEntityQuoteOpen(s: string): number {
+  for (let from = 0; ;) {
+    const at = s.indexOf('::"', from);
+    if (at < 0) return -1;
+    const close = findUnescapedQuote(s.slice(at + 3));
+    if (close >= 0 && at + 3 + close === s.length - 1) return at;
+    from = at + 3;
+  }
+}
+/** Is `s` exactly one double-quoted string literal? */
+function isOneStringLiteral(s: string): boolean {
+  if (s[0] !== '"') return false;
+  const close = findUnescapedQuote(s.slice(1));
+  return close >= 0 && close + 2 === s.length;
+}
+
+const HEX = /^[0-9a-fA-F]$/;
+/** A code point from hex digits as Rust's `u32::from_str_radix` and `char::from_u32` read them, or null. */
+function scalar(hex: string): string | null {
+  const m = /^\+?([0-9a-fA-F]+)$/.exec(hex);
+  if (!m) return null;
+  const digits = m[1]!.replace(/^0+(?=.)/, '');
+  if (digits.length > 6) return null;
+  const cp = parseInt(digits, 16);
+  return cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? null : String.fromCodePoint(cp);
+}
+/**
+ * Decode the reference's string escapes: `\" \\ \' \n \t \r \0`, `\u{…}` and
+ * `\xHH`. Anything else after a backslash stays as it is written, backslash
+ * included, as the reference leaves it.
+ */
+function unescape(s: string): string {
+  if (!s.includes('\\')) return s;
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c !== '\\') { out += c; continue; }
+    const e = s[++i];
+    switch (e) {
+      case undefined: out += '\\'; break;
+      case '"': case '\\': case '\'': out += e; break;
+      case 'n': out += '\n'; break;
+      case 't': out += '\t'; break;
+      case 'r': out += '\r'; break;
+      case '0': out += '\0'; break;
+      case 'u': {
+        if (s[i + 1] !== '{') { out += '\\u'; break; }
+        const end = s.indexOf('}', i + 2);
+        const hex = s.slice(i + 2, end < 0 ? s.length : end);
+        const decoded = end >= 0 && !hex.startsWith('_') ? scalar(hex.replace(/_/g, '')) : null;
+        out += decoded ?? `\\u{${hex}${end >= 0 ? '}' : ''}`;
+        i = end < 0 ? s.length : end;
+        break;
+      }
+      case 'x': {
+        let hex = '';
+        while (hex.length < 2 && i + 1 < s.length && HEX.test(s[i + 1]!)) hex += s[++i];
+        out += (hex ? scalar(hex) : null) ?? `\\x${hex}`;
+        break;
+      }
+      default: {
+        // One character, which may be a surrogate pair.
+        const cp = s.codePointAt(i)!;
+        out += '\\' + String.fromCodePoint(cp);
+        if (cp > 0xffff) i++;
+      }
+    }
+  }
+  return out;
+}
+function unquote(text: string): string {
+  const s = trim(text);
+  return unescape(s.length >= 2 && s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s);
+}
+
+const I64 = /^[+-]?[0-9]+$/;
+/** What Rust's `str::parse::<i64>` accepts, or null. */
+function i64(s: string): bigint | null {
+  if (!I64.test(s)) return null;
+  const digits = s.replace(/^[+-]?0*(?=.)/, '');
+  if (digits.length > 19) return null;
+  const n = BigInt(s[0] === '+' ? s.slice(1) : s);
+  return n >= -(2n ** 63n) && n < 2n ** 63n ? n : null;
+}
+/** Text with a point that Rust's `str::parse::<f64>` accepts: the reference keeps it as decimal text. */
+const FLOAT = /^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+
+const EXTENSIONS = ['datetime', 'duration', 'ip', 'decimal'] as const;
+/** The value of an extension call, or the text itself when Cedar does not accept it. */
+function extensionOf(name: typeof EXTENSIONS[number], arg: string, shown: string): Value | UnreadableValue {
+  try { return extension(name, arg); } catch (e) {
+    if (!(e instanceof DogwoodError)) throw e;
+    return new UnreadableValue(name === 'ip' ? 'ipaddr' : name, shown);
+  }
+}
+
+function value(text: string, depth: number): Read {
+  if (depth > MAX_VALUE_DEPTH) fail(`logged value nested deeper than the limit of ${MAX_VALUE_DEPTH}`);
+  const s = trim(text);
+  if (s === 'null') return null;
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if (s.length >= 2 && s.startsWith('[') && s.endsWith(']')) {
     const items: Value[] = [];
-    while (!c.eat(']')) { items.push(value(c)); if (!c.is(']')) c.expect(','); }
+    for (const part of splitTopLevel(s.slice(1, -1), ',')) {
+      if (trim(part) !== '') items.push(present(value(part, depth + 1), 'a set element'));
+    }
     return { k: 'set', items };
   }
-  if (c.is('{')) return { k: 'record', fields: fields(c, '{', '}') };
-  if (c.eat('true')) return true;
-  if (c.eat('false')) return false;
-  if (c.is('null')) c.fail('null is not a value');
-  if (c.is('(', 1)) {
-    const name = c.ident();
-    c.expect('(');
-    const s = c.next();
-    c.expect(')');
-    return extension(name, s.v);
+  if (s.length >= 2 && s.startsWith('{') && s.endsWith('}')) {
+    const fields = new Map<string, Value>();
+    const seen = new Set<string>();
+    for (const raw of splitTopLevel(s.slice(1, -1), ',')) {
+      const part = trim(raw);
+      if (part === '') continue;
+      const kv = splitTopLevelOnce(part, ':') ?? fail(`object field \`${part}\` missing \`:\``);
+      const k = unquote(kv[0]);
+      const v = value(kv[1], depth + 1);
+      if (seen.has(k)) fail(`record has a duplicate field \`${k}\``);
+      seen.add(k);
+      // A field written `null` is an absent field.
+      if (v !== null) fields.set(k, v as Value);
+    }
+    return { k: 'record', fields };
   }
-  const u = uidTok(c);
-  return entity(u.type, u.id);
+  if (s.includes('::') && s.endsWith('"')) {
+    const q = findEntityQuoteOpen(s);
+    if (q >= 0) return entity(s.slice(0, q), unquote(s.slice(q + 2)));
+  }
+  for (const name of EXTENSIONS) {
+    if (!s.startsWith(name) || s[name.length] !== '(' || !s.endsWith(')') || s.length < name.length + 2) continue;
+    const arg = trim(s.slice(name.length + 1, -1));
+    if (isOneStringLiteral(arg)) {
+      const inner = unquote(arg);
+      return extensionOf(name, inner, name === 'decimal' ? inner : `${name}(${arg})`);
+    }
+  }
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) return unquote(s);
+  const n = i64(s);
+  if (n !== null) return { k: 'long', v: n };
+  if (s.includes('.') && FLOAT.test(s)) return extensionOf('decimal', s, s);
+  // Anything else is a string, as the reference reads a bare token.
+  return s;
 }
-function uidTok(c: Cursor): EntityUid {
-  const parts = [c.ident()];
-  c.expect('::');
-  while (c.peek().k === 'ident') { parts.push(c.ident()); c.expect('::'); }
-  if (c.peek().k !== 'string') c.fail('expected an entity id');
-  return { type: parts.join('::'), id: c.next().v };
+/** A value where `null` is not one. */
+function present(v: Read, where: string): Value {
+  if (v === null) fail(`null is not a value (${where})`);
+  return v as Value;
 }
-function fields(c: Cursor, open: string, close: string): Map<string, Value> {
+
+/** `field: value, …`: the `scope(…)`, `request_context(…)` and logged groups. */
+function args(src: string): Map<string, Value> {
   const out = new Map<string, Value>();
-  c.expect(open);
-  while (!c.eat(close)) {
-    const k = c.peek().k === 'string' ? c.next().v : c.ident();
-    c.expect(':');
-    if (out.has(k)) c.fail(`duplicate field ${k}`);
-    if (!c.eat('null')) out.set(k, value(c));
-    if (!c.is(close)) c.expect(',');
+  const seen = new Set<string>();
+  for (const raw of splitTopLevel(src, ',')) {
+    const part = trim(raw);
+    if (part === '') continue;
+    const kv = splitTopLevelOnce(part, ':') ?? fail(`argument \`${part}\` missing \`:\``);
+    const key = trim(kv[0]);
+    const v = value(kv[1], 0);
+    if (seen.has(key)) fail(`duplicate field \`${key}\``);
+    seen.add(key);
+    if (v !== null) out.set(key, v as Value);
   }
   return out;
 }
 
-export function parseTraceLine(line: string): Event {
-  const m = /^@(-?\d+)\s+/.exec(line);
-  if (!m) throw new DogwoodError('a trace line starts with @<timestamp>');
-  const c = new Cursor(lex(line.slice(m[0].length)));
-  const ev: Event = { ts: Number(m[1]), ns: '', action: '', kind: '', logged: new Map(), context: new Map(), entities: new Map() };
-  if (c.is('scope')) {
-    c.next();
-    const s = fields(c, '(', ')');
+function entityRef(text: string, what: string): EntityUid {
+  const v = value(text, 0);
+  if (v === null || typeof v !== 'object' || v.k !== 'entity') return fail(`${what} is not an entity ref \`Ns::Type::"id"\``);
+  return { type: v.type, id: v.id };
+}
+
+function entities(src: string): Map<string, EntityData> {
+  const out = new Map<string, EntityData>();
+  for (const raw of splitTopLevel(src, ',')) {
+    const entry = trim(raw);
+    if (entry === '') continue;
+    const brace = topLevelChar(entry, '{');
+    if (brace < 0) fail(`entities entry \`${entry}\` missing an attribute record \`{ ... }\``);
+    const before = entry.slice(0, brace).replace(TRIM_END, '');
+    if (!before.endsWith(':')) fail(`entities entry \`${entry}\` missing \`:\` before \`{\``);
+    const name = trim(before.slice(0, -1));
+    const record = entry.slice(brace);
+    const close = matchingBrace(record);
+    if (close < 0) fail(`entities entry \`${entry}\` has an unterminated \`{ ... }\``);
+    const attrs = value(record.slice(0, close + 1), 0);
+    if (attrs === null || typeof attrs !== 'object' || attrs.k !== 'record') return fail(`entities entry \`${name}\` value is not a \`{ ... }\` record`);
+    const data: EntityData = { attrs: attrs.fields, parents: [] };
+    const rest = trim(record.slice(close + 1));
+    if (rest !== '') {
+      if (!rest.startsWith('in')) fail(`entities entry \`${name}\` has trailing text after its record; expected \`in [ ... ]\`, found \`${rest}\``);
+      const list = rest.slice(2).replace(TRIM_START, '');
+      if (list.length < 2 || !list.startsWith('[') || !list.endsWith(']')) fail(`entities entry \`${name}\` parents must be a bracketed list \`in [ ... ]\`, found \`${list}\``);
+      for (const item of splitTopLevel(list.slice(1, -1), ',')) {
+        if (trim(item) !== '') data.parents.push(entityRef(item, `entities entry \`${name}\` parent \`${trim(item)}\``));
+      }
+    }
+    const key = uid(entityRef(name, `entities entry \`${name}\` key`));
+    if (out.has(key)) fail(`entities envelope has a duplicate uid \`${name}\``);
+    out.set(key, data);
+  }
+  return out;
+}
+
+/**
+ * One line of a trace as an event. Throws `DogwoodError` on a line the
+ * reference refuses to read.
+ *
+ * Two things the reference reads have no `Value` here. Text that claims to
+ * be a decimal or an extension value but is not one Cedar accepts
+ * (`1.50000`, `ip("999.0.0.1")`) is kept as an `UnreadableValue`, and the
+ * engine refuses the event that holds it, as the reference refuses an event
+ * that logs it. A timestamp beyond 2^53 is read (it is a 64-bit integer in
+ * the reference) but is not a safe integer, and the engine refuses that too.
+ */
+export function parseTraceLine(text: string): Event {
+  const line = trim(text);
+  if (!line.startsWith('@')) fail('timepoint must start with `@`');
+  const gap = FIRST_WS.exec(line);
+  if (!gap) fail('expected whitespace after timestamp');
+  const stamp = trim(line.slice(1, gap!.index));
+  const ts = i64(stamp);
+  if (ts === null) return fail(`bad timestamp \`${stamp}\``);
+  let after = trim(line.slice(gap!.index + 1));
+
+  const ev: Event = { ts: Number(ts), ns: '', action: '', kind: '', logged: new Map(), context: new Map(), entities: new Map() };
+  if (after.startsWith('scope(')) {
+    const rest = after.slice(6);
+    const close = rest.indexOf(')');
+    if (close < 0) fail('scope missing `)`');
+    const scope = args(rest.slice(0, close));
     for (const k of ['principal', 'resource'] as const) {
-      const v = s.get(k);
+      const v = scope.get(k);
       if (typeof v === 'object' && v.k === 'entity') ev[k] = { type: v.type, id: v.id };
     }
+    after = trim(rest.slice(close + 1));
   }
-  if (c.is('entities')) {
-    c.next();
-    c.expect('(');
-    while (!c.eat(')')) {
-      const u = uidTok(c);
-      c.expect(':');
-      const data: EntityData = { attrs: fields(c, '{', '}'), parents: [] };
-      if (c.eat('in')) {
-        c.expect('[');
-        while (!c.eat(']')) { data.parents.push(uidTok(c)); if (!c.is(']')) c.expect(','); }
-      }
-      ev.entities.set(uid(u), data);
-      if (!c.is(')')) c.expect(',');
-    }
+  if (after.startsWith('entities(')) {
+    const rest = after.slice(9);
+    const close = matchingParen(rest);
+    if (close < 0) fail('entities missing `)`');
+    ev.entities = entities(rest.slice(0, close));
+    after = trim(rest.slice(close + 1));
   }
-  if (c.is('request_context')) { c.next(); ev.context = fields(c, '(', ')'); }
-  const head = uidTok(c);
-  ev.ns = head.type;
-  ev.action = head.id;
-  c.expect('::');
-  ev.kind = c.ident();
-  ev.logged = fields(c, '(', ')');
-  if (c.peek().k !== 'eof') c.fail('unexpected text after the event');
+  if (after.startsWith('request_context(')) {
+    const rest = after.slice(16);
+    const close = matchingParen(rest);
+    if (close < 0) fail('request_context missing `)`');
+    ev.context = args(rest.slice(0, close));
+    after = trim(rest.slice(close + 1));
+  }
+
+  const open = after.indexOf('(');
+  if (open < 0) fail('event missing `(`');
+  const close = after.lastIndexOf(')');
+  if (close < 0) fail('event missing `)`');
+  if (open >= close) fail('event group `(` and `)` are out of order');
+  const head = trim(after.slice(0, open));
+  const q = head.indexOf('::"');
+  if (q < 0) fail(`event head \`${head}\` is missing a quoted action id`);
+  const idEnd = findUnescapedQuote(head.slice(q + 3));
+  if (idEnd < 0) fail(`event head \`${head}\` has an unterminated action id`);
+  ev.ns = head.slice(0, q);
+  ev.action = unescape(head.slice(q + 3, q + 3 + idEnd));
+  const tail = trim(head.slice(q + 3 + idEnd + 1));
+  const kind = tail.startsWith('::') ? trim(tail.slice(2)) : '';
+  if (kind === '') fail(`event head \`${head}\` is missing a \`::kind\` segment`);
+  ev.kind = kind;
+  ev.logged = args(after.slice(open + 1, close));
   return ev;
 }
-export const parseTrace = (log: string): Event[] =>
-  log.split('\n').map((l) => l.trim()).filter(Boolean).map(parseTraceLine);
+
+/** Every line of a trace, in order. Blank lines are skipped; there is no comment syntax. */
+export function parseTrace(log: string): Event[] {
+  const out: Event[] = [];
+  const lines = (log.startsWith('\uFEFF') ? log.slice(1) : log).split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    if (trim(lines[i]!) === '') continue;
+    try { out.push(parseTraceLine(lines[i]!)); } catch (e) {
+      if (e instanceof DogwoodError) e.message = `line ${i + 1}: ${e.message}`;
+      throw e;
+    }
+  }
+  return out;
+}

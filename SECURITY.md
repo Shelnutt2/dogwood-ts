@@ -50,14 +50,20 @@ reference interpreter that errs toward allowing.
 **Failing open.** Any error, limit or unexpected input that results in an
 allow, or in no decision that a caller could mistake for one. Examples: an
 evaluation error that skips a `forbid`; a policy set that fails validation
-and loads anyway outside the test-only path; a step budget, history limit or
-depth limit that, when reached, allows instead of denying.
+and loads anyway (the published package has no way to skip validation; the
+repository's tests do, through a module that is not shipped); a step budget,
+history limit or depth limit that, when reached, allows instead of denying;
+an allow on a partition key with an open history gap under the default
+`onHistoryGap: 'deny'`; an engine limit or provider failure skipped by
+`onPolicyError: 'skip'`.
 
 **History integrity.** Anything that lets the history a decision depends on
 differ from the events the engine accepted: events silently dropped or
 reordered, history leaking between partitions, an event accepted with a
-timestamp that goes backwards, retention that forgets events a policy's
-window still needs.
+timestamp earlier than its partition key's last one, retention that forgets
+events a policy's window still needs, a stored event that differs from the
+one that was checked, a stored allow replayed for an idempotency key after
+the policies changed or outside the replay age.
 
 **Denial of service from untrusted input.** Events and traces are often
 attacker-influenced. An event, trace, policy or schema that causes unbounded
@@ -79,13 +85,55 @@ that should not be there.
 - **A policy that allows more than its author meant.** The engine evaluates
   what was written.
 - **Behaviour listed under "Deliberate differences from the reference" in
-  README.md.** Those differences all err toward denying.
+  README.md.** Most of those deny where the reference allows. Three do not,
+  and each is stated there: a request that is refused (stamped behind its
+  key's clock, stamped beyond 2^53, or over a limit) is denied but is not in
+  history, where the reference records some of them, so a later policy that
+  forbids on past attempts does not see it; a refused history-only event is
+  missing from history; and with `onHistoryGap: 'report'` nothing denies the
+  key on account of that missing event. A report that one of these allows
+  something the README does not say it allows is a vulnerability.
 - **Running with the safety options turned off** (`onPolicyError: 'skip'`,
-  `monotonicTime: false`). They exist for Cedar compatibility and for replaying
-  recorded traces, and are documented as unsafe. Validation cannot be turned off.
+  `onHistoryGap: 'report'`, `monotonicTime: false`, limits set to `Infinity`).
+  They exist for Cedar compatibility, for the reference's behaviour and for
+  replaying recorded traces, and are documented as unsafe. Validation cannot
+  be turned off.
+- **An idempotency key chosen by the party being authorized.** A key names
+  one request and returns its stored verdict again; it must come from the
+  trusted caller (docs/stores.md, "Idempotent retries").
+- **A host process that is already compromised.** Options and events are read
+  as own properties, so a polluted `Object.prototype` does not change a
+  decision, but code that can replace the package's modules or the `pg` pool
+  can do anything.
 - **Bugs in the Dogwood reference itself.** Report those to
   <https://github.com/dogwood-policy/dogwood>. If dogwood-ts reproduces the
   reference's behaviour and that behaviour is unsafe, report it here as well.
+
+## What a deployment must do
+
+The engine fails closed on what it is given. Three things are the caller's:
+
+- **Act only on `decision.allowed === true`, and look at `recorded`.** A
+  refused event returns `recorded: false` and a reason; it does not throw.
+  Pass `onRefused` so that no refusal goes unseen.
+- **Handle history gaps.** A history-only event that is refused leaves a gap
+  on its partition key, and by default decisions on that key are denied
+  (`code: 'history-gap'`) until the gap ages out of `max_horizon` or an
+  operator acknowledges it. The procedure: find the gap (`engine.gaps()`; the
+  refused event and the reason went to `onRefused`), establish what the lost
+  event was, replay it if it can be corrected, and then call
+  `engine.acknowledgeGap(key)`. Acknowledging without replaying means
+  accepting decisions on history that lacks the event. An event that cannot
+  be attributed to a key opens no gap and is only reported, and so is a
+  refusal whose gap could not be written because the database was
+  unreachable (`outcome.gapError`): alert on both.
+- **Keep the clock that stamps events honest.** In memory that is the `ts` you
+  supply. With the Postgres store it is the database server's clock: a step
+  forwards expires history early and freezes the affected keys' time until
+  real time catches up, which the store reports (`clockAheadSeconds`,
+  `onClockSkew`) but cannot undo.
+
+README.md ("History gaps", "Limits") and docs/stores.md have the details.
 
 ## Verifying a release
 

@@ -2,7 +2,8 @@
 import { randomBytes } from 'node:crypto';
 import pg from 'pg';
 import { PostgresEngine, type PgClient, type PgPool, type PostgresEngineOptions, type PostgresOptions } from '../../src/postgres.ts';
-import { unsafeSetTestHooks, type TestHooks } from '../../src/postgres-store.ts';
+import { unsafeSetTestHooks, type TestHooks } from '../../src/internal/test-hooks.ts';
+export type { TestHooks };
 
 const given = process.env['DOGWOOD_PG_URL'];
 if (!given) {

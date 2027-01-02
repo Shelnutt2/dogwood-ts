@@ -6,6 +6,8 @@ that ship, what each one guarantees, and how to run the Postgres one.
 
 - [Partition keys](#partition-keys)
 - [The interface](#the-interface)
+- [What the engine does before a store sees an event](#what-the-engine-does-before-a-store-sees-an-event)
+- [History gaps](#history-gaps)
 - [The in-memory store](#the-in-memory-store)
   - [`processAsync`: order and waiting](#processasync-order-and-waiting)
 - [The Postgres store](#the-postgres-store)
@@ -18,6 +20,7 @@ that ship, what each one guarantees, and how to run the Postgres one.
   - [Retention](#retention)
   - [Information providers](#information-providers)
   - [Idempotent retries](#idempotent-retries)
+  - [Gaps in the Postgres store](#gaps-in-the-postgres-store)
   - [Schema, versions and the definition fingerprint](#schema-versions-and-the-definition-fingerprint)
   - [Failures: what the caller is told and what the database holds](#failures-what-the-caller-is-told-and-what-the-database-holds)
   - [Operating it](#operating-it)
@@ -49,6 +52,12 @@ import { Engine, MemoryStore, type HistoryStore } from 'dogwood-ts';
 
 interface HistoryStore {
   record(request: RecordRequest): RecordResult;
+  // Optional: how a store takes part in gap tracking and in pruning quiet keys.
+  openGap?(key: string, cause: string, at: number | undefined, retention: Retention): HistoryGap;
+  acknowledgeGap?(key: string): HistoryGap | null;
+  gaps?(): HistoryGap[];
+  gap?(key: string): HistoryGap | null;
+  prune?(now: number, retention: Retention, options?: { dropEmptyKeys?: boolean }): PruneResult;
 }
 interface AsyncHistoryStore {                       // a database
   record(request: RecordRequest<AsyncDecideFn>): Promise<RecordResult>;
@@ -56,12 +65,15 @@ interface AsyncHistoryStore {                       // a database
 
 interface RecordRequest<D = DecideFn> {
   key: string;             // canonical partition key of the event
-  event: Event;            // already passed the engine's conformance check
+  event: Event;            // the engine's own copy; already passed its conformance check
   decide: D | null;        // the pure decision step; null for history-only kinds
-  retention: Retention;    // { maxHorizon?, historyLimit, monotonicTime }
+  retention: Retention;    // { maxHorizon?, historyLimit, monotonicTime, maxEventBytes?, maxWindowBytes? }
+  bytes?: number;          // the event's estimated size, when the caller measured it
+  owned?: boolean;         // the event is the store's to keep without copying
 }
-type DecideFn = (window: HistoryWindow, event: Event) => Decision;
+type DecideFn = (window: HistoryWindow, event: Event, gap?: HistoryGap) => Decision;
 interface HistoryWindow { events: readonly Event[]; start: number }
+interface HistoryGap { key: string; cause: string; at?: number; clearsAt?: number; count: number }
 
 type RecordResult =
   | { recorded: true; decision?: Decision; ts?: number; seq?: number }
@@ -74,26 +86,30 @@ atomic and only the store knows how to make it so. The contract of `record`:
 1. Either the event is in history and, if `decide` was given, it ran over a
    window that ends with that event and holds every earlier live event of the
    key, in order. Or nothing changed and the result says why.
-2. `retention` is enforced by the store: an event older than `maxHorizon`
-   (counted back from the event being recorded) is never in a window; when
-   `historyLimit` is reached the event is refused, and nothing is ever dropped
-   to make room; with `monotonicTime` an event earlier than the last one is
-   refused, and that refusal is marked `nonconforming: true`: the event is at
-   fault, not the store, and the engine words the deny as it words any
-   decision event that does not conform (`nonconforming decision event:
-   timestamp went backwards`). A refusal without the mark (a full store, a
-   failure) is reported with its reason as it is.
+2. `retention` is enforced by the store, per partition key: an event older
+   than `maxHorizon` (counted back from the event being recorded on the same
+   key) is never in a window; when the key holds `historyLimit` events or
+   `maxWindowBytes` bytes the event is refused, and nothing is ever dropped
+   to make room; an event larger than `maxEventBytes` is refused; with
+   `monotonicTime` an event earlier than the key's last one is refused, and
+   that refusal is marked `nonconforming: true`: the event is at fault, not
+   the store, and the engine words the deny as it words any decision event
+   that does not conform (`nonconforming decision event: timestamp went
+   backwards`). A refusal without the mark (a full key, a failure) is
+   reported with its reason as it is. A refused `record` changes nothing: not
+   the key's clock, not its counters, and no event is expired by it.
 3. Throwing (or rejecting) is a refusal. The engine turns it into
    `recorded: false` and, for a decision kind, a deny with the reason.
 4. An asynchronous store serializes calls for one key across all of its
    clients for the whole of record-then-decide.
 
-The engine keeps what does not depend on history: it checks the event's kind
-and conformance to the event schema before any store sees it (an event that
-does not conform is never recorded), computes the key, and supplies `decide`,
-which is a pure function of the window, the loaded policies and the answers of
-any information providers, and turns any evaluation error into a deny. A
-denied request is still recorded: history records attempts.
+The engine keeps what does not depend on history: it copies the event, checks
+the copy's kind and conformance to the event schema before any store sees it
+(an event that does not conform is never recorded), computes the key, and
+supplies `decide`, which is a pure function of the window, the loaded
+policies and the answers of any information providers, and turns any
+evaluation error into a deny. A denied request is still recorded: history
+records attempts.
 
 That includes a request the decision fails closed on before any policy runs
 (`src/request-conformance.ts`): one with no principal or resource in scope
@@ -118,7 +134,111 @@ a `decide` that returns a promise of the final verdict.
 array without moving it: entries before `start` are dead and are not read.
 The window is valid only until the store is next written to.
 
-To use your own synchronous store, pass it as `new Engine({ ..., store })`.
+To use your own synchronous store, pass it as `new Engine({ ..., store })`. A
+store without the optional methods tracks no gaps: under the default
+`onHistoryGap: 'deny'` the engine then reports each refused history event
+with `gapError` (the gap could not be recorded), and `engine.gaps()` and
+`engine.acknowledgeGap()` throw.
+
+## What the engine does before a store sees an event
+
+`process` (of either engine) takes whatever it is handed and never throws or
+rejects for it: anything that is not an event is a refusal with a reason.
+
+- **One copy, read once.** Each field of the caller's object is read exactly
+  once, as an own data property, into a detached copy that has no prototype.
+  Everything after that (the conformance check, the partition key, what is
+  stored, what is decided) uses the copy. Changing the object after the call,
+  or handing in an object whose properties answer differently each time they
+  are read, changes nothing. An accessor property, a non-plain object where
+  plain data belongs, and a `ts` that is not a safe integer are refused.
+- **Payloads, not tags.** A value is checked for what it holds: a `long`,
+  `decimal`, `datetime` or `duration` holds a bigint in the 64-bit range, an
+  entity two strings, a set an array, a record a `Map` with string keys, an
+  `ip` a width, prefix and address that agree. `{ k: 'long', v: 5 }` is not a
+  Long and the event is refused with the reason; it used to compare unequal
+  to every Long without a word.
+- **The reference's bounds on one event**: at most 100,000 values, 16 Mi
+  string characters in all, and 128 levels of nesting (a value that contains
+  itself ends there). Then `maxEventBytes` (default 1 MiB): in memory an
+  estimate of one byte per string character and 16 per value
+  (`estimateBytes`), in Postgres the exact encoded size as well.
+- **Options are read once**, as own properties, into an object without a
+  prototype, when the engine is constructed. Nothing put on
+  `Object.prototype`, before or after, is taken for an option, and changing
+  the options object afterwards changes nothing.
+
+Text in a trace that claims to be a decimal or an extension value but is not
+one Cedar accepts (`1.50000`, `ip("999.0.0.1")`) is kept by the trace reader,
+as the reference keeps it. In a logged field it makes the event nonconforming
+(refused, not recorded). In the request context or in supplied entity data
+the event is recorded and the decision on it fails closed, so a later
+decision sees the attempt. Both stores keep such text exactly.
+
+## History gaps
+
+A history-only event (a `response`, an `error`) that is refused leaves later
+decisions without a fact they may depend on. With `onHistoryGap: 'deny'`,
+the default, the engine records that: a **gap** on the event's partition key.
+README.md ("History gaps") has the behaviour from a caller's side; this is
+the store's side of it.
+
+**What opens one.** A refused history-only event, whatever the reason
+(nonconforming, stamped behind the key's clock, key or store full, too
+large, a store that threw, a commit whose outcome is unknown), provided the
+event can be attributed: its action is declared and every partition pin is
+logged, of the pinned type and equal to the request side. The key is derived
+from those values alone, read from the caller's object one path at a time, so
+an event that is malformed or oversized elsewhere is still attributed. An
+event that cannot be attributed opens nothing, under either setting. A
+refused decision event opens nothing: it is already denied.
+
+**Where it lives.** With the key, in the store: the in-memory store's per-key
+state, or the key's row in Postgres. It has the history's lifetime and every
+engine on the store sees it.
+
+**What it holds.** `at`: a timestamp no earlier than the lost event, namely
+the latest of the event's own timestamp (when usable), the key's clock, and
+an earlier gap's `at`. `cause`: why the latest event was refused. `count`:
+how many since the gap opened. `clearsAt = at + max_horizon + 1`, when the
+event schema declares `max_horizon`.
+
+**What it does.** The store passes the key's open gap to `decide`, and the
+engine returns the gap denial (`code: 'history-gap'`) without evaluating a
+policy or asking a provider. The denied request is recorded as usual.
+
+**When it clears.** When an event is recorded on the key with a timestamp at
+or past `clearsAt` (that event is decided without the gap), when `prune`
+finds the key's clock at or past it, or when `acknowledgeGap(key)` is called.
+The boundary is eviction's: an event stamped `at` is still inside a window at
+`at + max_horizon` and is gone one second later, and so is the gap. Without
+`max_horizon` only `acknowledgeGap` clears it.
+
+**When the gap itself cannot be recorded.** The outcome carries
+`gapError: { key, cause, error }` instead of `gap`, and `onRefused` is told in
+words that the gap could NOT be recorded and that decisions on the key are
+not being denied. That happens with a store that has no `openGap`, and with
+the Postgres store when the database cannot be reached or the gap's own
+transaction fails: the refusal of the event and the failure to record its gap
+usually have the same cause. This residual case is report-only. Alert on it.
+
+**Operating it.**
+
+1. Watch `onRefused`. Every refused event arrives there with its reason and
+   its outcome (`outcome.gap`, or `outcome.gapError`).
+2. `engine.gaps()` lists open gaps; `engine.gap(engine.keyOf(event))` asks
+   about one key.
+3. Decide what the lost event was. If it can be corrected and replayed in
+   order, do that. Then `engine.acknowledgeGap(key)`, which returns what it
+   cleared. Acknowledging without replaying is a statement that decisions on
+   that key may be made without the event.
+4. Or wait: with `max_horizon` the key unlocks by itself once the lost event
+   would have expired.
+
+The cost is availability: whatever gets a history event refused for a key
+(tool output that does not match the schema is the common one) locks that key
+until then. `onHistoryGap: 'report'` turns all of this off: no gap is opened
+and an existing one is not honoured by that engine.
 
 ## The in-memory store
 
@@ -127,22 +247,41 @@ is shared with another process and nothing survives a restart.
 
 - **Indexing.** One log per partition key. A decision is given its key's log
   in place (no copy, no filtering of other keys' events).
-- **`monotonicTime` is global.** An event may not be earlier than the last
-  event recorded under *any* key. This is the reference's rule
-  (`dogwood-ops/src/live.rs`: "one instance is one ordered history") and the
-  prototype's, unchanged.
-- **`max_horizon` eviction is global and costs O(evicted).** Because time is
-  monotonic over the whole store, the oldest event overall sits at the head of
-  an arrival queue and at the head of its own key's log, so expiring it is two
-  index increments. Dead prefixes are trimmed when they reach half of an
-  array, which keeps it amortized constant per evicted event. A key whose
-  last event expires is forgotten. With `monotonicTime: false` nothing is
-  evicted, as before.
-- **`historyLimit` is global.** It counts events over all keys, after
-  eviction. At the limit the event is refused ("history is full") and a
-  request is denied.
-- **The store keeps its own deep copy** of each event, so changing an event
-  object after `process` returns does not rewrite history.
+- **Time is per key.** With `monotonicTime` an event may not be earlier than
+  the last event recorded under *its own* key. Keys do not see each other's
+  events, so there is nothing for an order between keys to mean, and one key
+  stamped ahead (by mistake or on purpose) cannot make another key's events
+  look late. The reference's live authorizer has one clock for the whole
+  instance (`dogwood-ops/src/live.rs`: "one instance is one ordered history")
+  and refuses an event behind it; its `replay` checks no order at all. This
+  store is between the two: as strict as `live.rs` within a key, and
+  indifferent across keys.
+- **`max_horizon` eviction is per key, on write, and costs O(evicted).** When
+  an event is recorded, its key's events older than the horizon (counted back
+  from it) are dropped from the head of that key's log. Dead prefixes are
+  trimmed when they reach half of an array, which keeps it amortized constant
+  per evicted event. Nothing touches a key that is not being written to: its
+  expired events are never visible to a decision (a decision on the key is a
+  write to it) but they stay in memory until `engine.prune(now)` is called.
+  `prune(now, { dropEmptyKeys: true })` also forgets keys with no events and
+  no open gap, and their clocks with them. With `monotonicTime: false`
+  nothing is evicted.
+- **`historyLimit` and `maxWindowBytes` are per key** (defaults 100,000
+  events and 64 MiB), counted after eviction. At either, the key's new events
+  are refused ("history is full") and its requests denied; other keys are not
+  affected. One principal cannot fill the store for the others.
+- **The store as a whole is capped too**: `new MemoryStore({ maxEvents,
+  maxBytes })`, defaults 1,000,000 events and 1 GiB (estimated). These are a
+  guard on the process's memory, and they are shared: many keys together can
+  reach them, and then every key's new events are refused until something
+  expires or is pruned. Size them for your traffic, declare `max_horizon`,
+  and run `prune`.
+- **Nothing is forgotten to make room**, and a refused event changes nothing:
+  expiry is applied only when the event that triggers it is accepted.
+- **Gaps** are per-key state ([History gaps](#history-gaps)). They are gone
+  after a restart, like everything else here.
+- **The store keeps the engine's copy** of each event (see above); handed an
+  event directly, without `owned`, it makes its own deep copy.
 
 `Engine.process` stays synchronous with this store, so in one process
 decisions and appends cannot interleave.
@@ -158,11 +297,11 @@ like this:
   whichever of the two made them, and the store's clock (`monotonicTime`) sees
   timestamps in call order.
 - **The verdict is what may wait.** It is evaluated against its own partition
-  key's history as it stood when the event was appended: a copy of the window
-  is taken at that moment if the verdict cannot be reached at once, so later
-  appends, eviction and compaction do not change what it sees. The decision
-  is made on the store's copy of the event, so changing the event object
-  after the call changes nothing.
+  key's history as it stood when the event was appended. Decisions waiting on
+  one key share a single copy of that key's events: each reads it up to its
+  own event and no further, so later appends, eviction and compaction do not
+  change what it sees. The decision is made on the engine's copy of the
+  event, so changing the event object after the call changes nothing.
 - **Decisions of one partition key are reached one at a time, in call order.**
   While one waits for a provider, later `processAsync` decisions on the same
   key wait behind it and their providers are not asked until their turn.
@@ -182,10 +321,18 @@ one). `test/store-async.test.ts` replays random traces with providers that
 answer after random delays, nothing awaited between calls, and requires the
 outcomes of the synchronous engine on the same calls.
 
-Two costs to know. A decision that has to wait holds a copy of its key's
-window (references to the events, not copies of them) until it is decided, so
-a long queue on a key with a long history costs memory in proportion to both.
-And the queue is unbounded: limit what you put in flight.
+The waiting room is bounded. At most `maxPendingPerKey` decisions (default
+1,000) wait on one key and `maxPending` (default 10,000) in all. A
+`processAsync` call beyond either is still recorded (it is an attempt) and is
+denied at once, with `code: 'queue-full'`, instead of joining the queue. The
+decisions waiting on a key hold one shared copy of its events (references,
+not copies of the events), released when the last of them is decided, so
+memory grows with the key's history plus the number waiting, not with their
+product.
+
+A decision that waits for a provider is decided on history as of its own
+event. An event recorded on the key while it waits (a revocation, say) does
+not affect it; it affects the decisions after it.
 
 ## The Postgres store
 
@@ -208,7 +355,8 @@ const engine = new PostgresEngine(
 );
 await engine.migrate();                      // at deploy time; idempotent
 
-const outcome = await engine.process(event); // never rejects
+const outcome = await engine.process(event); // resolves with a refusal, whatever goes wrong
+if (!outcome.recorded) log(outcome.reason, outcome.gap ?? outcome.gapError);
 if (outcome.decision?.allowed === true) runTheTool();
 
 setInterval(() => engine.prune().catch(log), 10 * 60_000);
@@ -229,9 +377,13 @@ fingerprint), so this entry point needs Node; the core does not.
 plus `ts` and `seq` (the timestamp and per-key sequence number the database
 assigned) when the event was recorded, `replayed: true` when the call was a
 retry that found its event already recorded
-([Idempotent retries](#idempotent-retries)), and `commitUnknown: true` in the
-one case described
+([Idempotent retries](#idempotent-retries)), `clockAheadSeconds` when the
+key's clock is ahead of the database's ([Timestamps](#timestamps)), and
+`commitUnknown: true` in the one case described
 [below](#failures-what-the-caller-is-told-and-what-the-database-holds).
+The event is copied when `process` is called, before anything is awaited:
+what the call checked is what is stored and decided, whatever the caller does
+with its object while the call waits for its key.
 Information providers go in the engine options as they do for `Engine`; there
 is no separate asynchronous method, because `process` already is.
 
@@ -275,7 +427,8 @@ Each of these has a test in `test/postgres/` that fails if it is broken
    strings with NUL or lone surrogates, field order, entities with attributes,
    parents and tags: what a later decision reads is what was recorded.
 7. **A store is bound to one event schema and partition definition.** An
-   engine with a different one is refused, by `migrate`, `process` and `prune`.
+   engine with a different one is refused, by `migrate`, `process`, `prune`
+   and the gap methods. The binding is read with the key's lock held.
 8. **Hash collisions cannot mix histories.** Two keys with the same lock hash
    wait for each other; their events stay apart.
 9. **Information providers are asked inside the transaction, under the key's
@@ -284,8 +437,14 @@ Each of these has a test in `test/postgres/` that fails if it is broken
    in-memory engine records it. A connection lost while a provider is awaited
    is a refusal with nothing recorded.
 10. **A retry with the same idempotency key records and decides nothing**: it
-    returns what the first call committed. The same key with a different event
-    is refused.
+    returns what the first call committed, except that a stored allow is
+    repeated only under the same policies, within the replay age, and on a key
+    with no open gap. The same key with a different event is refused.
+11. **A key's history and one event are bounded in bytes**, and the bound on
+    what a decision loads is enforced by the window query, in the database.
+12. **A gap is recorded even though the event is not**, in a transaction of
+    its own under the key's lock, and every engine on the store denies the
+    key while it is open.
 
 ### The transaction
 
@@ -293,22 +452,23 @@ Each of these has a test in `test/postgres/` that fails if it is broken
 
 | Step | Statement | Notes |
 |---|---|---|
-| 0 | none | Encode the event. One that cannot be stored exactly is refused before any connection is used. |
+| 0 | none | Encode the event. One that cannot be stored exactly, or whose encoding is larger than `maxEventBytes`, is refused before any connection is used. |
 | 1 | `BEGIN ISOLATION LEVEL READ COMMITTED` | |
 | 2 | `SELECT set_config('lock_timeout', $1, true)` | Only with `lockTimeoutMs`. |
-| 3 | `SELECT pg_advisory_xact_lock($1), (SELECT fingerprint FROM meta), (SELECT schema_version FROM meta)` | The key lock, held to the end of the transaction. The same round trip checks the store's binding. |
-| 3a | `SELECT seq, ts, event, decision FROM events JOIN keys ... WHERE key_hash = $1 AND key = $2 AND idem = $3` | Only with an idempotency key. If the row exists the transaction ends here: its contents are the answer (or a refusal, if the stored event is another one). |
-| 4 | `UPDATE keys SET last_ts = GREATEST(last_ts, <db clock>), last_seq = last_seq + 1, live = live + 1 WHERE key_hash = $1 AND key = $2 RETURNING ...` and, for a key seen for the first time, `INSERT INTO keys ... RETURNING ...` | The stamp. `<db clock>` is `floor(extract(epoch FROM clock_timestamp()))::bigint`. |
-| 5 | `DELETE FROM events WHERE key_id = $1 AND seq < (first seq with ts >= cutoff)` | Only with `max_horizon`. Walks the key's primary key from its oldest event and stops at the first live one: O(deleted). |
-| 6 | `SELECT ts, event FROM events WHERE key_id = $1 [AND ts >= cutoff] ORDER BY seq LIMIT historyLimit` | Decision kinds only. The window. |
-| 7 | none | `decide(window + this event)`: the engine's decision step, in this process. Information providers are asked and awaited here, with the key locked and the transaction open. |
-| 8 | `INSERT INTO events (key_id, seq, ts, event, decision, idem) VALUES (...)` | The event and the decision made about it, together, with the idempotency key if there is one. |
+| 3 | `SELECT pg_advisory_xact_lock($1)` | The key lock, held to the end of the transaction. It reads nothing else: a statement sees the database as it was when the statement started, which is before it waited. |
+| 3a | `SELECT <binding>, <db clock>, k.last_ts, k.gap_at, e.seq, e.ts, e.event, e.decision, e.policy FROM keys k LEFT JOIN events e ... WHERE k.key_hash = $1 AND k.key = $2 AND e.idem = $3` | Only with an idempotency key. If the row exists the transaction ends here: its contents are the answer, or a refusal if the stored event is another one, or a deny if it is an allow that may not be repeated. |
+| 4 | `UPDATE keys SET last_ts = GREATEST(last_ts, <db clock>), last_seq = last_seq + 1, live = live + 1, bytes = bytes + $3 WHERE key_hash = $1 AND key = $2 RETURNING ..., gap_at, gap_count, gap_cause, <db clock>, <binding>` and, for a key seen for the first time, `INSERT INTO keys ... RETURNING ...` | The stamp. `<db clock>` is `floor(extract(epoch FROM clock_timestamp()))::bigint`. `<binding>` is the store's fingerprint and schema version, read here, under the lock, and checked before anything else happens. |
+| 5 | `WITH gone AS (DELETE FROM events WHERE key_id = $1 AND seq < (first seq with ts >= cutoff) RETURNING octet_length(event)) UPDATE keys SET live = live - count, bytes = bytes - sum ...` | Only with `max_horizon`. Walks the key's primary key from its oldest event and stops at the first live one: O(deleted). |
+| 5a | `UPDATE keys SET gap_at = NULL, gap_count = 0, gap_cause = NULL WHERE key_id = $1` | Only when the key has a gap and the stamp is at or past its `clearsAt`. |
+| 6 | `SELECT ts, CASE WHEN run <= $b THEN event END FROM (SELECT ..., sum(octet_length(event)) OVER (ORDER BY seq) AS run FROM events WHERE key_id = $1 [AND ts >= cutoff] ORDER BY seq LIMIT historyLimit) w WHERE run - size <= $b ORDER BY seq` | Decision kinds only. The window, bounded in rows and in bytes by the query: the first row that takes the running total past the bound comes back without its event, as the sign that there is more, and nothing after it comes back at all. |
+| 7 | none | `decide(window + this event, gap)`: the engine's decision step, in this process. With an open gap it is the gap denial, and no provider is asked. Otherwise information providers are asked and awaited here, with the key locked and the transaction open. |
+| 8 | `INSERT INTO events (key_id, seq, ts, event, decision, idem, policy) VALUES (...)` | The event and the decision made about it, together, with the idempotency key if there is one and, for a decision, the fingerprint of what decided it. |
 | 9 | `COMMIT` | The result is returned only if the server answers with the `COMMIT` tag. |
 
 Six or seven round trips for a decision, five or six for a history-only event;
 one more with an idempotency key.
-If the key is full (`historyLimit`) the transaction is rolled back after step 5
-and the event refused.
+If the key is full (`historyLimit` events, or `maxWindowBytes` bytes) the
+transaction is rolled back after step 5 and the event refused.
 
 The decision is computed over the stored form of the event: the event is
 encoded once, and the text that is inserted is also what is decoded and put
@@ -333,10 +493,14 @@ and no two of them hold the lock at once.
   changes visible to new snapshots before it releases that transaction's
   locks, so whoever gets the lock next can see everything its predecessor did.
 - In READ COMMITTED every statement takes a new snapshot when it starts. Steps
-  4 to 8 are separate statements that start after step 3 returned, so each
+  3a to 8 are separate statements that start after step 3 returned, so each
   sees every earlier holder's committed work. That is the whole argument, and
-  it is why the lock is a statement of its own and the window is not read in
-  the same statement as the lock.
+  it is why the lock is a statement of its own and nothing is read in the
+  same statement as the lock: not the window, and not what the store is bound
+  to. (The binding used to be read by the lock statement, on a snapshot from
+  before the wait. A store re-bound while a call waited for its key was then
+  written to under the old definition. `hardening.pgtest.ts` holds a key,
+  re-binds the store and requires the waiting call to be refused.)
 - In REPEATABLE READ or SERIALIZABLE the snapshot is taken by the first
   statement, which is the one that waits for the lock, so a waiter would
   decide over history from before it started waiting (or fail with a
@@ -376,6 +540,21 @@ wait for the lock).
   goes back. While it stands still, windows on that key are measured from the
   clamped time, so an event can stay inside a window longer than it should by
   at most the size of the step. That errs towards seeing more history.
+- If the database clock steps **forwards** and comes back (a bad time source,
+  a failover to a server whose clock is ahead), every key stamped meanwhile
+  keeps the later time: the clamp above holds it there, and its events are
+  all stamped with that same second until real time catches up. On such a
+  key a window such as `within 1h` does not move: what was inside it stays
+  inside. That errs towards seeing more history, so a `forbid` keeps firing
+  and a rate limit keeps counting; a `permit` that needs something recent
+  keeps being satisfied by what was recent when the clock jumped. The clamp
+  is not relaxed (a key's time must not run backwards), so the store says so
+  instead: every outcome on such a key carries `clockAheadSeconds`, and
+  `onClockSkew({ key, aheadSeconds, ts })` is called when that is more than
+  `clockSkewToleranceSeconds` (default 60). Treat it as an alert about the
+  database's clock. While the clock is ahead nothing can tell: the store has
+  no second clock to compare with, and events recorded then, and `prune()`
+  run then, take the wrong time at face value. Old events expire early.
 - Many events share one second. `seq`, a per-key counter incremented under the
   lock, orders them; the window is read `ORDER BY seq`, and `previous` means
   the event with the next lower `seq`.
@@ -384,11 +563,12 @@ wait for the lock).
 - The client's `ts` plays no part: it is zeroed before the conformance check
   and is not among the parameters of any statement.
 - The test suites need to replay traces that carry their own timestamps, and
-  to simulate a clock that steps back. `unsafeSetTestHooks` in
-  `src/postgres-store.ts` replaces the clock with a function. It is not
-  exported from `dogwood-ts/postgres`, and the package's `exports` map does
-  not expose the module it lives in. There is no option, environment variable
-  or constructor argument that reaches it.
+  to simulate a clock that steps. In the repository, `src/internal/test-hooks.ts`
+  lets a test replace a store's clock with a function. That module is not
+  published: the build puts an inert stub in its place in `dist/` (a store
+  has no hooks and there is nothing to set), and `npm run pack:check` proves
+  it from the installed tarball by importing every shipped file by path.
+  There is no option, environment variable or constructor argument either.
 
 ### Retention
 
@@ -405,9 +585,10 @@ looks further back than `H`):
   advances the key's clock to the database clock, then deletes what is older
   than that minus `H`. Advancing the clock first is what makes the deletion
   safe if the database clock later steps back: no later stamp on the key can
-  be earlier than the one the deletion was measured from.
+  be earlier than the one the deletion was measured from. It also clears the
+  gaps of keys whose clock has passed them.
 - `prune({ dropEmptyKeys: true })` also deletes the bookkeeping row of a key
-  that has no events left. That row is what remembers the key's last stamp,
+  that has no events left and no open gap. That row is what remembers the key's last stamp,
   so after dropping it a key that comes back starts from the clock again. With
   no events left there is nothing for a new stamp to be out of order with, but
   if you need stamps to be monotonic per key for all time (for an audit trail
@@ -416,13 +597,27 @@ looks further back than `H`):
 Without `max_horizon` nothing is ever deleted, `prune()` does nothing, and
 `historyLimit` is what stops a key growing for ever.
 
-**`historyLimit` is per key here** (default 100,000). When a key holds that
-many live events, a new one is refused ("history is full"), a request on it is
-denied, and the transaction is rolled back so that the refusal changes
-nothing. The window query carries the same limit, so a decision never reads
-more than `historyLimit` rows even if the counter has been tampered with. A
-global count would need a lock that every key shares. Total size is yours to
-manage: declare `max_horizon` and run `prune()`.
+**`historyLimit` is per key** (default 100,000), as in the in-memory store.
+When a key holds that many live events, a new one is refused ("history is
+full"), a request on it is denied, and the transaction is rolled back so that
+the refusal changes nothing. The window query carries the same limit, so a
+decision never reads more than `historyLimit` rows even if the counter has
+been tampered with.
+
+**Bytes are bounded too.** `maxEventBytes` (default 1 MiB) is checked against
+the encoded event before a connection is used. `maxWindowBytes` (default
+64 MiB) bounds the encoded bytes of one key's live events: the key's row
+keeps the total (`bytes`) under the lock and a write that would pass the
+bound is refused; and the window query stops at the bound by itself (step 6),
+so the rows beyond it never leave the database, whatever the counter says.
+Without these, one principal logging 1 MB events could make every decision
+on its key load gigabytes. A decoded window takes several times its encoded
+size in the Node heap; size `maxWindowBytes` and the process's memory
+together.
+
+There is no bound on the store as a whole: a global count would need a lock
+that every key shares. Total size is yours to manage: declare `max_horizon`
+and run `prune()`.
 
 ### Information providers
 
@@ -489,13 +684,25 @@ if (outcome.commitUnknown) {
 ```
 
 An idempotency key names one event of one partition key: printable ASCII, 1 to
-128 characters, chosen by the caller (a request id). With one:
+128 characters. **It must be chosen by your own trusted code** (a request id
+the gateway assigns), never by the party being authorized: whoever can choose
+it can ask for an earlier allow of the same event again without a new
+decision being made. With one:
 
 - If that partition key's history already holds an event recorded under the
   key, the call records nothing, stamps nothing, asks no provider and decides
-  nothing. It returns the stored `ts`, `seq` and decision, with
-  `replayed: true`. A denied request replays as denied; a history-only event
-  replays as recorded.
+  nothing. It returns the stored `ts` and `seq`, with `replayed: true`, and:
+  - a history-only event replays as recorded;
+  - a denied request replays as denied, always;
+  - an allowed request replays as allowed only while the allow is still this
+    engine's to repeat: it was decided under the same policies, schemas and
+    verdict-changing options (a SHA-256 over them is stored with every
+    decision), it is no more than `maxReplayAgeSeconds` old on the database
+    clock (default 300), it is not stamped ahead of the database clock, and
+    the key has no open gap (under `onHistoryGap: 'deny'`). Otherwise the
+    answer is `recorded: true, replayed: true` with a deny whose `code` is
+    `stale-replay` and whose error says which of these it was. Nothing is
+    decided again: re-deciding would need the event recorded a second time.
 - If the stored event is not the one now presented (anything but its
   timestamp differs), the call is refused:
   `the idempotency key was already used for a different event on this partition key`.
@@ -512,9 +719,16 @@ key: one records, the others replay. A unique index on
 What to know before relying on it:
 
 - **A replayed allow is the first call's grant, returned again.** It is not a
-  new decision and nothing new is recorded. Use a key once per logical
-  request, and treat whoever can present a key as able to read that request's
-  verdict again.
+  new decision and nothing new is recorded, so it can be an allow that a
+  fresh decision would no longer give: the key may have filled since, or a
+  later event may have changed the answer. That is what a retry means (the
+  first call's answer, for the first call's request), and it is why the key
+  must be yours, why the age is bounded, and why a policy change or a gap
+  ends it. Use a key once per logical request.
+- **After a deploy that changes policies, retries of earlier allows are
+  denied** (`stale-replay`) until the caller makes the request anew. Replicas
+  running different policy sets deny each other's replays for the same
+  reason.
 - **The key is remembered as long as the event is kept.** Once `max_horizon`
   has expired the event and a write to the partition key or `prune()` has
   deleted it, the same idempotency key is a new event. Until it is deleted
@@ -527,6 +741,42 @@ What to know before relying on it:
 - The in-memory store has no idempotency keys: one process with no commit to
   lose has nothing to retry.
 
+### Gaps in the Postgres store
+
+[History gaps](#history-gaps) describes what a gap is. Here it lives in the
+key's row (`gap_at`, `gap_count`, `gap_cause`), so it survives restarts and
+every engine on the store sees it.
+
+- **Opening.** The refused event's transaction has rolled back (or never
+  started) by the time the engine knows it was refused, so the gap is
+  written by a short transaction of its own: take the key's lock, check the
+  binding, and set `gap_at = GREATEST(gap_at, last_ts, <db clock>)`,
+  `gap_count = gap_count + 1`, `gap_cause` on the key's row, creating the row
+  if the key has never recorded anything. The event is absent and the gap is
+  present.
+- **If that transaction fails** (the database is unreachable, the lock wait
+  times out, its commit is not confirmed), the outcome has `gapError` and
+  `onRefused` says the gap could not be recorded. Nothing is denying the key
+  on account of the lost event. There is no local fallback on purpose: a gap
+  remembered by one process would be honoured by one replica and not the
+  others, and be lost at its restart.
+- **Honouring.** The stamp statement (step 4) returns the key's gap; while it
+  is open the engine's gap denial is what is stored and returned. An engine
+  with `onHistoryGap: 'report'` ignores a gap it finds and opens none.
+- **Clearing.** By the first write to the key stamped at or past `clearsAt`
+  (step 5a), by `prune()` for keys nobody writes to, or by
+  `await engine.acknowledgeGap(key)`: one transaction under the key's lock
+  that returns the gap it cleared, or null. `prune({ dropEmptyKeys: true })`
+  never drops a key whose gap is open.
+- **Listing.** `await engine.gaps({ limit? })` (default 1,000; a partial
+  index covers it) and `await engine.gap(key)`. A gap whose `clearsAt` the
+  database clock has passed is not listed, whether or not it has been cleared
+  from the row yet.
+- **Replays.** A retry with an idempotency key does not return a stored allow
+  for a key with an open gap.
+- **`commitUnknown` on a history-only event opens a gap.** The event may in
+  fact be there; the gap says it may not be.
+
 ### Schema, versions and the definition fingerprint
 
 `migrate()` creates, under `schema` and `prefix` (defaults `public`,
@@ -535,10 +785,12 @@ What to know before relying on it:
 ```sql
 dogwood_meta   (singleton, schema_version, fingerprint, definition, created_at, updated_at)
 dogwood_keys   (key_id identity primary key, key_hash bigint, key text collate "C",
-                last_ts bigint, last_seq bigint, live bigint)
+                last_ts bigint, last_seq bigint, live bigint, bytes bigint,
+                gap_at bigint, gap_count bigint, gap_cause text)
                 index dogwood_keys_hash_idx (key_hash)
+                index dogwood_keys_gap_idx (key_id) where gap_at is not null
 dogwood_events (key_id references dogwood_keys, seq bigint, ts bigint, event text, decision text,
-                idem text collate "C", primary key (key_id, seq))
+                idem text collate "C", policy text collate "C", primary key (key_id, seq))
                 unique index dogwood_events_idem_idx (key_id, idem) where idem is not null
 ```
 
@@ -547,10 +799,20 @@ compound values are tagged arrays and integers are strings, so nothing is lost
 to JSON numbers or key reordering). It is `text`, not `jsonb`, because `jsonb`
 cannot hold `\u0000` and normalizes what it stores. Cast it in ad hoc queries
 (`event::json`) if you want to look inside. `decision` is
-`{"allowed":…,"rules":[…],"errors":[…]}` for decision kinds and NULL otherwise.
-`idem` is the caller's idempotency key, or NULL.
-`live` is the number of events the key currently holds, kept under the key
-lock so that the limit check does not count rows.
+`{"allowed":…,"rules":[…],"errors":[…]}` (with `"code"` when the engine denied
+for a limit or a gap) for decision kinds and NULL otherwise.
+`idem` is the caller's idempotency key, or NULL. `policy` is the SHA-256 of
+the policies, schemas and verdict-changing options the decision was made
+under, which is what a replay compares.
+`live` and `bytes` are the number and encoded size of the events the key
+currently holds, kept under the key lock so that the limit checks do not
+count rows. `gap_at`, `gap_count` and `gap_cause` are the key's open gap.
+
+Nothing has been released, so these columns are part of schema version 1.
+`migrate()` creates them; it does not alter a version 1 store created by an
+earlier development build (one without them fails on its first statement
+with the database's "column does not exist"). Start such a store again under
+another `prefix`.
 
 `migrate()` is idempotent and safe to run from several processes at once (it
 takes an advisory lock of its own). It is versioned: `schema_version` is 1; a
@@ -567,8 +829,8 @@ canonical description (`storeDefinition`) of:
 - the partition pins, in key order;
 - the versions of the key encoding and the event encoding.
 
-Every transaction compares it (in the same statement that takes the key
-lock), and a mismatch is a refusal: an engine with different pins would file
+Every transaction compares it, in its first statement after the one that
+takes the key lock, and a mismatch is a refusal: an engine with different pins would file
 events under different keys, and one with a shorter `max_horizon` would delete
 what another still needs. Comments and whitespace in the event schema do not
 matter; anything else in it does.
@@ -579,7 +841,8 @@ load, not what is stored), and engine options such as `historyLimit`. Two
 consequences to know: replicas with different `historyLimit` values each apply
 their own; and if you change the type of an action's input in the Cedar
 schema, events recorded under the old type stay in history as they were
-recorded.
+recorded. (The policies and schemas do have a fingerprint of their own, kept
+with each decision: see [Idempotent retries](#idempotent-retries).)
 
 To change the event schema of a store that holds history, either start a new
 store (another `prefix`) or, after checking that the stored history still
@@ -589,23 +852,37 @@ with the old schema are refused from then on.
 
 ### Failures: what the caller is told and what the database holds
 
-`process` never rejects. Whatever goes wrong, the outcome has
-`recorded: false` and a `reason`, and for a decision kind a deny.
+`process` resolves with an outcome whatever goes wrong: `recorded: false` and
+a `reason`, and for a decision kind a deny. That includes being handed
+something that is not an event (`null`, a number), and a failure that throws
+a value which cannot be turned into text. (Both used to escape: `process(null)`
+threw a `TypeError`, and a thrown object without a prototype rejected the
+promise.) What `onRefused` and `onClockSkew` throw is ignored. The operator
+calls do reject when they fail: `migrate`, `prune`, `history`, `gaps`, `gap`
+and `acknowledgeGap`.
+
+For a history-only event, every refusal in this table also opens a gap on the
+event's key (or reports `gapError`) under the default `onHistoryGap: 'deny'`,
+unless the event could not be attributed to a key.
 
 | What happened | Caller is told | In the database |
 |---|---|---|
+| Not an event, or not plain well-formed data | refusal, no transaction opened | nothing |
 | Event does not conform, unknown kind or action | refusal, no transaction opened | nothing |
-| Event holds something that cannot be stored exactly | refusal, no transaction opened | nothing |
+| Event larger than `maxEventBytes`, or over the bounds on one event | refusal, no transaction opened | nothing |
 | No connection, pool exhausted, query timeout | refusal | nothing (rolled back, or never started) |
 | Waited longer than `lockTimeoutMs` (or the connection's `lock_timeout`) for the key | refusal | nothing |
 | Store not migrated, newer schema version, other fingerprint | refusal | nothing |
-| Key is full (`historyLimit`) | refusal ("history is full") | nothing (rolled back) |
+| Key is full (`historyLimit` events or `maxWindowBytes` bytes) | refusal ("history is full") | nothing (rolled back) |
+| More calls waiting on the key, or in all, than `maxPendingPerKey` / `maxPending` | refusal, `code: 'queue-full'`, no transaction opened | nothing |
+| The key has an open gap | deny, `code: 'history-gap'`, `recorded: true` | the event, with the deny |
 | Any statement fails, or the process dies mid-transaction | refusal, or no answer | nothing (rolled back by the server) |
-| Policy evaluation error (step budget, a failing policy) | deny with the error, `recorded: true` | the event, with the deny |
+| Policy evaluation error (a failing policy), or an engine limit (step budget: `code: 'step-budget'`) | deny with the error, `recorded: true` | the event, with the deny |
 | An information provider fails, rejects or runs out of time | deny with the provider's error, `recorded: true` | the event, with the deny |
 | Connection lost, or session ended by the server, while a provider is awaited | refusal | nothing (the server rolled back) |
 | Idempotency key already used for a different event, or not a valid key | refusal | nothing new |
-| Idempotency key already used for this event | the stored outcome, `replayed: true` | nothing new |
+| Idempotency key already used for this event | the stored outcome, `replayed: true`; for a stored allow that may not be repeated, a deny with `code: 'stale-replay'` | nothing new |
+| The pool throws when the connection is given back, after COMMIT was confirmed | the outcome of the committed transaction | the event |
 | COMMIT answered with anything but `COMMIT` | refusal, `commitUnknown: true` | nothing |
 | **Connection lost while COMMIT was in flight** | refusal, `commitUnknown: true` | **unknown: the event may be there** |
 
@@ -663,17 +940,28 @@ call `process` again with the same event and the same
   primary's memory, which is fine: every transaction that held one died with
   it. Two primaries accepting writes at once (split brain) breaks
   serialization; fence the old one.
-- **Clock.** Keep the database server's clock disciplined. The store tolerates
-  steps backwards (see [Timestamps](#timestamps)); a clock that jumps far
-  *forwards* expires history early, as it would anywhere.
+- **Clock.** Keep the database server's clock disciplined; it is the one
+  clock the store trusts. A step backwards holds the affected keys' time
+  still until the clock catches up. A step *forwards* expires history early
+  and, once corrected, leaves the keys stamped meanwhile ahead of the clock:
+  their outcomes carry `clockAheadSeconds`, and `onClockSkew` is called past
+  `clockSkewToleranceSeconds`. Alert on `onClockSkew`. See
+  [Timestamps](#timestamps).
+- **Refusals and gaps.** Pass `onRefused` and alert on it, and on
+  `outcome.gapError` above all. Have a procedure for
+  [gaps](#gaps-in-the-postgres-store): by default a refused history event
+  locks its key until the gap ages out or `acknowledgeGap` is called.
+- **Idempotency keys** are assigned by your gateway, not taken from the
+  party being authorized. See [Idempotent retries](#idempotent-retries).
 - **Deploys.** Run `migrate()` before starting engines on a new version.
   Changing policies needs nothing. Changing the event schema is a fingerprint
   change: see above.
 - **Looking at history.** `engine.history(engine.keyOf(event))` returns a
   key's stored events and decisions, decoded. It is a plain snapshot read, for
   audit and debugging.
-- **Editing the tables by hand** is at your own risk: keep `keys.live` equal to
-  the number of rows and never reuse a `seq`.
+- **Editing the tables by hand** is at your own risk: keep `keys.live` and
+  `keys.bytes` equal to the number and total `octet_length(event)` of the
+  key's rows, and never reuse a `seq`.
 
 ### Limits
 
@@ -693,7 +981,16 @@ call `process` again with the same event and the same
   for as long as the event is retained.
 - **The keys table only grows** unless you run `prune({ dropEmptyKeys: true })`.
   It is one small row per key ever seen.
-- **`historyLimit` is per key**, not a bound on the whole store.
+- **`historyLimit` and `maxWindowBytes` are per key**, not bounds on the
+  whole store.
+- **The local queue is bounded** (`maxPendingPerKey`, `maxPending`): calls
+  beyond it are refused at once, before a connection is used.
+- **A driver result without a command tag counts as a confirmed COMMIT.**
+  `pg` always sets one; a stand-in pool that does not must.
+- **A stored event is trusted to be what the store wrote.** `decodeEvent`
+  refuses anything that is not a well-formed encoding, but it reads text that
+  `encodeEvent` would not have produced (a duplicated top-level JSON key, an
+  integer written `-0`). Whoever can write the tables can write history.
 - **Information providers hold their key, and a connection, while they are
   awaited.** The provider time budget is the bound. See
   [Information providers](#information-providers).
@@ -706,9 +1003,13 @@ call `process` again with the same event and the same
 ## Testing
 
 `npm test` needs no database: it covers the store interface, the in-memory
-store against a naive oracle, `processAsync` ordering per partition key, the
-key and event encodings, and the packaging rules (the main entry point's
-import graph reaches no dependency and no Postgres code).
+store against a naive oracle (per-key time, limits and gaps included),
+`processAsync` ordering per partition key, the key and event encodings, and
+the packaging rules (the main entry point's import graph reaches no
+dependency and no Postgres code). `test/hardening.test.ts` has one test per
+engine finding of the security review, and the gap tests for the in-memory
+store. `node test/security/replay-findings.ts` replays the review's
+reproducers and prints one line per finding.
 
 The Postgres tests need a server. To run them against a throwaway local
 cluster (unix socket only, no TCP, `trust` for that socket alone):
@@ -733,6 +1034,17 @@ The test files are named `*.pgtest.ts` so that `npm test` (every
 `test/**/*.test.ts`) does not pick them up.
 
 - `test/postgres/store.pgtest.ts`: one test per guarantee 1 to 8 above.
+- `test/postgres/hardening.pgtest.ts`: guarantees 11 and 12, and the findings
+  of the security review that concern the store, one test each: the event is
+  copied when `process` is called; a stored allow is replayed only under the
+  same policies, while fresh and without a gap; the byte bounds, with the
+  window query stopping in the database; the bounded local queue; no option
+  or test switch read through the prototype chain; the binding read under
+  the lock (a key is held while the store is re-bound); the clock-ahead
+  signal; gaps that survive a new engine, are seen through a second pool, are
+  written when the event's transaction rolls back at each point, clear at the
+  horizon edge and by `acknowledgeGap`; the `gapError` outcome when the
+  database is unreachable; and `process` not rejecting.
 - `test/postgres/providers.pgtest.ts`: guarantee 9. Synchronous and
   asynchronous providers, a failing, a rejecting and a timed-out one compared
   with the in-memory engine, the key held while a provider is awaited, and a
@@ -757,8 +1069,10 @@ The test files are named `*.pgtest.ts` so that `npm test` (every
   with the corpus's provider scripts asked inside the transaction; every
   outcome must equal the in-memory engine's and the corpus's expected verdict.
   It reports the categories `npm run conformance` reports and fails on the
-  same ones. Policy sets that both validators reject are loaded through the
-  same test-only key (`src/internal/unvalidated.ts`) as there; like the test
-  clock, it cannot be reached through the package's entry points.
+  same ones. Both engines run with `onHistoryGap: 'report'` there, because
+  the corpus records what the reference does. Policy sets that both
+  validators reject are loaded through the same test-only module
+  (`src/internal/unvalidated.ts`) as there; like the test clock, it is not in
+  the published package.
 
 Without `DOGWOOD_PG_URL` these fail with a message; they do not skip.

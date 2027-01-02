@@ -13,6 +13,10 @@
  *
  * Most cases end with a request whose verdict shows whether the event before
  * it entered history: a `forbid` that fires only if it did.
+ *
+ * Two more groups: `time:` (events out of order in time, within a key and
+ * across keys) and `trace:` (59 spellings of one trace line, to hold the
+ * trace reader to the reference's).
  */
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -271,7 +275,175 @@ const NAMES: Case[] = [
     '@0 scope(principal: B::U::"u", resource: B::U::"u") request_context(c: A::Color::"blue") B::Action::"a"::request(requestId: "r")'),
 ];
 
-export const CASES: Case[] = [...FAIL_CLOSED, ...NAMES];
+// ---------------------------------------------------------------- time, and history that was refused
+
+const TIMED = `namespace App { entity User; entity Doc;
+ action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { document?: String } } };
+ action "Write" appliesTo { principal: [User], resource: [Doc], context: { input: { document?: String } } };
+}`;
+/** Rule 1 denies a Write once a Read response is in history. */
+const AFTER_READ = `permit (principal, action, resource);
+forbid (principal, action == App::Action::"Write", resource)
+when temporal { formerly within 1h App::Action::"Read"::response{} };`;
+const at = (ts: number, action: string, kind: string, who = 'alice') => `@${ts} scope(principal: App::User::"${who}", resource: App::Doc::"d1") ${kind === 'request' ? 'request_context(input: { }) ' : ''}App::Action::"${action}"::${kind}(input: { }, callerPrincipal: App::User::"${who}", callerResource: App::Doc::"d1", requestId: "r", sessionId: "s")`;
+const timed = (what: string, trace: string[], differsByDesign?: Case['differsByDesign']): Case =>
+  ({ name: `time: ${what}`, schema: TIMED, policies: AFTER_READ, trace, ...(differsByDesign ? { differsByDesign } : {}) });
+const GAP = 'The reference\'s `replay` takes the out-of-order response into history, and the `forbid` fires. Here the response is refused (a key\'s time does not run backwards) and leaves a gap on its key, and the request is denied for the gap: the same verdict for another reason. With `onHistoryGap: \'report\'` the request would be allowed.';
+const TIME: Case[] = [
+  timed('a response stamped one second behind its own key\'s last event', [at(10, 'Read', 'request'), at(9, 'Read', 'response'), at(11, 'Write', 'request')], {
+    output: '@10 (time point 0): ALLOW  [rules: 0]\n@11 (time point 1): DENY\n    error: the history of this partition key has a gap: a history event was refused at 10 (timestamp went backwards); decisions on the key are denied until the gap is acknowledged (acknowledgeGap)',
+    why: GAP,
+  }),
+  timed('a response stamped behind another key\'s event only', [at(10, 'Read', 'request', 'bob'), at(9, 'Read', 'response'), at(11, 'Write', 'request')]),
+  timed('another key stamped two seconds ahead', [at(10, 'Read', 'request'), at(12, 'Read', 'request', 'mallory'), at(11, 'Read', 'response'), at(13, 'Write', 'request')]),
+  timed('another key stamped a year ahead', [at(10 + 365 * 86400, 'Read', 'request', 'mallory'), at(11, 'Read', 'response'), at(13, 'Write', 'request')]),
+  timed('the window boundary', [at(0, 'Read', 'response'), at(3600, 'Write', 'request'), at(3601, 'Write', 'request')]),
+];
+
+// ---------------------------------------------------------------- how a trace line is read
+
+const SPELL = `namespace App { entity User; entity Doc;
+ action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { s?: String, n?: Long, d?: decimal, b?: Bool, set?: Set<Long> } } };
+}`;
+/** One permit per observable property: the rules of the decision show how the value was read. */
+const SPELL_POLICIES = `permit (principal, action, resource) when { context.input has s && context.input.s == "A" };
+permit (principal, action, resource) when { context.input has n && context.input.n > 5 };
+permit (principal, action, resource) when { context.input has n && context.input.n < 0 };
+permit (principal, action, resource) when { context.input has d && context.input.d.greaterThan(decimal("1.0")) };
+permit (principal, action, resource) when { context.input has s };
+permit (principal, action, resource) when { context.input has n };
+permit (principal, action, resource) when { context.input has set && context.input.set.contains(5) };
+permit (principal == App::User::"A", action, resource);`;
+const line = (input: string, who = '"alice"', pre = '', post = '') => `@5${pre} scope(principal: App::User::${who}, resource: App::Doc::"d1") request_context(input: ${input}) App::Action::"Read"::request(input: ${input}, callerPrincipal: App::User::${who}, callerResource: App::Doc::"d1", requestId: "r")${post}`;
+/** Spellings of one trace line, each read by the reference's trace reader (`log_parse.rs`) and by `parseTraceLine`. */
+const SPELLINGS: [string, string][] = [
+  ['s "A"', line('{ s: "A" }')],
+  ['s "\\x41"', line('{ s: "\\x41" }')],
+  ['s "\\u{41}"', line('{ s: "\\u{41}" }')],
+  ['s "\\u{0_041}"', line('{ s: "\\u{0_041}" }')],
+  ['s "\\u0041"', line('{ s: "\\u0041" }')],
+  ['s "\\101"', line('{ s: "\\101" }')],
+  ["s 'A'", line("{ s: 'A' }")],
+  ['s "A" with \\\' escape', line(`{ s: "\\'" }`)],
+  ['s "\\*"', line('{ s: "\\*" }')],
+  ['s "\\a"', line('{ s: "\\a" }')],
+  ['s "\\xff"', line('{ s: "\\xff" }')],
+  ['s raw newline-free tab', line('{ s: "A\tB" }')],
+  ['s 2^63 bare int', line('{ s: 9223372036854775808 }')],
+  ['n 2^63', line('{ n: 9223372036854775808 }')],
+  ['n 2^63-1', line('{ n: 9223372036854775807 }')],
+  ['n -2^63', line('{ n: -9223372036854775808 }')],
+  ['n -2^63-1', line('{ n: -9223372036854775809 }')],
+  ['n 007', line('{ n: 007 }')],
+  ['n - 7 (space)', line('{ n: - 7 }')],
+  ['n --7', line('{ n: --7 }')],
+  ['n +7', line('{ n: +7 }')],
+  ['n 7 with comment after', line('{ n: 7 // x\n }')],
+  ['n 1_000', line('{ n: 1_000 }')],
+  ['n 1e3', line('{ n: 1e3 }')],
+  ['n 0x10', line('{ n: 0x10 }')],
+  ['n 7.0', line('{ n: 7.0 }')],
+  ['d 1.5', line('{ d: 1.5 }')],
+  ['d -1.5', line('{ d: -1.5 }')],
+  ['d - -1.5', line('{ d: --1.5 }')],
+  ['d decimal("1.5")', line('{ d: decimal("1.5") }')],
+  ['d 1.50000', line('{ d: 1.50000 }')],
+  ['d 1 . 5', line('{ d: 1 . 5 }')],
+  ['d 1.5.5', line('{ d: 1.5.5 }')],
+  ['d 922337203685477.5808', line('{ d: 922337203685477.5808 }')],
+  ['b True', line('{ b: True }')],
+  ['set [5,]', line('{ set: [5,] }')],
+  ['set [,5]', line('{ set: [,5] }')],
+  ['set [5 5]', line('{ set: [5 5] }')],
+  ['trailing comma record', line('{ n: 7, }')],
+  ['string key', line('{ "n": 7 }')],
+  ['key true', line('{ true: 7 }')],
+  ['NBSP between tokens', line('{ n:\u00a07 }')],
+  ['BOM inside', line('{ n: \uFEFF7 }')],
+  ['comment tail', line('{ n: 7 }', '"alice"', '', ' // tail')],
+  ['text after', line('{ n: 7 }', '"alice"', '', ' x')],
+  ['principal "\\x41"', line('{ }', '"\\x41"')],
+  ['principal id unicode escape', line('{ }', '"\\u{41}"')],
+  ['two spaces after ts', line('{ n: 7 }', '"alice"', ' ')],
+  ['tab after ts', line('{ n: 7 }', '"alice"', '\t')],
+  ['ts negative', line('{ n: 7 }').replace('@5', '@-5')],
+  ['ts +5', line('{ n: 7 }').replace('@5', '@+5')],
+  ['ts 5.5', line('{ n: 7 }').replace('@5', '@5.5')],
+  ['ts 2^53', line('{ n: 7 }').replace('@5', '@9007199254740992')],
+  ['ts 2^63', line('{ n: 7 }').replace('@5', '@9223372036854775808')],
+  ['ts 2^53+1', line('{ n: 7 }').replace('@5', '@9007199254740993')],
+  ['ts 05', line('{ n: 7 }').replace('@5', '@05')],
+  ['leading space', ' ' + line('{ n: 7 }')],
+  ['CR at end', line('{ n: 7 }') + '\r'],
+  ['lowercase type keyword in entity id', line('{ }', '"alice"').replace('App::Doc::"d1")', 'App::Doc::"d1",)')],
+];
+const BIG_TS = 'The reference keeps a timestamp as a 64-bit integer. Here it is a JavaScript number, exact up to 2^53 - 1 seconds (some 285 million years); a timestamp beyond that is not an integer the engine can order exactly, and the event is refused.';
+const SPELLED: Case[] = SPELLINGS.map(([what, text]) => ({
+  name: `trace: ${what}`, schema: SPELL, policies: SPELL_POLICIES, trace: [text],
+  ...(what === 'ts 2^53' || what === 'ts 2^53+1'
+    ? { differsByDesign: { output: '@9007199254740992 (time point 0): DENY\n    error: nonconforming decision event: timestamp is not an integer', why: BIG_TS } }
+    : {}),
+}));
+
+// ---------------------------------------------------------------- text that is not a value Cedar accepts
+
+const UNREAD = `namespace App { entity Team; entity User in [Team] = { score?: decimal, ip?: ipaddr, name?: String, nest?: { d?: decimal }, ds?: Set<decimal> } tags decimal; entity Doc;
+ action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { d?: decimal, a?: ipaddr, t?: datetime, u?: duration, s?: String, n?: Long, ds?: Set<decimal>, r?: { d?: decimal } } } };
+ action "Write" appliesTo { principal: [User], resource: [Doc], context: { input: { d?: decimal } } };
+}`;
+/** Rule 1 denies a Write once a Read request is in history, rule 2 once a Read response is: the Write shows whether the event before it was recorded. */
+const UNREAD_POLICIES = `permit (principal, action, resource);
+forbid (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::request{} };
+forbid (principal, action == App::Action::"Write", resource) when temporal { formerly within 1h App::Action::"Read"::response{} };`;
+const read = (context: string, logged = '{ }', entities = '', kind = 'request') =>
+  `@0 scope(principal: App::User::"alice", resource: App::Doc::"d1") ${entities ? `entities(${entities}) ` : ''}request_context(input: ${context}) App::Action::"Read"::${kind}(input: ${logged}, callerPrincipal: App::User::"alice", callerResource: App::Doc::"d1", requestId: "r0")`;
+const thenWrite = '@10 scope(principal: App::User::"alice", resource: App::Doc::"d1") request_context(input: { }) App::Action::"Write"::request(input: { }, callerPrincipal: App::User::"alice", callerResource: App::Doc::"d1", requestId: "r10")';
+const alice = (attrs: string, who = 'App::User::"alice"') => `${who}: ${attrs}`;
+const unreadable = (what: string, first: string, differsByDesign?: Case['differsByDesign']): Case =>
+  ({ name: `unreadable: ${what}`, schema: UNREAD, policies: UNREAD_POLICIES, trace: [first, thenWrite], ...(differsByDesign ? { differsByDesign } : {}) });
+/**
+ * Where the text is decides what happens. In a logged field the event does
+ * not conform and is not recorded; in the request context or in entity data
+ * the request is denied and recorded, so the Write after it is denied by
+ * rule 1. A history-only event is recorded with whatever context it carries.
+ */
+const UNREADABLE: Case[] = [
+  unreadable('control, a decimal Cedar accepts', read('{ d: 1.5 }', '{ d: 1.5 }')),
+  unreadable('context only, d 1.50000', read('{ d: 1.50000 }')),
+  unreadable('context only, d decimal("x")', read('{ d: decimal("x") }')),
+  unreadable('context only, d beyond the range of a decimal', read('{ d: 922337203685477.5808 }')),
+  unreadable('context only, a ip("999.0.0.1")', read('{ a: ip("999.0.0.1") }')),
+  unreadable('context only, t datetime("yesterday")', read('{ t: datetime("yesterday") }')),
+  unreadable('context only, u duration("x")', read('{ u: duration("x") }')),
+  unreadable('context only, in a set', read('{ ds: [1.5, 1.50000] }')),
+  unreadable('context only, in a nested record', read('{ r: { d: 1.50000 } }')),
+  unreadable('context only, where a String is declared', read('{ s: 1.50000 }')),
+  unreadable('context only, an ip where a Long is declared', read('{ n: ip("999.0.0.1") }')),
+  unreadable('context only, in an attribute the action does not declare', read('{ zzz: 1.50000 }')),
+  unreadable('logged only', read('{ }', '{ d: 1.50000 }')),
+  unreadable('logged and context', read('{ d: 1.50000 }', '{ d: 1.50000 }')),
+  unreadable('entity attribute, score 1.50000', read('{ }', '{ }', alice('{ score: 1.50000 }'))),
+  unreadable('entity attribute, score decimal("x")', read('{ }', '{ }', alice('{ score: decimal("x") }'))),
+  unreadable('entity attribute, score beyond the range of a decimal', read('{ }', '{ }', alice('{ score: 922337203685477.5808 }'))),
+  unreadable('entity attribute, ip("999.0.0.1")', read('{ }', '{ }', alice('{ ip: ip("999.0.0.1") }'))),
+  unreadable('entity attribute, datetime("yesterday")', read('{ }', '{ }', alice('{ score: datetime("yesterday") }'))),
+  unreadable('entity attribute, duration("x")', read('{ }', '{ }', alice('{ score: duration("x") }'))),
+  unreadable('entity attribute, where a String is declared', read('{ }', '{ }', alice('{ name: 1.50000 }'))),
+  unreadable('entity attribute, in a nested record', read('{ }', '{ }', alice('{ nest: { d: 1.50000 } }'))),
+  unreadable('entity attribute, in a set', read('{ }', '{ }', alice('{ ds: [1.50000] }'))),
+  unreadable('entity attribute the type does not declare', read('{ }', '{ }', alice('{ zzz: 1.50000 }'))),
+  unreadable('entity attribute of an entity the request does not name', read('{ }', '{ }', alice('{ score: 1.50000 }', 'App::User::"bob"'))),
+  unreadable('entity attribute of an entity of no declared type', read('{ }', '{ }', alice('{ score: 1.50000 }', 'App::Nope::"x"'))),
+  unreadable('context and entity attribute: the context is reported', read('{ d: 1.50000 }', '{ }', alice('{ score: 1.50000 }'))),
+  unreadable('a response with unreadable context is history all the same', read('{ d: 1.50000 }', '{ }', '', 'response')),
+  unreadable('a response with an unreadable entity attribute is history all the same', read('{ }', '{ }', alice('{ score: 1.50000 }'), 'response')),
+  unreadable('a response that logs unreadable text is refused', read('{ }', '{ d: 1.50000 }', '', 'response'), {
+    output: '@10 (time point 0): DENY\n    error: the history of this partition key has a gap: a history event was refused at 0 (the text `1.50000` is not a `decimal` Cedar accepts); decisions on the key are denied until the gap is acknowledged (acknowledgeGap)',
+    why: 'The reference refuses the response (`REJECTED, not ingested`) and allows the Write after it. Here the refused response leaves a gap on its key and the Write is denied for the gap. With `onHistoryGap: \'report\'` the Write would be allowed, as in the reference.',
+  }),
+];
+
+export const CASES: Case[] = [...FAIL_CLOSED, ...NAMES, ...TIME, ...SPELLED, ...UNREADABLE];
 
 // ---------------------------------------------------------------- running and comparing
 
@@ -283,7 +455,9 @@ export function ours(c: Case): string {
     engine = new Engine({ policies: c.policies, schema: c.schema, ...(c.eventSchema === undefined ? {} : { eventSchema: c.eventSchema }) });
   } catch (e) { return `FAILED: ${(e as Error).message}`; }
   let n = 0;
-  for (const ev of parseTrace(c.trace.join('\n'))) {
+  let events;
+  try { events = parseTrace(c.trace.join('\n')); } catch (e) { return `FAILED: trace: ${(e as Error).message}`; }
+  for (const ev of events) {
     const d = engine.process(ev).decision;
     if (!d) continue;
     lines.push(`@${ev.ts} (time point ${n++}): ${d.allowed ? 'ALLOW' : 'DENY'}${d.rules.length ? `  [rules: ${d.rules.join(', ')}]` : ''}`);
@@ -297,13 +471,17 @@ export function ours(c: Case): string {
  * reference lists them in no fixed order), and for a fail-closed decision the
  * check that failed it. The sentence after `nonconforming decision event:` is
  * the reference's own wording of a check this implementation words itself,
- * and is left out; every other error is compared in full. A case that does
- * not load on either side is compared as that alone.
+ * and is left out. So is the sentence after `error while evaluating ...
+ * extension function:`, which in the reference is Cedar's own account of why
+ * a text is not a value of an extension type. Every other error is compared
+ * in full. A case that does not load on either side is compared as that
+ * alone.
  */
-export const comparable = (output: string): string => (/(^|\n)FAILED:/.test(output) ? 'FAILED: the policy set or the schema does not load' : output.split('\n').map((l) => l.trimEnd()
+export const comparable = (output: string): string => (/(^|\n)FAILED:/.test(output) ? 'FAILED: the policy set, the schema or the trace does not load' : output.split('\n').map((l) => l.trimEnd()
   .replace(/\[rules: ([\d, ]+)\]$/, (_, list: string) => `[rules: ${list.split(', ').map(Number).sort((a, b) => a - b).join(', ')}]`)
   // The reference lists the types an action applies to in no fixed order.
   .replace(/\(it applies to (`[^)]*`)\)$/, (_, list: string) => `(it applies to ${list.split(', ').sort().join(', ')})`)
+  .replace(/^(\s+error: entity attribute: in attribute `[^`]*` of .*: error while evaluating `[a-z]+` extension function): .*$/, '$1: (reason)')
   .replace(/^(\s+error: nonconforming decision event): .*$/, '$1: (reason)')).join('\n'));
 
 const FIXTURE = join(import.meta.dirname, 'fixtures/replay-reference.json');

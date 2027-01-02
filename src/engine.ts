@@ -2,6 +2,7 @@
 import type { Cond, Expr, Macro, NamedArg, Policy, Term } from './ast.ts';
 import { evaluate, isIn, type Ctx } from './cedar.ts';
 import { DEFAULT_MACROS } from './default-macros.ts';
+import { CedarEvaluationError, EngineLimitError, messageOf, type LimitCode } from './errors.ts';
 import { DogwoodError } from './lexer.ts';
 import { expandPolicies } from './macros.ts';
 import { parse } from './parser.ts';
@@ -12,8 +13,10 @@ import { KeyedQueue } from './keyed-queue.ts';
 import { failsClosed, nonconformingDecisionEvent } from './request-conformance.ts';
 import { checkTemporalValidity } from './temporal-validity.ts';
 import { DEFAULT_EVENT_SCHEMA, conforms, parseEventSchema, parseSchema, resolve, type ActionDecl, type EventDecl, type EventSchema, type FieldSpec, type Pin, type Schema, type Type } from './schema.ts';
-import { MemoryStore, partitionKey, type HistoryStore, type HistoryWindow, type RecordResult, type Retention } from './store.ts';
-import { UNVALIDATED } from './internal/unvalidated.ts';
+import { own, ownCopy } from './own.ts';
+import { readEvent, snapshot, valueAt, type RawEvent } from './snapshot.ts';
+import { DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, MemoryStore, partitionKey, type HistoryGap, type HistoryStore, type HistoryWindow, type PruneResult, type RecordResult, type Retention } from './store.ts';
+import { validationIsOff } from './internal/unvalidated.ts';
 import { Monitor, field, requestEnv } from './temporal.ts';
 import type { EntityData, Event } from './trace.ts';
 import { validate, type ValidateOptions } from './validate.ts';
@@ -26,27 +29,75 @@ export interface Options extends ValidateOptions {
   /** A macro library replacing the built-in one. */
   macros?: string;
   /**
-   * `deny` (default): any evaluation error denies the request.
-   * `skip`: Cedar's behaviour, where an erroring policy is ignored. That can
-   * drop a `forbid`; the type checker rules out type errors, not every run-time error.
+   * `deny` (default, the reference's behaviour): any evaluation error denies the request.
+   * `skip`: Cedar's behaviour, where a policy whose evaluation ends in a
+   * Cedar evaluation error (a type error, a missing attribute or entity, an
+   * overflow, a bad extension value) is ignored. That can drop a `forbid`;
+   * the type checker rules out type errors, not every run-time error.
+   * Nothing else is ever skipped: the step budget and the engine's other
+   * limits, an error in a temporal condition, a failed information provider,
+   * an open history gap and any internal error deny under both settings.
    */
   onPolicyError?: 'deny' | 'skip';
-  /** Reject events whose timestamp goes backwards. Default true. */
+  /** Reject an event whose timestamp is earlier than the last one recorded on the same partition key. Default true. */
   monotonicTime?: boolean;
   /**
-   * Most events kept. When full, new events are refused (and requests denied)
-   * rather than silently forgetting history. Default 100000. Declare
+   * Most events kept for one partition key. When a key is full, its new
+   * events are refused (and its requests denied) rather than silently
+   * forgetting history; other keys are not affected. Default 100000. Declare
    * `max_horizon` in the event schema so old events can be dropped safely.
-   * The in-memory store counts events over all partition keys; the Postgres
-   * store counts per key (see docs/stores.md).
+   * The in-memory store also caps the events it holds over all keys
+   * (`new MemoryStore({ maxEvents, maxBytes })`, see docs/stores.md).
    */
   historyLimit?: number;
+  /**
+   * Largest event accepted, in bytes of its stored form. Default 1048576
+   * (1 MiB). The in-memory store estimates the size (one byte per string
+   * character and 16 per value); the Postgres store measures the encoded
+   * event. An event over the limit is refused, and a request denied.
+   * Independently of this, one event holds at most 100,000 values, 16 Mi
+   * string characters and 128 levels of nesting (the reference's bounds).
+   */
+  maxEventBytes?: number;
+  /**
+   * Most bytes of events kept for one partition key, which is also the most
+   * one decision reads. Default 33554432 (32 MiB). A key that would go over
+   * it is full: its events are refused and its requests denied.
+   */
+  maxWindowBytes?: number;
   /** Where history lives. Default: a new in-memory `MemoryStore`, private to this engine. */
   store?: HistoryStore;
   /** Upper bound on temporal evaluation steps per request. */
   stepBudget?: number;
   /** Information providers: their declarations and implementations. See docs/providers.md. */
   providers?: ProviderOptions;
+  /**
+   * Most `processAsync` decisions that may be waiting (for an information
+   * provider, or behind one that is) on one partition key. Default 1000.
+   * A request that would exceed it is recorded and denied at once.
+   */
+  maxPendingPerKey?: number;
+  /** As `maxPendingPerKey`, over all partition keys. Default 10000. */
+  maxPending?: number;
+  /**
+   * What a refused history-only event does to its partition key.
+   *
+   * `deny` (default): the key has a gap in its history, and every decision
+   * on it is denied until the gap can no longer matter (the key's clock has
+   * passed the gap by more than `max_horizon`) or is acknowledged
+   * (`acknowledgeGap`). An event that cannot be attributed to a key opens no
+   * gap. `report`: the reference's behaviour, where the refusal is only
+   * reported (`recorded: false`, `reason`, `onRefused`) and later decisions
+   * go ahead without the fact.
+   */
+  onHistoryGap?: 'deny' | 'report';
+  /**
+   * Called for every event that is refused (`recorded: false`), with the
+   * event as the caller passed it, the reason, and the outcome `process`
+   * returns for it. For a history-only event this is the signal that a fact
+   * did not enter history. What it throws is ignored.
+   */
+  onRefused?: (event: Event, reason: string, outcome: Outcome) => void;
 }
 
 export interface Decision {
@@ -54,6 +105,14 @@ export interface Decision {
   /** Indexes of the policies that determined the outcome. */
   rules: number[];
   errors: string[];
+  /**
+   * Present when the engine itself denied, not the policies: which of its
+   * limits was reached (`step-budget`, `hierarchy-budget`, `queue-full`),
+   * `history-gap` when the key has an open gap, or `stale-replay` when the
+   * Postgres engine would not return a stored allow to an idempotency-key
+   * replay. Stable; branch on this, not on the text in `errors`.
+   */
+  code?: LimitCode;
 }
 
 export interface Outcome {
@@ -63,10 +122,45 @@ export interface Outcome {
   reason?: string;
   /** Present for decision kinds (and unknown kinds, as a deny). Act only on `decision.allowed === true`. */
   decision?: Decision;
+  /**
+   * The refused event was a history-only event of this partition key, and
+   * the key now has this gap: with `onHistoryGap: 'deny'`, decisions on it
+   * are denied until the gap clears.
+   */
+  gap?: HistoryGap;
+  /**
+   * A gap should have been opened for the refused event and could not be
+   * recorded. Nothing is denying decisions on `key` on account of it: treat
+   * this as an incident.
+   */
+  gapError?: { key: string; cause: string; error: string };
+}
+
+const OPTION_KEYS = ['policies', 'schema', 'eventSchema', 'macros', 'onPolicyError', 'monotonicTime', 'historyLimit', 'maxEventBytes', 'maxWindowBytes', 'store', 'stepBudget', 'providers',
+  'maxPendingPerKey', 'maxPending', 'onHistoryGap', 'onRefused', 'experimentalArithmetic'] as const satisfies readonly (keyof Options)[];
+const PROVIDER_KEYS = ['declarations', 'implementations', 'timeoutMs', 'evaluation'] as const satisfies readonly (keyof ProviderOptions)[];
+
+/** A count or byte limit from the options: a non-negative integer or Infinity. */
+function limitOf(v: unknown, fallback: number, name: string): number {
+  if (v === undefined) return fallback;
+  if (typeof v !== 'number' || Number.isNaN(v) || v < 0 || (v !== Infinity && !Number.isSafeInteger(v))) throw new DogwoodError(`${name} must be a non-negative integer or Infinity`);
+  return v;
+}
+function oneOf<T extends string>(v: unknown, allowed: readonly T[], fallback: T, name: string): T {
+  if (v === undefined) return fallback;
+  if (typeof v !== 'string' || !allowed.includes(v as T)) throw new DogwoodError(`${name} must be one of ${allowed.map((x) => `'${x}'`).join(', ')}`);
+  return v as T;
 }
 
 /** A pin whose request-side value is the principal, the resource, or a context attribute. */
 const symmetric = (p: Pin) => p.ref.root === 'context' || p.ref.path.length === 0;
+
+/** A refused history-only event that can be attributed to a key: what opening its gap needs. */
+export interface GapRequest { key: string; cause: string; at: number | undefined }
+
+/** The window of a decision that has to wait: a stretch of an array shared by every waiting decision of the key. */
+interface Shared { events: Event[]; waiters: number }
+interface View { shared: Shared; start: number; at: number }
 
 export class Engine {
   private policies: Policy[];
@@ -76,27 +170,46 @@ export class Engine {
   private partition: Pin[];
   private store: HistoryStore;
   private retention: Retention;
-  private options: Options;
+  // Every option is read once, here in the constructor, as an own property. Nothing below reads the caller's object again.
+  private skipErrors: boolean;
+  private gapMode: 'deny' | 'report';
+  private stepBudget: number | undefined;
+  private onRefused: Options['onRefused'];
   private providers: ProviderSet;
   /** `processAsync` decisions that have to wait: one at a time per partition key, in call order. */
-  private queue = new KeyedQueue();
+  private queue: KeyedQueue;
+  /** Per key with decisions waiting: the one copy of its history they all read. */
+  private shared = new Map<string, Shared>();
   /** What loading accepted but the reference deprecates (an unknown `paramType` in a provider declaration). */
   readonly warnings: string[] = [];
 
-  /**
-   * Throws if anything fails to parse or validate. Do not serve requests without an Engine.
-   * `internal` is for this package's conformance tests; see `internal/unvalidated.ts`.
-   */
-  constructor(options: Options, internal?: typeof UNVALIDATED) {
-    this.options = options;
-    this.schema = parseSchema(options.schema);
-    this.events = parseEventSchema(options.eventSchema ?? DEFAULT_EVENT_SCHEMA);
-    this.store = options.store ?? new MemoryStore();
-    this.retention = { maxHorizon: this.events.maxHorizon, historyLimit: options.historyLimit ?? 100_000, monotonicTime: options.monotonicTime !== false };
-    const declared: Declarations = options.providers ? parseDeclarations(options.providers.declarations) : { providers: new Map(), enums: new Map() };
-    const file = parse(options.policies);
+  /** Throws if anything fails to parse or validate. Do not serve requests without an Engine. */
+  constructor(options: Options) {
+    const o = ownCopy(options, OPTION_KEYS);
+    const providerOptions = o.providers === undefined ? undefined : ownCopy(o.providers, PROVIDER_KEYS);
+    this.skipErrors = oneOf(o.onPolicyError, ['deny', 'skip'], 'deny', 'onPolicyError') === 'skip';
+    this.gapMode = oneOf(o.onHistoryGap, ['deny', 'report'], 'deny', 'onHistoryGap');
+    if (o.stepBudget !== undefined && (typeof o.stepBudget !== 'number' || Number.isNaN(o.stepBudget))) throw new DogwoodError('stepBudget must be a number');
+    this.stepBudget = o.stepBudget;
+    if (o.onRefused !== undefined && typeof o.onRefused !== 'function') throw new DogwoodError('onRefused must be a function');
+    this.onRefused = o.onRefused;
+    this.queue = new KeyedQueue({ maxPerKey: limitOf(o.maxPendingPerKey, 1000, 'maxPendingPerKey'), maxTotal: limitOf(o.maxPending, 10_000, 'maxPending') });
+    this.schema = parseSchema(o.schema);
+    this.events = parseEventSchema(o.eventSchema ?? DEFAULT_EVENT_SCHEMA);
+    this.store = o.store ?? new MemoryStore();
+    // No prototype: an absent `maxHorizon` is absent, whatever `Object.prototype` holds.
+    this.retention = Object.freeze({
+      __proto__: null,
+      maxHorizon: this.events.maxHorizon,
+      historyLimit: limitOf(o.historyLimit, DEFAULT_HISTORY_LIMIT, 'historyLimit'),
+      monotonicTime: o.monotonicTime !== false,
+      maxEventBytes: limitOf(o.maxEventBytes, DEFAULT_MAX_EVENT_BYTES, 'maxEventBytes'),
+      maxWindowBytes: limitOf(o.maxWindowBytes, DEFAULT_MAX_WINDOW_BYTES, 'maxWindowBytes'),
+    });
+    const declared: Declarations = providerOptions ? parseDeclarations(providerOptions.declarations) : { providers: new Map(), enums: new Map() };
+    const file = parse(o.policies);
     const macros = new Map<string, Macro>();
-    const library = parse(options.macros ?? DEFAULT_MACROS);
+    const library = parse(o.macros ?? DEFAULT_MACROS);
     for (const m of library.macros) macros.set(`${m.dialect}:${m.name}`, m);
     const local = new Set<string>();
     for (const m of file.macros) {
@@ -108,13 +221,16 @@ export class Engine {
     const resolved = resolveProviders(expandPolicies(file.policies, macros));
     const names = exportEnums(this.schema, declared, resolved.sites);
     this.policies = renameEnumLiterals(resolved.policies, names);
-    const timeoutMs = options.providers?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const timeoutMs = providerOptions?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     if (!(timeoutMs > 0)) throw new DogwoodError('providers.timeoutMs must be a positive number');
-    this.providers = { decls: declared, names, sites: resolved.sites, implementations: loadImplementations(options.providers, declared), timeoutMs, mode: options.providers?.evaluation ?? 'all' };
-    if (internal !== UNVALIDATED) {
+    const mode = oneOf(providerOptions?.evaluation, ['all', 'reached'], 'all', 'providers.evaluation');
+    this.providers = { decls: declared, names, sites: resolved.sites, implementations: loadImplementations(providerOptions, declared), timeoutMs, mode };
+    // Validation is skipped only inside this repository's own conformance tests (`internal/unvalidated.ts`).
+    // In the published build that module is an inert stub and this is always true.
+    if (!validationIsOff()) {
       this.warnings = validateProviders(this.policies, this.providers, this.schema);
       assertWellTypedWithProviders(this.policies, this.schema.cedar, this.providers);
-      validate(this.policies, this.schema, this.events, options);
+      validate(this.policies, this.schema, this.events, o);
       checkTemporalValidity(this.policies, this.schema, this.events);
     }
     // Checked last, so a policy set is refused for what is wrong with it before for what is not wired up.
@@ -129,8 +245,14 @@ export class Engine {
       events: this.events,
       partition: this.partition,
       retention: this.retention,
-      admit: (ev) => this.admit(ev),
-      decide: (window, ev) => this.decideAsync(window, ev),
+      gapMode: this.gapMode,
+      onRefused: this.onRefused,
+      maxPendingPerKey: limitOf(o.maxPendingPerKey, 1000, 'maxPendingPerKey'),
+      maxPending: limitOf(o.maxPending, 10_000, 'maxPending'),
+      verdictOptions: JSON.stringify([o.policies, o.schema, o.eventSchema ?? DEFAULT_EVENT_SCHEMA, o.macros ?? DEFAULT_MACROS, this.skipErrors, this.gapMode, o.stepBudget ?? null,
+        providerOptions ? (typeof providerOptions.declarations === 'string' ? providerOptions.declarations : JSON.stringify(providerOptions.declarations)) : null, mode, timeoutMs, o.experimentalArithmetic === true]),
+      admit: (ev, stamp) => this.admit(ev, stamp),
+      decide: (window, ev, gap) => this.decideAsync(window, ev, gap),
     });
   }
 
@@ -171,6 +293,13 @@ export class Engine {
     return out;
   }
 
+  /** Does `v` have the declared type of a leaf field? */
+  private leafConforms(action: ActionDecl, t: Type, v: Value): boolean {
+    return t.k === 'ref' && t.name.startsWith('*')
+      ? typeof v === 'object' && v.k === 'entity' && (t.name === '*principal' ? action.principals : action.resources).includes(v.type) && (this.schema.enums.get(v.type)?.includes(v.id) ?? true)
+      : conforms(this.schema, t, v);
+  }
+
   /**
    * Why an event may not enter history, or null. Follows the reference's
    * `Event.Conforms`. Order in time is the store's to check, under whatever
@@ -188,11 +317,7 @@ export class Engine {
         if (leaf.required) return `required field ${name} is not logged`;
         continue;
       }
-      const t = leaf.type;
-      const ok = t.k === 'ref' && t.name.startsWith('*')
-        ? typeof v === 'object' && v.k === 'entity' && (t.name === '*principal' ? action.principals : action.resources).includes(v.type) && (this.schema.enums.get(v.type)?.includes(v.id) ?? true)
-        : conforms(this.schema, t, v);
-      if (!ok) return `field ${name} has the wrong type`;
+      if (!this.leafConforms(action, leaf.type, v)) return `field ${name} has the wrong type`;
     }
 
     // Pinned fields must be logged, and fields that mirror the request must hold its value,
@@ -223,32 +348,103 @@ export class Engine {
   }
 
   /**
-   * The gate every front end shares: an event that is of an unknown kind or
-   * does not conform is refused here, before any store sees it.
+   * The partition key a refused history-only event belongs to, or undefined
+   * when it cannot be attributed to one. It is attributed only by what would
+   * have keyed it had it been recorded: its action is declared, and every
+   * partition pin is logged, has its declared type and equals the request
+   * side it mirrors. Anything less and the event could be naming someone
+   * else's key, so it opens a gap on none.
    */
-  private admit(ev: Event): Admission {
-    const decl = this.events.kinds.get(ev.kind);
-    const reject = (reason: string): Outcome =>
-      !decl || decl.decision ? { recorded: false, reason, decision: { allowed: false, rules: [], errors: [reason] } } : { recorded: false, reason };
-    if (!decl) return { refused: reject(`unknown event kind '${ev.kind}'`) };
-    let why: string | null;
-    try { why = this.nonconformance(ev, decl); } catch (e) { why = message(e); }
-    // A decision event that does not conform is not recorded, and its decision fails closed.
-    const nonconforming = (reason: string): Outcome =>
-      decl.decision ? { recorded: false, reason, decision: { allowed: false, rules: [], errors: nonconformingDecisionEvent(ev, reason) } } : reject(reason);
-    if (why) return { refused: nonconforming(why) };
-    let key: string;
-    try { key = partitionKey(this.partition.map((pin) => field(ev, pin.path))); } catch (e) { return { refused: nonconforming(message(e)) }; }
-    // What a store refuses is either the event's own fault (its timestamp) or the store's.
-    return { key, decision: decl.decision, reject: (reason, eventAtFault = false) => (eventAtFault ? nonconforming(reason) : reject(reason)) };
+  private attribute(raw: RawEvent, ev: Event | undefined, decl: EventDecl): string | undefined {
+    try {
+      const action = this.schema.actions.get(uid({ type: raw.ns, id: raw.action }));
+      if (!action) return undefined;
+      const leaves = this.leaves(action, decl.fields);
+      const values: Value[] = [];
+      for (const pin of this.partition) {
+        const got = ev ? field(ev, pin.path) : valueAt(raw.logged, pin.path);
+        if (got === undefined) return undefined;
+        const scope = pin.ref.root === 'context' ? undefined : raw[pin.ref.root];
+        const want = pin.ref.root === 'context'
+          ? (ev ? field({ ...ev, logged: ev.context }, pin.ref.path) : valueAt(raw.context, pin.ref.path))
+          : scope && entity(scope.type, scope.id);
+        if (want === undefined || !equals(got, want)) return undefined;
+        const leaf = leaves.find((l) => l.path.length === pin.path.length && l.path.every((p, i) => p === pin.path[i]));
+        if (!leaf || !this.leafConforms(action, leaf.type, got)) return undefined;
+        values.push(got);
+      }
+      return partitionKey(values);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The gate every front end shares. It takes the one snapshot of the
+   * caller's event that everything afterwards uses, and refuses an event
+   * that is malformed, of an unknown kind, or does not conform, before any
+   * store sees it. `stamp` replaces the caller's timestamp (a store that
+   * assigns its own passes one).
+   */
+  private admit(given: unknown, stamp?: number): Admission {
+    const deny = (reason: string): Outcome => ({ recorded: false, reason, decision: { allowed: false, rules: [], errors: [reason] } });
+    try {
+      let raw: RawEvent;
+      try { raw = readEvent(given); } catch (e) { return { refused: deny(messageOf(e)) }; }
+      const decl = this.events.kinds.get(raw.kind);
+      if (!decl) return { refused: deny(`unknown event kind '${raw.kind}'`) };
+      const reject = (reason: string): Outcome => (decl.decision ? deny(reason) : { recorded: false, reason });
+      // A decision event that does not conform is not recorded, and its decision fails closed.
+      const nonconforming = (reason: string): Outcome =>
+        decl.decision ? { recorded: false, reason, decision: { allowed: false, rules: [], errors: nonconformingDecisionEvent(raw, reason) } } : reject(reason);
+      let ev: Event | undefined, bytes = 0;
+      let why: string | null = null;
+      try { ({ event: ev, bytes } = snapshot(raw, stamp ?? raw.ts)); } catch (e) { why = messageOf(e); }
+      if (ev && why === null) {
+        try { why = this.nonconformance(ev, decl); } catch (e) { why = messageOf(e); }
+      }
+      if (why !== null || !ev) {
+        const reason = why ?? 'the event could not be read';
+        // Only a history-only event leaves a gap: a refused decision event is already a deny.
+        const key = decl.decision ? undefined : this.attribute(raw, ev, decl);
+        return { refused: nonconforming(reason), ...(key === undefined ? {} : { gap: { key, cause: reason, at: Number.isSafeInteger(raw.ts) ? raw.ts : undefined } }) };
+      }
+      let key: string;
+      try { key = partitionKey(this.partition.map((pin) => field(ev, pin.path))); } catch (e) { return { refused: nonconforming(messageOf(e)) }; }
+      // What a store refuses is either the event's own fault (its timestamp) or the store's.
+      return { key, decision: decl.decision, event: ev, bytes, reject: (reason, eventAtFault = false) => (eventAtFault ? nonconforming(reason) : reject(reason)) };
+    } catch (e) {
+      return { refused: deny(messageOf(e)) };
+    }
+  }
+
+  /** Finish a refusal: open the gap it leaves (under `onHistoryGap: 'deny'`), and tell `onRefused`. */
+  private refused(given: unknown, outcome: Outcome, gap?: GapRequest): Outcome {
+    if (gap && this.gapMode === 'deny') {
+      try {
+        if (typeof this.store.openGap !== 'function') throw new DogwoodError('the history store does not track gaps');
+        outcome.gap = this.store.openGap(gap.key, gap.cause, gap.at, this.retention);
+      } catch (e) {
+        outcome.gapError = { key: gap.key, cause: gap.cause, error: messageOf(e) };
+      }
+    }
+    notifyRefused(this.onRefused, given, outcome);
+    return outcome;
   }
 
   /**
    * Observe one event, in the order observed. Decision kinds get a verdict.
+   * Never throws: whatever is wrong with the event is a refusal.
+   *
+   * The event is copied on entry, and only the copy is checked, stored and
+   * decided: the caller's object may be reused or changed afterwards.
    *
    * A denied request is still recorded: history records attempts. An event
-   * that does not conform is not recorded and `reason` says why; for a
-   * history-only event that is the caller's signal that a fact was lost.
+   * that does not conform is not recorded, and `reason` says why (and
+   * `onRefused` is called). For a history-only event that means a fact was
+   * lost: unless `onHistoryGap` is `'report'`, its partition key then has a
+   * gap and decisions on it are denied until the gap clears (`gap` in the
+   * outcome). Always check `recorded`.
    * Synchronous, so decisions and appends cannot interleave in one process.
    *
    * Every information provider the decision asks must answer synchronously:
@@ -257,32 +453,40 @@ export class Engine {
    */
   process(ev: Event): Outcome {
     const a = this.admit(ev);
-    if ('refused' in a) return a.refused;
+    if ('refused' in a) return this.refused(ev, a.refused, a.gap);
+    const gap = (cause: string): GapRequest | undefined => (a.decision ? undefined : { key: a.key, cause, at: a.event.ts });
     try {
-      const r = answered(this.store.record({ key: a.key, event: ev, decide: a.decision ? (window, e) => this.decide(window, e) : null, retention: this.retention }));
-      if (!r.recorded) return a.reject(r.reason, r.nonconforming);
+      const r = answered(this.store.record({
+        key: a.key, event: a.event, bytes: a.bytes, owned: true, retention: this.retention,
+        decide: a.decision ? (window, e, open) => this.decide(window, e, open) : null,
+      }));
+      if (!r.recorded) return this.refused(ev, a.reject(r.reason, r.nonconforming), gap(r.reason));
       return r.decision ? { recorded: true, decision: r.decision } : { recorded: true };
     } catch (e) {
-      return a.reject(message(e));
+      const reason = messageOf(e);
+      return this.refused(ev, a.reject(reason), gap(reason));
     }
   }
 
   /**
-   * `process` for policy sets whose providers are asynchronous. Never rejects.
+   * `process` for policy sets whose providers are asynchronous. Never
+   * rejects and never throws.
    *
-   * The event is checked and appended before this returns, so history has
-   * the order of the calls, whichever of `process` and `processAsync` made
-   * them. What may wait is the verdict. It is evaluated against its own
-   * partition key's history as it stood when the event was appended. When
-   * evaluation needs a provider result that is not in yet, it stops, waits
-   * for that call (up to its time budget) and starts over with every result
-   * so far kept, so no provider is asked twice and Cedar's evaluation order
-   * is exactly that of `process`.
+   * The event is copied, checked and appended before this returns, so
+   * history has the order of the calls, whichever of `process` and
+   * `processAsync` made them. What may wait is the verdict. It is evaluated
+   * against its own partition key's history as it stood when the event was
+   * appended. When evaluation needs a provider result that is not in yet, it
+   * stops, waits for that call (up to its time budget) and starts over with
+   * every result so far kept, so no provider is asked twice and Cedar's
+   * evaluation order is exactly that of `process`.
    *
    * Decisions of one partition key are reached one at a time, in call order:
    * while one is waiting for a provider, later `processAsync` decisions on
    * the same key wait behind it, and their providers are not asked until
-   * their turn. Different keys do not wait for each other.
+   * their turn. Different keys do not wait for each other. At most
+   * `maxPendingPerKey` decisions wait on one key and `maxPending` in all; a
+   * request beyond that is recorded and denied at once (`code: 'queue-full'`).
    *
    * `process` itself never waits: called on a key with decisions outstanding,
    * its event is appended in call order like any other and decided at once,
@@ -290,35 +494,87 @@ export class Engine {
    */
   processAsync(ev: Event): Promise<Outcome> {
     const a = this.admit(ev);
-    if ('refused' in a) return Promise.resolve(a.refused);
+    if ('refused' in a) return Promise.resolve(this.refused(ev, a.refused, a.gap));
+    const gap = (cause: string): GapRequest | undefined => (a.decision ? undefined : { key: a.key, cause, at: a.event.ts });
     try {
       // Set by `decide` when the verdict has to wait: what reaching it later needs.
-      let waiting: { window: HistoryWindow; run?: ProviderRun; pending?: Promise<void> } | undefined;
+      let waiting: { view: View; run?: ProviderRun; pending?: Promise<void> } | undefined;
       const busy = this.queue.busy(a.key);
-      const decide = (window: HistoryWindow): Decision => {
-        // The store's own arrays are only good until it is next written to.
-        const kept = (): HistoryWindow => ({ events: window.events.slice(window.start), start: 0 });
-        if (busy) { waiting = { window: kept() }; return pendingVerdict(); }
-        // The stored copy, not the caller's object: the caller may change that while this waits.
-        const event = window.events[window.events.length - 1]!;
-        const run = this.run(event, true);
-        try { return this.evaluate(window, event, run); } catch (e) {
-          if (!(e instanceof ProviderSuspend)) return denied(e);
-          waiting = { window: kept(), run, pending: e.pending };
+      const decide = (window: HistoryWindow, event: Event, open?: HistoryGap): Decision => {
+        if (open && this.gapMode === 'deny') return gapDenial(open);
+        const full = (): Decision | undefined => {
+          const why = this.queue.full(a.key);
+          return why === null ? undefined : { allowed: false, rules: [], errors: [why], code: 'queue-full' };
+        };
+        if (busy) {
+          const denied = full();
+          if (denied) return denied;
+          waiting = { view: this.keep(a.key, window) };
           return pendingVerdict();
         }
+        try {
+          const run = this.run(event, true);
+          try { return this.evaluate(window, window.events.length - 1, event, run); } catch (e) {
+            if (!(e instanceof ProviderSuspend)) throw e;
+            const denied = full();
+            if (denied) return denied;
+            waiting = { view: this.keep(a.key, window), run, pending: e.pending };
+            return pendingVerdict();
+          }
+        } catch (e) {
+          return denied(e);
+        }
       };
-      const r = answered(this.store.record({ key: a.key, event: ev, decide: a.decision ? decide : null, retention: this.retention }));
-      if (!r.recorded) return Promise.resolve(a.reject(r.reason, r.nonconforming));
+      const r = answered(this.store.record({ key: a.key, event: a.event, bytes: a.bytes, owned: true, retention: this.retention, decide: a.decision ? decide : null }));
+      if (!r.recorded) return Promise.resolve(this.refused(ev, a.reject(r.reason, r.nonconforming), gap(r.reason)));
       if (!waiting) return Promise.resolve(r.decision ? { recorded: true, decision: r.decision } : { recorded: true });
-      const { window, run, pending } = waiting;
-      const event = window.events[window.events.length - 1]!;
-      return this.queue
-        .run(a.key, async (): Promise<Outcome> => ({ recorded: true, decision: await this.resume(window, event, pending ? run : this.run(event, true), pending) }))
-        .catch((e: unknown): Outcome => ({ recorded: true, decision: denied(e) }));
+      const { view, run, pending } = waiting;
+      const window: HistoryWindow = { events: view.shared.events, start: view.start };
+      const event = view.shared.events[view.at]!;
+      // `decide` made sure the queue has room, in this same turn, and the task cannot throw: this promise does not reject.
+      return this.queue.run(a.key, async (): Promise<Outcome> => {
+        try {
+          return { recorded: true, decision: await this.resume(window, view.at, event, pending ? run : this.run(event, true), pending) };
+        } catch (e) {
+          return { recorded: true, decision: denied(e) };
+        } finally {
+          this.release(a.key, view.shared);
+        }
+      });
     } catch (e) {
-      return Promise.resolve(a.reject(message(e)));
+      const reason = messageOf(e);
+      return Promise.resolve(this.refused(ev, a.reject(reason), gap(reason)));
     }
+  }
+
+  /**
+   * Where a decision that has to wait will read its window: the key's one
+   * shared copy of its history, brought up to date. The store's own arrays
+   * are only good until it is next written to, so a waiting decision cannot
+   * keep them; but every waiting decision of a key reads a stretch of the
+   * same sequence of events, ending at its own, so one copy serves them all.
+   */
+  private keep(key: string, window: HistoryWindow): View {
+    const live = window.events.length - window.start;
+    let s = this.shared.get(key);
+    // A copy that has grown well past the live window is left to the decisions already reading it.
+    if (s && s.events.length > 2 * live + 64) s = undefined;
+    if (!s) {
+      s = { events: window.events.slice(window.start), waiters: 1 };
+      this.shared.set(key, s);
+      return { shared: s, start: 0, at: s.events.length - 1 };
+    }
+    // Append what the store has recorded since: everything after the last event the copy holds.
+    const held = s.events[s.events.length - 1];
+    let i = window.events.length - 1;
+    while (i >= window.start && window.events[i] !== held) i--;
+    for (let j = i + 1; j < window.events.length; j++) s.events.push(window.events[j]!);
+    s.waiters++;
+    const at = s.events.length - 1;
+    return { shared: s, start: at - (live - 1), at };
+  }
+  private release(key: string, s: Shared): void {
+    if (--s.waiters <= 0 && this.shared.get(key) === s) this.shared.delete(key);
   }
 
   /** The provider results of one decision, when the policy set calls providers at all. */
@@ -329,10 +585,11 @@ export class Engine {
   /**
    * The verdict for `ev`, the last event of `window`, when nothing may be
    * waited for: a provider that returns a promise is a failed provider. An
-   * evaluation error is a deny.
+   * evaluation error is a deny, and so is an open gap on the key.
    */
-  private decide(window: HistoryWindow, ev: Event): Decision {
-    try { return this.evaluate(window, ev, this.run(ev, false)); } catch (e) { return denied(e); }
+  private decide(window: HistoryWindow, ev: Event, gap?: HistoryGap): Decision {
+    if (gap && this.gapMode === 'deny') return gapDenial(gap);
+    try { return this.evaluate(window, window.events.length - 1, ev, this.run(ev, false)); } catch (e) { return denied(e); }
   }
 
   /**
@@ -340,18 +597,19 @@ export class Engine {
    * time budget). `window` must stay as it is until the promise settles.
    * Never rejects.
    */
-  private decideAsync(window: HistoryWindow, ev: Event): Promise<Decision> {
+  private decideAsync(window: HistoryWindow, ev: Event, gap?: HistoryGap): Promise<Decision> {
+    if (gap && this.gapMode === 'deny') return Promise.resolve(gapDenial(gap));
     let run: ProviderRun | undefined;
     try { run = this.run(ev, true); } catch (e) { return Promise.resolve(denied(e)); }
-    return this.resume(window, ev, run);
+    return this.resume(window, window.events.length - 1, ev, run);
   }
 
   /** Evaluate, wait for the provider calls evaluation stopped at, and evaluate again, until there is a verdict. */
-  private async resume(window: HistoryWindow, ev: Event, run: ProviderRun | undefined, pending?: Promise<void>): Promise<Decision> {
+  private async resume(window: HistoryWindow, at: number, ev: Event, run: ProviderRun | undefined, pending?: Promise<void>): Promise<Decision> {
     try {
       if (pending) await pending;
       for (;;) {
-        try { return this.evaluate(window, ev, run); } catch (e) {
+        try { return this.evaluate(window, at, ev, run); } catch (e) {
           if (!(e instanceof ProviderSuspend)) throw e;
           await e.pending;
         }
@@ -362,13 +620,14 @@ export class Engine {
   }
 
   /**
-   * The verdict for `ev`, the last event of `window`: the request's own
-   * partition key's history and nothing else. A pure function of its
+   * The verdict for `ev`, which is `window.events[at]`: the request's own
+   * partition key's history up to it and nothing else (entries after `at`,
+   * which a shared window may have, are never read). A pure function of its
    * arguments and the loaded policies: it may be evaluated again once more
    * provider results are in (it throws `ProviderSuspend` while one it needs
    * is pending).
    */
-  private evaluate(window: HistoryWindow, ev: Event, run: ProviderRun | undefined): Decision {
+  private evaluate(window: HistoryWindow, at: number, ev: Event, run: ProviderRun | undefined): Decision {
     const closed = failsClosed(this.schema, ev);
     if (closed !== null) return { allowed: false, rules: [], errors: [closed] };
     if (run) {
@@ -379,31 +638,75 @@ export class Engine {
       }
     }
     const env = requestEnv(ev);
-    const monitor = new Monitor(window.events, this.options.stepBudget, window.start);
+    const monitor = new Monitor(window.events, this.stepBudget, window.start);
     const entities: Map<string, EntityData> = ev.entities;
     const parents = (id: string) => this.schema.actions.get(id)?.parents ?? (entities.get(id)?.parents ?? []).map(uid);
     const cx: Ctx = {
       event: ev, entities, parents,
-      temporal: (e: Extract<Expr, { t: 'temporal' }>) => monitor.holds(window.events.length - 1, env, e.cond),
+      temporal: (e: Extract<Expr, { t: 'temporal' }>) => monitor.holds(at, env, e.cond),
       ...(run ? { provider: (call) => run.value(call) } : {}),
     };
-    const decision = authorize(this.policies, cx, this.options.onPolicyError === 'skip');
+    const decision = authorize(this.policies, cx, this.skipErrors);
     // A failed provider that evaluation reached denies, whatever `onPolicyError` says about other errors.
     // Its failure is reported as it is when every call runs, ahead of what else went wrong.
     if (!run?.failures.length) return decision;
     const failures = run.failures;
     return { allowed: false, rules: [], errors: [...failures, ...decision.errors.filter((e) => !failures.some((f) => e.endsWith(f)))] };
   }
+
+  /** The canonical partition key `ev` would be filed under. Throws if the event does not conform. */
+  keyOf(ev: Event): string {
+    const a = this.admit(ev);
+    if ('refused' in a) throw new DogwoodError(a.refused.reason ?? 'event refused');
+    return a.key;
+  }
+
+  /** Every partition key with an open gap in its history (see `onHistoryGap`). */
+  gaps(): HistoryGap[] {
+    return typeof this.store.gaps === 'function' ? this.store.gaps() : [];
+  }
+
+  /** The open gap of one partition key (`keyOf`), or null. */
+  gap(key: string): HistoryGap | null {
+    return typeof this.store.gap === 'function' ? this.store.gap(key) : this.gaps().find((g) => g.key === key) ?? null;
+  }
+
+  /**
+   * Clear the gap of one partition key (`keyOf`): the operator's statement
+   * that the missing facts do not matter, or have been dealt with. Returns
+   * the gap that was cleared, or null when the key had none. Throws if the
+   * store does not track gaps.
+   */
+  acknowledgeGap(key: string): HistoryGap | null {
+    if (typeof this.store.acknowledgeGap !== 'function') throw new DogwoodError('the history store does not track gaps');
+    return this.store.acknowledgeGap(key);
+  }
+
+  /**
+   * Tell the in-memory store what time it is (seconds, in the epoch of event
+   * timestamps), so that partition keys nobody is writing to drop the events
+   * `max_horizon` has expired. A key that is written to prunes itself; call
+   * this periodically for the ones that are not. Every key's clock moves up
+   * to `now`. Does nothing without a `max_horizon`, or for a store that has
+   * no `prune`.
+   */
+  prune(now: number, options?: { dropEmptyKeys?: boolean }): PruneResult {
+    return typeof this.store.prune === 'function' ? this.store.prune(now, this.retention, options) : { events: 0, keys: 0 };
+  }
 }
 
-const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 /** A store's answer, if it is one. A promise (an asynchronous store passed as `store`) or anything else is a refusal. */
 function answered(r: RecordResult): RecordResult {
   const ok = typeof r === 'object' && r !== null && (r.recorded === true || (r.recorded === false && typeof r.reason === 'string'));
   if (!ok) throw new DogwoodError('the history store did not answer synchronously with a result; `Options.store` takes a synchronous store');
   return r;
 }
-const denied = (e: unknown): Decision => ({ allowed: false, rules: [], errors: [message(e)] });
+/** The deny for something that went wrong, carrying the engine's code when one of its own limits did it. */
+function denied(e: unknown): Decision {
+  const d: Decision = { allowed: false, rules: [], errors: [messageOf(e)] };
+  if (e instanceof EngineLimitError) d.code = e.code;
+  return d;
+}
 /**
  * What a synchronous store is handed for a decision that `processAsync` has
  * still to reach. A deny, so that nothing which mistakes it for the verdict
@@ -411,13 +714,43 @@ const denied = (e: unknown): Decision => ({ allowed: false, rules: [], errors: [
  */
 const pendingVerdict = (): Decision => ({ allowed: false, rules: [], errors: ['the decision is still waiting for its providers'] });
 
+/**
+ * The verdict of every decision on a key with an open gap, under
+ * `onHistoryGap: 'deny'`: a deny that names the gap. No policy is evaluated
+ * and no provider is asked.
+ */
+export function gapDenial(gap: HistoryGap): Decision {
+  const when = gap.at === undefined ? '' : ` at ${gap.at}`;
+  const until = gap.clearsAt === undefined
+    ? 'until the gap is acknowledged (acknowledgeGap)'
+    : `until the key's clock reaches ${gap.clearsAt} or the gap is acknowledged (acknowledgeGap)`;
+  const lost = gap.count === 1 ? 'a history event was refused' : `${gap.count} history events were refused, the latest`;
+  return { allowed: false, rules: [], errors: [`the history of this partition key has a gap: ${lost}${when} (${gap.cause}); decisions on the key are denied ${until}`], code: 'history-gap' };
+}
+
+/** Call `onRefused` for a refused event. What it throws is ignored: a callback cannot change an outcome. */
+export function notifyRefused(onRefused: Options['onRefused'], given: unknown, outcome: Outcome): void {
+  if (!onRefused) return;
+  const lost = outcome.gapError;
+  const reason = (outcome.reason ?? 'refused') + (lost ? `; the gap this leaves on partition key ${lost.key} could NOT be recorded (${lost.error}): decisions on that key are not being denied` : '');
+  try { onRefused(given as Event, reason, outcome); } catch { /* ignored */ }
+}
+
 /** What `admit` found: a refusal, or what a store needs to record the event. */
 export type Admission =
-  | { refused: Outcome }
+  | {
+      refused: Outcome;
+      /** Set for a refused history-only event that belongs to a known partition key: the gap it leaves. */
+      gap?: GapRequest;
+    }
   | {
       key: string;
       /** Is this a decision kind? */
       decision: boolean;
+      /** The snapshot of the caller's event: the only form of it anything after `admit` may use. */
+      event: Event;
+      /** Its estimated size in bytes. */
+      bytes: number;
       /**
        * The refusal Outcome for this event's kind. With `eventAtFault`, the
        * refusal of an event that does not conform (a store found its
@@ -435,14 +768,20 @@ export interface EngineCore {
   /** Pins shared by every event kind, in key order. */
   readonly partition: readonly Pin[];
   readonly retention: Retention;
-  /** Kind and conformance checks, and the event's partition key. Does not look at history. */
-  admit(ev: Event): Admission;
+  readonly gapMode: 'deny' | 'report';
+  readonly onRefused: Options['onRefused'];
+  readonly maxPendingPerKey: number;
+  readonly maxPending: number;
+  /** Canonical text of everything loaded that a verdict depends on: policies, schemas, macros, provider declarations and the options that change verdicts. */
+  readonly verdictOptions: string;
+  /** The snapshot of `ev`, its kind and conformance checks, and its partition key. Does not look at history. `stamp` replaces the caller's timestamp. */
+  admit(ev: unknown, stamp?: number): Admission;
   /**
    * The decision step over one key's window, waiting for asynchronous
    * information providers (each for at most its time budget). The window
    * must not change until the promise settles. Never rejects.
    */
-  decide(window: HistoryWindow, ev: Event): Promise<Decision>;
+  decide(window: HistoryWindow, ev: Event, gap?: HistoryGap): Promise<Decision>;
 }
 const CORES = new WeakMap<Engine, EngineCore>();
 /** @internal */
@@ -455,31 +794,42 @@ export function engineCore(engine: Engine): EngineCore {
 /**
  * Cedar's decision rule over already-loaded policies: any satisfied `forbid`
  * denies, otherwise any satisfied `permit` allows, otherwise deny.
+ *
+ * A policy whose evaluation ends in an error has no verdict. With
+ * `skipErrors` a Cedar evaluation error leaves it at that, as Cedar does;
+ * any other error (one of the engine's limits, a failed provider, anything
+ * unexpected) denies the request whatever `skipErrors` says.
  */
 export function authorize(policies: Policy[], cx: Ctx, skipErrors: boolean): Decision {
   const ev = cx.event, parents = cx.parents;
-    const permits: number[] = [], forbids: number[] = [], errors: string[] = [];
-    const actionId = uid({ type: ev.ns, id: ev.action });
-    policies.forEach((p, i) => {
-      try {
-        if (p.action.op !== 'any' && !p.action.targets.some((t) => (p.action.op === '==' ? actionId === uid(t) : isIn(actionId, uid(t), parents)))) return;
-        for (const s of ['principal', 'resource'] as const) {
-          const c = p[s], v = ev[s]!;
-          if (c.is && v.type !== c.is) return;
-          if (c.target && !(c.op === '==' ? uid(v) === uid(c.target) : isIn(uid(v), uid(c.target), parents))) return;
-        }
-        for (const c of p.conditions) {
-          const v = evaluate(c.expr, cx);
-          if (typeof v !== 'boolean') throw new DogwoodError('a condition is not a boolean');
-          if (v === c.unless) return;
-        }
-        (p.effect === 'permit' ? permits : forbids).push(i);
-      } catch (e) {
-        if (e instanceof ProviderSuspend) throw e;
-        errors.push(`policy ${i}: ${e instanceof Error ? e.message : String(e)}`);
+  const permits: number[] = [], forbids: number[] = [], errors: string[] = [];
+  let fatal = false;
+  let code: LimitCode | undefined;
+  const actionId = uid({ type: ev.ns, id: ev.action });
+  policies.forEach((p, i) => {
+    try {
+      if (p.action.op !== 'any' && !p.action.targets.some((t) => (p.action.op === '==' ? actionId === uid(t) : isIn(actionId, uid(t), parents)))) return;
+      for (const s of ['principal', 'resource'] as const) {
+        const c = p[s], v = ev[s]!;
+        if (c.is && v.type !== c.is) return;
+        if (c.target && !(c.op === '==' ? uid(v) === uid(c.target) : isIn(uid(v), uid(c.target), parents))) return;
       }
-    });
-    if (errors.length && !skipErrors) return { allowed: false, rules: [], errors };
-    if (forbids.length) return { allowed: false, rules: forbids, errors };
-    return { allowed: permits.length > 0, rules: permits, errors };
+      for (const c of p.conditions) {
+        const v = evaluate(c.expr, cx);
+        if (typeof v !== 'boolean') throw new CedarEvaluationError('a condition is not a boolean');
+        if (v === c.unless) return;
+      }
+      (p.effect === 'permit' ? permits : forbids).push(i);
+    } catch (e) {
+      if (e instanceof ProviderSuspend) throw e;
+      errors.push(`policy ${i}: ${messageOf(e)}`);
+      if (!(e instanceof CedarEvaluationError)) {
+        fatal = true;
+        if (e instanceof EngineLimitError) code ??= e.code;
+      }
+    }
+  });
+  if (errors.length && (fatal || !skipErrors)) return code === undefined ? { allowed: false, rules: [], errors } : { allowed: false, rules: [], errors, code };
+  if (forbids.length) return { allowed: false, rules: forbids, errors };
+  return { allowed: permits.length > 0, rules: permits, errors };
 }

@@ -11,8 +11,10 @@
 //    workflow, which refuses to publish unless two jobs agree).
 // 2. Read the tarball itself (not npm's summary of it) and require that every
 //    entry is a regular file on the allowlist, that each module in src/ has a
-//    `.js` and a `.d.ts` in dist/ and nothing else is there, and that no file
-//    refers to a source map or to a module that is not shipped.
+//    `.js` and a `.d.ts` in dist/ and nothing else is there, that no file
+//    refers to a source map or to a module that is not shipped, and that the
+//    two test-only modules are, byte for byte, the inert stubs of
+//    scripts/dist-stubs.mjs.
 // 3. Check the packed package.json: no runtime dependencies, no install
 //    scripts, every `exports` target present, publish settings intact.
 //    Parse every shipped `.js` file and require that it imports nothing but
@@ -24,10 +26,13 @@
 //    (a) import it and make decisions from the compiled JavaScript,
 //    (b) import `dogwood-ts/postgres` there too, where `pg` is not installed,
 //        run a whole transaction against a stand-in pool, and confirm that
-//        the package's internals cannot be imported,
-//    (c) type-check consumer files for both entry points against the shipped
+//        the package's internals cannot be imported through `exports`,
+//    (c) import every shipped file by its path (which `exports` does not
+//        prevent) and prove that the published package has no way to skip
+//        validation and no test hooks,
+//    (d) type-check consumer files for both entry points against the shipped
 //        declarations with `tsc --strict`, and
-//    (d) confirm `dogwood-ts` is the only package that was installed.
+//    (e) confirm `dogwood-ts` is the only package that was installed.
 //
 // With `--out <dir>` the verified tarball is copied to <dir>; the release
 // workflow publishes exactly that file.
@@ -39,6 +44,7 @@ import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import ts from 'typescript';
+import { REPOSITORY_ONLY, STUBS, STUB_EXPORTS } from './dist-stubs.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const fixtures = join(root, 'scripts', 'pack-fixtures');
@@ -247,6 +253,31 @@ function main() {
     }
     step(`${paths.size} files, all allowlisted; dist/ matches src/ (${expectedDist.size} files)`);
 
+    // The test-only modules: the tarball holds the stubs and nothing of the originals.
+    for (const [path, text] of Object.entries(STUBS)) {
+      const shipped = files.get(`dist/${path}`);
+      if (shipped === undefined) fail(`dist/${path} is not in the tarball`);
+      else if (shipped.toString('utf8') !== text) fail(`dist/${path} is not the inert stub of scripts/dist-stubs.mjs: the build did not replace the test-only module`);
+    }
+    for (const [path, data] of files) {
+      if (!path.startsWith('dist/')) continue;
+      const text = data.toString('utf8');
+      for (const word of REPOSITORY_ONLY) if (text.includes(word)) fail(`${path} contains ${JSON.stringify(word)}, which belongs to the test-only modules that do not ship`);
+    }
+    for (const [path, names] of Object.entries(STUB_EXPORTS)) {
+      const stub = ts.createSourceFile(path, STUBS[/** @type {keyof typeof STUBS} */ (path)], ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
+      /** @type {string[]} */
+      const exported = [];
+      for (const statement of stub.statements) {
+        const isExport = ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+        if (ts.isFunctionDeclaration(statement) && isExport && statement.name) exported.push(statement.name.text);
+        else if (ts.isVariableStatement(statement) && isExport) for (const declaration of statement.declarationList.declarations) if (ts.isIdentifier(declaration.name)) exported.push(declaration.name.text);
+        else if (ts.isExportDeclaration(statement) || ts.isExportAssignment(statement)) fail(`the stub for ${path} has an export statement this check does not read`);
+      }
+      if (exported.join(',') !== names.join(',')) fail(`the stub for ${path} exports ${exported.join(', ') || 'nothing'}, expected ${names.join(', ')}`);
+    }
+    step(`the test-only modules are the inert stubs (${Object.keys(STUBS).length} files, byte for byte)`);
+
     let outside = 0;
     for (const [path, data] of files) {
       if (!path.startsWith('dist/') || !path.endsWith('.js')) continue;
@@ -330,6 +361,11 @@ function main() {
       const smokePostgres = run(process.execPath, ['smoke-postgres.mjs'], consumer);
       if (smokePostgres.status !== 0) fail(`the Postgres entry point's smoke test failed against the installed package:\n${smokePostgres.stdout}${smokePostgres.stderr}`);
       else step(smokePostgres.stdout.trim().replace(/^smoke-postgres: /, ''));
+
+      fixture('smoke-internals.mjs');
+      const smokeInternals = run(process.execPath, ['smoke-internals.mjs'], consumer);
+      if (smokeInternals.status !== 0) fail(`the test-only switches are reachable in the installed package:\n${smokeInternals.stdout}${smokeInternals.stderr}`);
+      else step(smokeInternals.stdout.trim().replace(/^smoke-internals: /, ''));
 
       fixture('consumer.ts');
       fixture('consumer-postgres.ts');

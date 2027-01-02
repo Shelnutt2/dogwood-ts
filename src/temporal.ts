@@ -4,6 +4,7 @@
  * clarity and fidelity first.
  */
 import type { Cond, Term, Binder } from './ast.ts';
+import { EngineLimitError } from './errors.ts';
 import { DogwoodError } from './lexer.ts';
 import type { Event } from './trace.ts';
 import { equals, long, uid, type Value } from './values.ts';
@@ -52,7 +53,7 @@ export class Monitor {
   constructor(history: readonly Event[], budget = DEFAULT_BUDGET, start = 0) { this.history = history; this.budget = budget; this.start = start; }
 
   /** Nested windows are polynomial in history length, so work is bounded and overrun is an error (deny). */
-  private tick() { if (++this.steps > this.budget) throw new DogwoodError('temporal evaluation budget exceeded'); }
+  private tick() { if (++this.steps > this.budget) throw new EngineLimitError('step-budget', 'temporal evaluation budget exceeded'); }
 
   private inWindow(i: number, j: number, seconds: number): boolean {
     const d = this.history[i]!.ts - this.history[j]!.ts;

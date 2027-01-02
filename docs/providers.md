@@ -214,8 +214,12 @@ one at a time, in call order: while one waits for a provider, later
 `processAsync` decisions on that key wait behind it, and their providers are
 not asked until their turn. Different partition keys do not wait for each
 other; with no pin shared by every event kind there is one key and so one
-queue. The queue is unbounded, and a waiting decision holds a copy of its
-key's window; limit what you put in flight.
+queue. The queue is bounded: at most `maxPendingPerKey` decisions (default
+1,000) wait on one key and `maxPending` (default 10,000) in all, and a call
+beyond either is recorded and denied at once with `code: 'queue-full'`. The
+decisions waiting on a key share one copy of its window. A key with an open
+history gap is denied before any provider is asked (README.md, "History
+gaps").
 
 `process` never waits. Called on a key with decisions outstanding, its event
 is appended in call order like any other and decided at once, before theirs.
@@ -257,8 +261,13 @@ the decision asks (all of them by default):
 
 For a method the reason names it: ``provider `X`: method `m` failed: …``.
 
-These deny whatever `onPolicyError` is set to: `'skip'` applies to ordinary
-Cedar evaluation errors, never to a provider.
+These deny whatever `onPolicyError` is set to, under both `evaluation`
+settings: `'skip'` applies to ordinary Cedar evaluation errors, never to a
+provider. That holds for a provider that fails in a way an ordinary error
+does not: one that throws a value with no prototype, returns an object whose
+`then` getter throws, or returns a Proxy whose traps throw. (Under
+`evaluation: 'reached'` with `'skip'`, those three used to be skipped along
+with the `forbid` that asked.)
 
 An intermediate value of a method chain is checked only for enum membership
 before the next method receives it, as in the reference; the final value is

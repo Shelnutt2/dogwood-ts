@@ -14,7 +14,7 @@ import { fork, type ChildProcess } from 'node:child_process';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { PostgresEngine } from '../../src/postgres.ts';
-import type { TestHooks } from '../../src/postgres-store.ts';
+import type { TestHooks } from '../../src/internal/test-hooks.ts';
 import { pay, pinned, schema, threshold } from '../store-fixtures.ts';
 import { attach, cleanup, fresh, newPool, newPrefix, url } from './helpers.ts';
 import type { Fire, Fired, Setup } from './worker.ts';

@@ -27,8 +27,8 @@ import { join } from 'node:path';
 import pg from 'pg';
 import { Engine, parseTrace, type Options } from '../../src/index.ts';
 import { PostgresEngine } from '../../src/postgres.ts';
-import { unsafeSetTestHooks } from '../../src/postgres-store.ts';
-import { UNVALIDATED } from '../../src/internal/unvalidated.ts';
+import { unsafeSetTestHooks } from '../../src/internal/test-hooks.ts';
+import { unvalidated } from '../../src/internal/unvalidated.ts';
 import { corpusProviders, type CorpusProviders } from '../rhai-providers.ts';
 import { cleanup, newPrefix, url } from './helpers.ts';
 
@@ -50,13 +50,16 @@ const pool = new pg.Pool({ connectionString: url, max: 2 });
 pool.on('error', () => undefined);
 /** One set of tables per distinct store definition, emptied between traces. */
 const stores = new Map<string, string>();
-async function engineFor(options: Options, internal?: typeof UNVALIDATED): Promise<PostgresEngine> {
-  let engine = new PostgresEngine(options, { pool, prefix: 'probe_' }, internal);
+/** The test clock: the timestamp of the trace event being replayed. */
+const clock = { ts: 0 };
+async function engineFor(options: Options, relaxed: boolean): Promise<PostgresEngine> {
+  const build = (prefix: string) => (relaxed ? unvalidated(() => new PostgresEngine(options, { pool, prefix })) : new PostgresEngine(options, { pool, prefix }));
+  let engine = build('probe_');
   let prefix = stores.get(engine.store.fingerprint);
   const isNew = prefix === undefined;
   if (prefix === undefined) stores.set(engine.store.fingerprint, (prefix = newPrefix()));
-  engine = new PostgresEngine(options, { pool, prefix }, internal);
-  unsafeSetTestHooks(engine.store, { now: (ev) => ev!.ts });
+  engine = build(prefix);
+  unsafeSetTestHooks(engine.store, { now: () => clock.ts });
   if (isNew) await engine.migrate();
   else await pool.query(`TRUNCATE public."${prefix}events", public."${prefix}keys" RESTART IDENTITY`);
   return engine;
@@ -89,11 +92,14 @@ async function run(root: string, cases: string[], options: (dir: string) => Opti
     // One instance of the case's providers for each engine, so neither sees the other's calls.
     const forMemory = providers(dir), forPostgres = providers(dir);
     try {
-      opts = { ...options(dir), ...forMemory.options };
+      // The corpus records what the reference does, and the reference carries on after a refused history event:
+      // both engines run in that mode here. What the default (deny while a key has a gap) changes in the corpus
+      // is counted and pinned by test/conformance.ts; the gaps themselves are tested in hardening.pgtest.ts.
+      opts = { ...options(dir), ...forMemory.options, onHistoryGap: 'report' };
       try { new Engine(opts); } catch (e) {
         // The reference's corpus harness does not run validation; retry the same way, as test/conformance.ts does.
         if (!lenient) throw e;
-        new Engine(opts, UNVALIDATED);
+        unvalidated(() => new Engine(opts));
         relaxed = `${name}${existsSync(join(dir, 'skip_validation.txt')) ? ' (marked skip_validation.txt by the corpus)' : ''}: ${(e as Error).message.split('\n')[0]}`;
       }
     } catch (e) {
@@ -103,8 +109,8 @@ async function run(root: string, cases: string[], options: (dir: string) => Opti
     if (forMemory.corpus) t.providerCases++;
     let bad = '';
     for (const [label, log, expected] of traces(dir)) {
-      const memory = relaxed ? new Engine(opts, UNVALIDATED) : new Engine(opts);
-      const postgres = await engineFor({ ...opts, ...forPostgres.options }, relaxed ? UNVALIDATED : undefined);
+      const memory = relaxed ? unvalidated(() => new Engine(opts)) : new Engine(opts);
+      const postgres = await engineFor({ ...opts, ...forPostgres.options }, Boolean(relaxed));
       const got: string[] = [], why: string[] = [];
       const examples = /ALLOW|DENY/.test(expected);
       const lines = expected.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -115,6 +121,7 @@ async function run(root: string, cases: string[], options: (dir: string) => Opti
       t.traces++;
       for (const [i, ev] of events.entries()) {
         const want = memory.process(ev);
+        clock.ts = ev.ts;
         const have = await postgres.process(ev);
         t.events++;
         try {

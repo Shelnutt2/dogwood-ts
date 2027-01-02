@@ -11,15 +11,17 @@ import { TypecheckError } from '../src/typecheck.ts';
 import { parse } from '../src/parser.ts';
 import { temporalFree } from './util.ts';
 import type { EntityData, Event } from '../src/trace.ts';
-import { entity, extension, long, uid, type Value } from '../src/values.ts';
+import { entity, extension, uid, type Value } from '../src/values.ts';
 
 const root = join(process.argv[2]!, 'dogwood-language/tests/passing/cedar_only/corpus_fuzz');
 type J = null | boolean | number | string | J[] | { [k: string]: J };
 const BIG = '@@big:';
 function value(j: J): Value {
-  if (typeof j === 'string' && j.startsWith(BIG)) return long(BigInt(j.slice(BIG.length)));
+  // A few corpus files hold integers outside 64 bits in data no policy reads. `long()` refuses those, and so does the
+  // engine's boundary; this harness calls the evaluator directly, and keeps them as data so that the request is still replayed.
+  if (typeof j === 'string' && j.startsWith(BIG)) return { k: 'long', v: BigInt(j.slice(BIG.length)) };
   if (typeof j === 'boolean' || typeof j === 'string') return j;
-  if (typeof j === 'number') return long(BigInt(j));
+  if (typeof j === 'number') return { k: 'long', v: BigInt(j) };
   if (Array.isArray(j)) return { k: 'set', items: j.map(value) };
   if (j === null) throw new Error('null');
   const keys = Object.keys(j);

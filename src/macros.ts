@@ -3,12 +3,93 @@ import type { Binder, Cond, Expr, Macro, MacroArg, NamedArg, Policy, Term, Windo
 
 type Env = Map<string, MacroArg>;
 const MAX_DEPTH = 64;
-const MAX_NODES = 100_000;
+/**
+ * Most nodes expansion may create for one policy set: the reference's
+ * `DEFAULT_MAX_NODES`, charged as the reference charges it. Each macro call
+ * pays for its body and each use of a parameter pays for the argument pasted
+ * there, before anything is built. An argument is shared here, not copied,
+ * so the charge is what bounds the tree every later pass walks.
+ */
+export const MAX_EXPANSION_NODES = 1_000_000;
+
+/**
+ * Node counts, as the reference's `tree_measure` counts them. Memoized: an
+ * expanded argument is shared by every place it was pasted, so a tree may be
+ * far larger than the number of distinct objects in it.
+ */
+const SIZES = new WeakMap<object, number>();
+function sized<T extends object>(node: T, count: (node: T) => number): number {
+  let n = SIZES.get(node);
+  if (n === undefined) SIZES.set(node, (n = count(node)));
+  return n;
+}
+const sum = <T>(xs: readonly T[], f: (x: T) => number): number => { let n = 0; for (const x of xs) n += f(x); return n; };
+function argSize(a: MacroArg): number {
+  return a.cond ? condSize(a.cond) : a.term ? termSize(a.term) : 0;
+}
+function termSize(t: Term): number {
+  return sized(t, (t) => {
+    switch (t.t) {
+      case 'array': return 1 + sum(t.items, termSize);
+      case 'arith': return 1 + termSize(t.l) + termSize(t.r);
+      case 'count': return 1 + condSize(t.body);
+      case 'sum': return 1 + condSize(t.body);
+      case 'aggcall': return 1 + sum(t.args, argSize);
+      default: return 1;
+    }
+  });
+}
+function condSize(c: Cond): number {
+  return sized(c, (c) => {
+    switch (c.c) {
+      case 'and': return 1 + condSize(c.l) + condSize(c.r);
+      case 'not': return 1 + condSize(c.e);
+      case 'formerly':
+      case 'previous': return 1 + condSize(c.body);
+      case 'since': return 1 + condSize(c.left) + condSize(c.right);
+      case 'pred': return 1 + sum(c.args, (a) => termSize(a.value));
+      case 'cmp': return 1 + termSize(c.l) + termSize(c.r);
+      case 'exists': return 1 + condSize(c.body);
+      case 'refine': return 1 + condSize(c.base) + sum(c.args, (a) => termSize(a.value));
+      case 'call': return 1 + sum(c.args, argSize);
+      default: return 1;
+    }
+  });
+}
+function exprSize(e: Expr): number {
+  return sized(e, (e) => {
+    switch (e.t) {
+      case 'temporal': return 1 + condSize(e.cond);
+      case 'or':
+      case 'and': return 1 + exprSize(e.l) + exprSize(e.r);
+      case 'not':
+      case 'neg': return 1 + exprSize(e.e);
+      case 'bin': return 1 + exprSize(e.l) + exprSize(e.r);
+      case 'attr':
+      case 'has':
+      case 'like': return 1 + exprSize(e.e);
+      case 'is': return 1 + exprSize(e.e) + (e.in ? exprSize(e.in) : 0);
+      case 'if': return 1 + exprSize(e.c) + exprSize(e.a) + exprSize(e.b);
+      case 'set': return 1 + sum(e.items, exprSize);
+      case 'record': return 1 + sum(e.fields, ([, v]) => exprSize(v));
+      case 'method': return 1 + exprSize(e.e) + sum(e.args, exprSize);
+      case 'call':
+      case 'ext':
+      case 'pcall': return 1 + sum(e.args, exprSize);
+      default: return 1;
+    }
+  });
+}
 
 export function expandPolicies(policies: Policy[], macros: Map<string, Macro>): Policy[] {
   let fresh = 0;
+  // One budget for the whole policy set, every condition of every policy together.
   let nodes = 0;
-  const budget = () => { if (++nodes > MAX_NODES) throw new DogwoodError('macro expansion is too large'); };
+  const charge = (n: number): void => {
+    nodes += n;
+    if (nodes > MAX_EXPANSION_NODES) throw new DogwoodError(`macro expansion exceeds the node budget of ${MAX_EXPANSION_NODES}`);
+  };
+  const bodySize = (m: Macro): number => (m.cond ? condSize(m.cond) : m.expr ? exprSize(m.expr) : 0);
 
   const find = (name: string, dialect: Macro['dialect'], argc: number): Macro => {
     const m = macros.get(`${dialect}:${name}`);
@@ -21,6 +102,7 @@ export function expandPolicies(policies: Policy[], macros: Map<string, Macro>): 
   function call(name: string, args: MacroArg[], env: Env, tag: string, depth: number): { m: Macro; env: Env; tag: string } {
     if (depth > MAX_DEPTH) throw new DogwoodError('macro recursion is too deep');
     const m = find(name, 'temporal', args.length);
+    charge(bodySize(m));
     const inner: Env = new Map(m.params.map((p, i) => [p, resolveArg(args[i]!, env, tag, depth)]));
     return { m, env: inner, tag: `${++fresh}` };
   }
@@ -64,11 +146,11 @@ export function expandPolicies(policies: Policy[], macros: Map<string, Macro>): 
     a.map((n) => ({ path: n.path, value: term(n.value, env, tag, depth) }));
 
   function term(t: Term, env: Env, tag: string, depth: number): Term {
-    budget();
     switch (t.t) {
       case 'param': {
         const v = param(env, t.name).term;
         if (!v) throw new DogwoodError(`?${t.name} must be a value`);
+        charge(termSize(v));
         return v;
       }
       case 'binderref': return { t: 'var', name: `$${t.name}#${tag}` };
@@ -89,7 +171,6 @@ export function expandPolicies(policies: Policy[], macros: Map<string, Macro>): 
     }
   }
   function cond(c: Cond, env: Env, tag: string, depth: number): Cond {
-    budget();
     switch (c.c) {
       case 'and': return { c: 'and', l: cond(c.l, env, tag, depth), r: cond(c.r, env, tag, depth) };
       case 'not': return { c: 'not', e: cond(c.e, env, tag, depth) };
@@ -103,6 +184,7 @@ export function expandPolicies(policies: Policy[], macros: Map<string, Macro>): 
       case 'sigil': {
         const v = param(env, c.name).cond;
         if (!v) throw new DogwoodError(`?${c.name} must be a condition`);
+        charge(condSize(v));
         return v;
       }
       case 'refine': {
@@ -118,7 +200,6 @@ export function expandPolicies(policies: Policy[], macros: Map<string, Macro>): 
     }
   }
   function expr(e: Expr, slots: Map<string, Expr>, depth: number): Expr {
-    budget();
     const go = (x: Expr) => expr(x, slots, depth);
     switch (e.t) {
       case 'lit':
@@ -126,12 +207,14 @@ export function expandPolicies(policies: Policy[], macros: Map<string, Macro>): 
       case 'slot': {
         const v = slots.get(e.name);
         if (!v) throw new DogwoodError(`unbound slot ?${e.name}`);
+        charge(exprSize(v));
         return v;
       }
       case 'temporal': return { t: 'temporal', cond: cond(e.cond, new Map(), '0', 0) };
       case 'call': {
         if (depth > MAX_DEPTH) throw new DogwoodError('macro recursion is too deep');
         const m = find(e.name, 'cedar', e.args.length);
+        charge(bodySize(m));
         const inner = new Map(m.params.map((p, i) => [p, go(e.args[i]!)]));
         return expr(m.expr!, inner, depth + 1);
       }

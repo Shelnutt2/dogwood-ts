@@ -1,5 +1,6 @@
 /** Evaluator for the Cedar expression language. Type errors throw. */
 import type { Expr, ProviderCall } from './ast.ts';
+import { CedarEvaluationError, EngineLimitError } from './errors.ts';
 import { DogwoodError } from './lexer.ts';
 import type { EntityData, Event } from './trace.ts';
 import { entity, equals, extension, ipInRange, kindOf, long, uid, type Value } from './values.ts';
@@ -13,7 +14,15 @@ export interface Ctx {
   /** The value of an information-provider call (see providers.ts). Absent when providers are not in use. */
   provider?: (call: ProviderCall) => Value;
 }
-const fail = (m: string): never => { throw new DogwoodError(m); };
+/** A Cedar evaluation error: the only kind `onPolicyError: 'skip'` may skip. */
+const fail = (m: string): never => { throw new CedarEvaluationError(m); };
+/** Run a value operation whose failure (a bad extension string, a wrong operand) is an evaluation error in Cedar. */
+function cedar<T>(f: () => T): T {
+  try { return f(); } catch (e) {
+    if (e instanceof DogwoodError && !(e instanceof EngineLimitError) && !(e instanceof CedarEvaluationError)) throw new CedarEvaluationError(e.message);
+    throw e;
+  }
+}
 type Obj = Extract<Value, object>;
 
 type Scalar = 'long' | 'decimal' | 'datetime' | 'duration';
@@ -31,16 +40,32 @@ const text = (v: Value): string => (typeof v === 'string' ? v : fail(`expected a
 const i64 = (n: bigint): bigint => (n >= -(2n ** 63n) && n < 2n ** 63n ? n : fail('overflow'));
 const checked = (n: bigint): Value => (n >= -(2n ** 63n) && n < 2n ** 63n ? long(n) : fail('integer overflow'));
 
-/** Is `child` equal to, or a descendant of, `ancestor`? */
+/**
+ * Most hierarchy edges one `in` test may follow. An event holds at most
+ * 100,000 values (entities and their parents included), so no request the
+ * engine admits comes near it; a walk that does is not evaluated, and that
+ * is a deny whatever `onPolicyError` says.
+ */
+export const MAX_HIERARCHY_STEPS = 1_000_000;
+
+/**
+ * Is `child` equal to, or a descendant of, `ancestor`? An iterative walk
+ * that visits each entity once, so a cycle ends it and no number of parents
+ * can overflow the stack.
+ */
 export function isIn(child: string, ancestor: string, parents: (id: string) => string[]): boolean {
-  const seen = new Set<string>();
+  if (child === ancestor) return true;
+  const seen = new Set<string>([child]);
   const todo = [child];
+  let steps = 0;
   while (todo.length) {
-    const x = todo.pop()!;
-    if (x === ancestor) return true;
-    if (seen.has(x)) continue;
-    seen.add(x);
-    todo.push(...parents(x));
+    const up = parents(todo.pop()!);
+    for (let i = 0; i < up.length; i++) {
+      if (++steps > MAX_HIERARCHY_STEPS) throw new EngineLimitError('hierarchy-budget', `an entity hierarchy walk followed more than ${MAX_HIERARCHY_STEPS} edges`);
+      const x = up[i]!;
+      if (x === ancestor) return true;
+      if (!seen.has(x)) { seen.add(x); todo.push(x); }
+    }
   }
   return false;
 }
@@ -111,7 +136,8 @@ export function evaluate(e: Expr, cx: Ctx): Value {
     }
     case 'ext': {
       if (e.args.length !== 1) fail(`${e.name}() takes 1 argument`);
-      return extension(e.name, text(go(e.args[0]!)));
+      const arg = text(go(e.args[0]!));
+      return cedar(() => extension(e.name, arg));
     }
     case 'provider': return cx.provider ? cx.provider(e.call) : fail(`no information providers are loaded (${e.call.name})`);
     case 'slot':
@@ -155,9 +181,9 @@ function method(o: Value, name: string, args: Value[]): Value {
       arity(0);
       const v4 = as(o, 'ip').bits === 32;
       const net = name === 'isLoopback' ? (v4 ? '127.0.0.0/8' : '::1/128') : v4 ? '224.0.0.0/4' : 'ff00::/8';
-      return ipInRange(o, ipLit(net));
+      return cedar(() => ipInRange(o, ipLit(net)));
     }
-    case 'isInRange': return ipInRange(o, a());
+    case 'isInRange': { const range = a(); return cedar(() => ipInRange(o, range)); }
     default: return fail(`unknown method '${name}'`);
   }
 }

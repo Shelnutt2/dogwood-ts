@@ -11,20 +11,24 @@
  *
  * const engine = new PostgresEngine({ policies, schema, eventSchema }, { pool: new pg.Pool({ ... }) });
  * await engine.migrate();                       // once per deploy; idempotent
- * const outcome = await engine.process(event);  // never rejects; act only on decision.allowed === true
+ * const outcome = await engine.process(event);  // never rejects; act only on decision.allowed === true, and check outcome.recorded
  * ```
  */
-import { Engine, engineCore, type EngineCore, type Options, type Outcome } from './engine.ts';
-import type { UNVALIDATED } from './internal/unvalidated.ts';
+import { Engine, engineCore, notifyRefused, type Admission, type EngineCore, type GapRequest, type Options, type Outcome } from './engine.ts';
+import { EngineLimitError, messageOf } from './errors.ts';
 import { KeyedQueue } from './keyed-queue.ts';
 import { DogwoodError } from './lexer.ts';
-import { CommitOutcomeUnknownError, PostgresStore, storeDefinition, type MigrateOptions, type PgPool, type PruneOptions, type PruneResult, type StoredEvent } from './postgres-store.ts';
+import { own, ownCopy } from './own.ts';
+import { CommitOutcomeUnknownError, DEFAULT_MAX_REPLAY_AGE_SECONDS, PostgresStore, fingerprintOf, storeDefinition, type MigrateOptions, type PgPool, type PruneOptions, type PruneResult, type StoredEvent } from './postgres-store.ts';
+import type { HistoryGap } from './store.ts';
 import type { Event } from './trace.ts';
 
-export { CommitOutcomeUnknownError, MIN_SERVER_VERSION, PostgresStore, SCHEMA_VERSION } from './postgres-store.ts';
+export { CommitOutcomeUnknownError, DEFAULT_MAX_REPLAY_AGE_SECONDS, MIN_SERVER_VERSION, PostgresStore, SCHEMA_VERSION } from './postgres-store.ts';
 export type { MigrateOptions, PgClient, PgPool, PgResult, PostgresRecordRequest, PostgresRecordResult, PostgresStoreOptions, PruneOptions, PruneResult, StoredEvent } from './postgres-store.ts';
 export { EVENT_FORMAT, decodeEvent, encodeEvent } from './codec.ts';
 export { KeyedQueue } from './keyed-queue.ts';
+export type { KeyedQueueLimits } from './keyed-queue.ts';
+export type { HistoryGap } from './store.ts';
 
 /**
  * Engine options for the Postgres engine. `store` is not accepted (the store
@@ -32,6 +36,16 @@ export { KeyedQueue } from './keyed-queue.ts';
  * event and a key's clock never runs backwards.
  */
 export type PostgresEngineOptions = Omit<Options, 'store' | 'monotonicTime'>;
+
+/** What `onClockSkew` is told. */
+export interface ClockSkew {
+  /** The partition key whose clock is ahead. */
+  key: string;
+  /** Seconds the key's clock is ahead of the database clock. */
+  aheadSeconds: number;
+  /** The timestamp the event was given: the key's clock. */
+  ts: number;
+}
 
 export interface PostgresOptions {
   /** Your `pg.Pool`, connected to the primary. The engine never creates connections itself. */
@@ -50,10 +64,31 @@ export interface PostgresOptions {
   /**
    * Queue calls for the same key inside this process, so that a busy key
    * holds one pooled connection here instead of one per waiting call. The
-   * database lock is taken either way; this only saves connections.
+   * database lock is taken either way; this only saves connections. The
+   * queue is bounded by the engine options `maxPendingPerKey` and
+   * `maxPending`: a call beyond them is refused (and denied) at once.
    * Default true.
    */
   queueLocally?: boolean;
+  /**
+   * How old a stored allow an idempotency-key replay may return, in seconds
+   * on the database clock. Default 300. An older one is answered with a deny
+   * (`code: 'stale-replay'`).
+   */
+  maxReplayAgeSeconds?: number;
+  /**
+   * How far a key's clock may be ahead of the database clock before
+   * `onClockSkew` is called, in seconds. Default 60.
+   */
+  clockSkewToleranceSeconds?: number;
+  /**
+   * Called when an event was stamped with a key clock more than
+   * `clockSkewToleranceSeconds` ahead of the database clock: the database
+   * clock ran ahead at some point and has come back, and that key's time
+   * stands still until it catches up. Verdicts are not changed; this is the
+   * signal to look at the database's clock. What it throws is ignored.
+   */
+  onClockSkew?: (skew: ClockSkew) => void;
 }
 
 export interface PostgresOutcome extends Outcome {
@@ -68,10 +103,14 @@ export interface PostgresOutcome extends Outcome {
   commitUnknown?: true;
   /**
    * Nothing was recorded or decided by this call: an earlier call with the
-   * same idempotency key already was, and this is its timestamp, sequence
-   * and decision.
+   * same idempotency key already was, and this is its timestamp and
+   * sequence. `decision` is the stored decision, unless that was an allow
+   * this engine may no longer repeat: then it is a deny with the code
+   * `stale-replay`.
    */
   replayed?: true;
+  /** The key's clock is this many seconds ahead of the database clock (see `onClockSkew`). Present when it is more than zero. */
+  clockAheadSeconds?: number;
 }
 
 export interface ProcessOptions {
@@ -83,6 +122,15 @@ export interface ProcessOptions {
    * decides nothing and returns what the first call committed, marked
    * `replayed`. The same key with a different event is refused. It is
    * remembered for as long as the event itself is kept (`max_horizon`).
+   *
+   * A stored allow is repeated only if this engine has the same policies,
+   * schemas and verdict-changing options as the one that made it, it is no
+   * older than `maxReplayAgeSeconds`, and the key has no open gap; otherwise
+   * the replay is answered with a deny (`code: 'stale-replay'`).
+   *
+   * The idempotency key must be chosen by the trusted caller (the gateway),
+   * never by the party being authorized: whoever can choose it can ask for
+   * an earlier allow of the same event again without a new decision.
    */
   idempotencyKey?: string;
 }
@@ -97,25 +145,34 @@ export class PostgresEngine {
   private core: EngineCore;
   private queue: KeyedQueue | null;
   private maxWaitMs: number | undefined;
+  /** What this engine decides with, as stored with each decision. */
+  private policy: string;
+  private maxReplayAgeSeconds: number;
+  private skewTolerance: number;
+  private onClockSkew: PostgresOptions['onClockSkew'];
 
-  /**
-   * Throws if the policies, schemas or store options are invalid. Touches no database.
-   * `internal` is for this package's conformance tests, as for `Engine`; see `internal/unvalidated.ts`.
-   */
-  constructor(options: PostgresEngineOptions, postgres: PostgresOptions, internal?: typeof UNVALIDATED) {
-    const given = options as Options;
-    if (given.store !== undefined) throw new DogwoodError('the Postgres engine has its own store; do not pass `store`');
-    if (given.monotonicTime !== undefined) throw new DogwoodError('`monotonicTime` does not apply: the database stamps events and a key\'s clock never runs backwards');
-    this.core = engineCore(new Engine(options, internal));
-    this.store = new PostgresStore({
-      pool: postgres?.pool,
-      schema: postgres.schema,
-      prefix: postgres.prefix,
-      lockTimeoutMs: postgres.lockTimeoutMs,
-      definition: storeDefinition(this.core),
-    });
-    this.queue = postgres.queueLocally === false ? null : new KeyedQueue();
-    this.maxWaitMs = postgres.lockTimeoutMs;
+  /** Throws if the policies, schemas or store options are invalid. Touches no database. */
+  constructor(options: PostgresEngineOptions, postgres: PostgresOptions) {
+    // Own properties only, read once.
+    if (own(options as Options, 'store') !== undefined) throw new DogwoodError('the Postgres engine has its own store; do not pass `store`');
+    if (own(options as Options, 'monotonicTime') !== undefined) throw new DogwoodError('`monotonicTime` does not apply: the database stamps events and a key\'s clock never runs backwards');
+    const p = ownCopy(postgres, ['pool', 'schema', 'prefix', 'lockTimeoutMs', 'queueLocally', 'maxReplayAgeSeconds', 'clockSkewToleranceSeconds', 'onClockSkew']);
+    const seconds = (v: number | undefined, fallback: number, name: string): number => {
+      if (v === undefined) return fallback;
+      if (typeof v !== 'number' || Number.isNaN(v) || v < 0) throw new DogwoodError(`${name} must be a non-negative number`);
+      return v;
+    };
+    this.maxReplayAgeSeconds = seconds(p.maxReplayAgeSeconds, DEFAULT_MAX_REPLAY_AGE_SECONDS, 'maxReplayAgeSeconds');
+    this.skewTolerance = seconds(p.clockSkewToleranceSeconds, 60, 'clockSkewToleranceSeconds');
+    if (p.onClockSkew !== undefined && typeof p.onClockSkew !== 'function') throw new DogwoodError('onClockSkew must be a function');
+    this.onClockSkew = p.onClockSkew;
+    // Gaps and the other store-side refusals are this class's to handle: the inner engine is only the gate and the decision step.
+    const inner = { ...ownCopy(options as Options, ENGINE_KEYS) };
+    this.core = engineCore(new Engine(inner));
+    this.store = new PostgresStore({ pool: p.pool, schema: p.schema, prefix: p.prefix, lockTimeoutMs: p.lockTimeoutMs, definition: storeDefinition(this.core) });
+    this.policy = fingerprintOf(this.core.verdictOptions);
+    this.queue = p.queueLocally === false ? null : new KeyedQueue({ maxPerKey: this.core.maxPendingPerKey, maxTotal: this.core.maxPending });
+    this.maxWaitMs = p.lockTimeoutMs;
   }
 
   /** Create or upgrade the tables and bind them to this engine's event schema. Idempotent. */
@@ -125,7 +182,7 @@ export class PostgresEngine {
 
   /** The canonical partition key `ev` would be filed under. Throws if the event does not conform. */
   keyOf(ev: Event): string {
-    const a = this.core.admit({ ...ev, ts: 0 });
+    const a = this.core.admit(ev, 0);
     if ('refused' in a) throw new DogwoodError(a.refused.reason ?? 'event refused');
     return a.key;
   }
@@ -138,11 +195,20 @@ export class PostgresEngine {
   /**
    * Observe one event. Decision kinds get a verdict.
    *
-   * The event's own `ts` is ignored: the database stamps it. The promise
-   * never rejects: any failure (no connection, lock timeout, a failed or
-   * unconfirmed commit, a store bound to another schema) is a refusal, and
-   * for a decision kind a deny, with the reason. `decision.allowed === true`
-   * is only ever returned after the database confirmed the commit.
+   * The event is copied on entry and only the copy is checked, stored and
+   * decided; its own `ts` is ignored: the database stamps it. The promise
+   * never rejects: any failure (a malformed event, no connection, lock
+   * timeout, a failed or unconfirmed commit, a store bound to another
+   * schema) is a refusal, and for a decision kind a deny, with the reason.
+   * `decision.allowed === true` is only ever returned after the database
+   * confirmed the commit.
+   *
+   * A refused history-only event leaves a gap on its partition key, recorded
+   * in the database in a transaction of its own (`gap` in the outcome): with
+   * `onHistoryGap: 'deny'`, the default, every engine sharing the store
+   * denies decisions on that key until the gap clears. If the gap itself
+   * cannot be recorded (the database is unreachable), the outcome says so in
+   * `gapError` and nothing is denying on its account.
    *
    * Information providers, synchronous or asynchronous, are asked inside the
    * transaction, while the key's lock is held: every other decision on that
@@ -153,32 +219,89 @@ export class PostgresEngine {
    */
   async process(ev: Event, options?: ProcessOptions): Promise<PostgresOutcome> {
     const deny = (reason: string): PostgresOutcome => ({ recorded: false, reason, decision: { allowed: false, rules: [], errors: [reason] } });
-    let reject: (reason: string) => Outcome = deny;
+    let a: Admission;
     try {
       // The client's timestamp takes no part in anything, including the conformance check.
-      const a = this.core.admit({ ...ev, ts: 0 });
-      if ('refused' in a) return a.refused;
-      reject = a.reject;
-      const idempotencyKey = options?.idempotencyKey;
+      a = this.core.admit(ev, 0);
+    } catch (e) {
+      return deny(messageOf(e));
+    }
+    if ('refused' in a) return this.refused(ev, a.refused, a.gap);
+    const admitted = a;
+    const gap = (cause: string): GapRequest | undefined => (admitted.decision ? undefined : { key: admitted.key, cause, at: undefined });
+    try {
+      const idempotencyKey = own(options, 'idempotencyKey');
       const work = () => this.store.record({
-        key: a.key, event: ev, retention: this.core.retention,
-        decide: a.decision ? (window, e) => this.core.decide(window, e) : null,
+        key: admitted.key, event: admitted.event, bytes: admitted.bytes, owned: true, retention: this.core.retention,
+        decide: admitted.decision ? (window, e, open) => this.core.decide(window, e, open) : null,
+        policy: this.policy, maxReplayAgeSeconds: this.maxReplayAgeSeconds, denyOnGap: this.core.gapMode === 'deny',
         ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
       });
-      const r = await (this.queue ? this.queue.run(a.key, work, this.maxWaitMs) : work());
-      if (!r.recorded) return reject(r.reason);
-      return { recorded: true, ts: r.ts, seq: r.seq, ...(r.decision ? { decision: r.decision } : {}), ...(r.replayed ? { replayed: true } : {}) };
+      const r = await (this.queue ? this.queue.run(admitted.key, work, this.maxWaitMs) : work());
+      if (!r.recorded) return await this.refused(ev, admitted.reject(r.reason, r.nonconforming), gap(r.reason));
+      const outcome: PostgresOutcome = { recorded: true, ts: r.ts, seq: r.seq, ...(r.decision ? { decision: r.decision } : {}), ...(r.replayed ? { replayed: true } : {}) };
+      if (r.clockAheadSeconds !== undefined) {
+        outcome.clockAheadSeconds = r.clockAheadSeconds;
+        if (r.clockAheadSeconds > this.skewTolerance && this.onClockSkew && r.ts !== undefined) {
+          try { this.onClockSkew({ key: admitted.key, aheadSeconds: r.clockAheadSeconds, ts: r.ts }); } catch { /* ignored */ }
+        }
+      }
+      return outcome;
     } catch (e) {
-      const reason = e instanceof Error ? e.message : String(e);
-      return e instanceof CommitOutcomeUnknownError ? { ...reject(reason), commitUnknown: true } : reject(reason);
+      const reason = messageOf(e);
+      const outcome: PostgresOutcome = admitted.reject(reason);
+      if (e instanceof CommitOutcomeUnknownError) outcome.commitUnknown = true;
+      if (e instanceof EngineLimitError && outcome.decision) outcome.decision.code = e.code;
+      return this.refused(ev, outcome, gap(reason));
     }
+  }
+
+  /** Finish a refusal: record the gap it leaves (under `onHistoryGap: 'deny'`), and tell `onRefused`. Never rejects. */
+  private async refused(given: unknown, outcome: PostgresOutcome, gap?: GapRequest): Promise<PostgresOutcome> {
+    if (gap && this.core.gapMode === 'deny') {
+      try { outcome.gap = await this.store.openGap(gap.key, gap.cause, this.core.retention); } catch (e) {
+        outcome.gapError = { key: gap.key, cause: gap.cause, error: messageOf(e) };
+      }
+    }
+    notifyRefused(this.core.onRefused, given, outcome);
+    return outcome;
+  }
+
+  /**
+   * The open gaps in the store: every partition key whose history has a gap
+   * that has not cleared (see `onHistoryGap`). Every engine on the store
+   * sees the same ones. At most `limit` (default 1000).
+   */
+  gaps(options?: { limit?: number }): Promise<HistoryGap[]> {
+    const limit = own(options, 'limit');
+    return this.store.gaps(this.core.retention, limit === undefined ? {} : { limit });
+  }
+
+  /** The open gap of one partition key (`keyOf`), or null. */
+  async gap(key: string): Promise<HistoryGap | null> {
+    return (await this.store.gaps(this.core.retention, { key }))[0] ?? null;
+  }
+
+  /**
+   * Clear the gap of one partition key (`keyOf`), in a transaction under the
+   * key's lock: the operator's statement that the missing facts do not
+   * matter, or have been dealt with. Resolves with the gap that was cleared,
+   * or null when the key had none. Rejects if the database cannot be reached.
+   */
+  acknowledgeGap(key: string): Promise<HistoryGap | null> {
+    return this.store.acknowledgeGap(key, this.core.retention);
   }
 
   /**
    * Delete events that `max_horizon` has expired from keys that are not being
-   * written to. Run it periodically. Without a `max_horizon` it deletes nothing.
+   * written to, and clear the gaps those keys' clocks have passed. Run it
+   * periodically. Without a `max_horizon` it deletes nothing.
    */
   prune(options?: PruneOptions): Promise<PruneResult> {
     return this.store.prune(this.core.retention.maxHorizon, options);
   }
 }
+
+/** The engine options the Postgres engine passes on. */
+const ENGINE_KEYS = ['policies', 'schema', 'eventSchema', 'macros', 'onPolicyError', 'historyLimit', 'maxEventBytes', 'maxWindowBytes', 'stepBudget', 'providers',
+  'maxPendingPerKey', 'maxPending', 'onHistoryGap', 'onRefused', 'experimentalArithmetic'] as const satisfies readonly (keyof Options)[];
