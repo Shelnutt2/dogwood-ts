@@ -14,6 +14,7 @@ Then read README.md for current status and limits.
     npm test                               # every test/**/*.test.ts, with node --test
     npm run build && npm run pack:check    # dist/, then inspect and exercise the npm tarball
     npm run lint:workflows                 # CI security invariants (scripts/check-workflows.mjs)
+    npm run bench:quick                    # the quick benchmark matrix; bench:ci adds the scaling-shape check (docs/performance.md)
     git clone https://github.com/dogwood-policy/dogwood ../dogwood   # pinned at 51a1647 when measured
     DOGWOOD_REPO=../dogwood npm run conformance
     DOGWOOD_REPO=../dogwood DOGWOOD_BIN=../dogwood/target/release/dogwood node test/validator-parity.ts
@@ -100,7 +101,7 @@ binaries installed; no Docker):
 - test/postgres/: the Postgres tests (`*.pgtest.ts`, not run by `npm test`) and `conformance-pg.ts`;
   `DOGWOOD_PG_CACHE=off` runs them without the window cache
 - test/incremental/: incremental against rescanning evaluation: `equivalence.ts` (`--corpora`,
-  `--postgres`, `--seed N --decisions M`), the generator, `measure.ts`, and the unit tests
+  `--postgres`, `--seed N --decisions M`), the generator, and the unit tests
 - test/budget.test.ts: what the step budget charges, and that the worst decisions are denied promptly
 - test/differential/: generated and mutated cases through the reference CLI and this engine, every
   verdict compared (docs/testing.md): `run.ts` (`npm run differential`), the generators (`gen*.ts`,
@@ -117,6 +118,9 @@ binaries installed; no Docker):
 - test/depth-limits.test.ts, test/depth-shapes.ts: nesting 100,000 deep of every kind, the limits at
   the reference's numbers, and the linear-time guarantees
 - scripts/pg-test-cluster.sh: a throwaway local PostgreSQL cluster for them
+- bench/: the benchmark suite (`run.ts`, `scenarios.ts`, `compare.ts`, `lib/`); every scenario by the
+  indexed and the rescanning evaluator; results in bench/results/, the scaling-shape baseline CI checks
+  in bench/shape-baseline.json. Not in the package. docs/performance.md
 
 ## Known gaps in this prototype (BRIEF.md has the full scope)
 

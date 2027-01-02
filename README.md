@@ -377,8 +377,9 @@ of these in full, under the same numbers.
 - A decision reads only its own partition key's events, and temporal
   conditions are evaluated from per-key indexes rather than by rescanning the
   key's window, so the cost of a decision does not grow with the key
-  ([docs/incremental.md](docs/incremental.md) has the design, the measurements
-  and the limits; `engine.plan()` reports how each condition is evaluated).
+  ([docs/incremental.md](docs/incremental.md) has the design and the limits,
+  [docs/performance.md](docs/performance.md) the measurements; `engine.plan()`
+  reports how each condition is evaluated).
   History is still held in full: declare `max_horizon` in the event schema so
   old events are dropped, and mind `historyLimit` (100,000 events per key by
   default).

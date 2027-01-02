@@ -385,6 +385,61 @@ jobs:
         if: always()
         run: scripts/pg-test-cluster.sh stop
 
+  # A tripwire for performance regressions that change how cost scales, not a
+  # benchmark. It runs the quick benchmark suite and compares ratios measured
+  # inside that one run (a decision on a large key against a small one, on a
+  # large rule set against a small one, among many keys against alone) with
+  # the ratios recorded in bench/shape-baseline.json. No threshold is in
+  # milliseconds, so a slow or busy runner does not fail it. The Postgres
+  # scenarios report themselves as skipped here: the postgres job has the
+  # server. docs/performance.md says what each line of the output means and
+  # how to record the baseline again.
+  bench:
+    name: Performance regression check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+
+      - name: Check the content of the installed Node and npm
+        env:
+          EXPECTED_NODE: v24.24.0
+          EXPECTED_NPM: 11.21.3
+          EXPECTED_NODE_SHA256: 33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f
+          EXPECTED_NPM_SHA256: 3ec2d2acf726751b19376ffa725ff434bd72e073feeb35e51969b76c25014c27
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          node_bin="$(readlink -f "$(command -v node)")"
+          npm_dir="$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")"
+          [ "$npm_dir" = "$(dirname "$(dirname "$node_bin")")/lib/node_modules/npm" ] || fail "npm at $npm_dir is not the npm that ships next to $node_bin"
+          [ -z "$(find "$npm_dir" ! -type f ! -type d -print -quit)" ] || fail "$npm_dir holds something that is neither a file nor a directory"
+          node_sha256="$(sha256sum "$node_bin" | cut -d " " -f 1)"
+          npm_sha256="$(cd "$npm_dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d " " -f 1)"
+          echo "node $node_bin: sha256 $node_sha256"
+          echo "npm  $npm_dir: sha256 $npm_sha256 (of the sha256sum of every file, sorted by path)"
+          [ "$node_sha256" = "$EXPECTED_NODE_SHA256" ] || fail "the node binary is not the one pinned for $EXPECTED_NODE (sha256 $EXPECTED_NODE_SHA256)"
+          [ "$npm_sha256" = "$EXPECTED_NPM_SHA256" ] || fail "the npm directory is not the one pinned for npm $EXPECTED_NPM (digest $EXPECTED_NPM_SHA256)"
+          [ "$(node --version)" = "$EXPECTED_NODE" ] || fail "Node is $(node --version), and this job is pinned to $EXPECTED_NODE"
+          [ "$(npm --version)" = "$EXPECTED_NPM" ] || fail "npm is $(npm --version), and this job is pinned to $EXPECTED_NPM"
+
+      - name: Install dev dependencies from the lockfile, without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Run the quick benchmark suite and check its scaling shape against the recorded baseline
+        run: npm run bench:ci
+
   passed:
     name: CI passed
     if: always()
@@ -394,6 +449,7 @@ jobs:
       - tarball
       - reproducible
       - postgres
+      - bench
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

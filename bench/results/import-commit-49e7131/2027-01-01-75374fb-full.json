@@ -1,0 +1,5666 @@
+{
+ "format": "dogwood-ts-bench/1",
+ "mode": "full",
+ "machine": {
+  "cpu": "AMD Ryzen 5 3600X 6-Core Processor",
+  "cores": 12,
+  "ramGB": 31.2,
+  "freeRamGB": 10.6,
+  "os": "Linux 6.17.9-gentoo x64",
+  "node": "v22.19.0",
+  "v8": "12.4.254.21-node.29",
+  "commit": "75374fb09220",
+  "dirty": false,
+  "date": "2027-01-01T21:26:08.763Z",
+  "loadAverage": [
+   8.82,
+   8.23,
+   8.81
+  ]
+ },
+ "loadAverageEnd": [
+  11.03,
+  10.55,
+  9.54
+ ],
+ "wallSeconds": 2602,
+ "notRun": [],
+ "results": [
+  {
+   "id": "history-mixed-100",
+   "group": "1. History size, one hot key",
+   "title": "typical 10-rule set (windows 1m, 1h, 1h, 24h, 8h); 100 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 100,
+    "keys": 1,
+    "decisionsPerRound": 1000,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 2990,
+   "budgetMs": 60000,
+   "ingest": {
+    "events": 100,
+    "recorded": 100,
+    "rejected": 0,
+    "engineMs": 3.5,
+    "eventsPerSec": 28677
+   },
+   "memory": {
+    "retainedEvents": 100,
+    "heapBytesPerEvent": 2673,
+    "rssBytesPerEvent": 1311,
+    "heapUsedMB": 10.9,
+    "rssMB": 119.1,
+    "peakRssMB": 119.1
+   },
+   "latency": {
+    "n": 3000,
+    "min": 0.187,
+    "p50": 0.31,
+    "p90": 0.536,
+    "p99": 1.309,
+    "max": 4.699,
+    "mean": 0.372,
+    "rounds": [
+     {
+      "n": 1000,
+      "p50": 0.302,
+      "p99": 1.502
+     },
+     {
+      "n": 1000,
+      "p50": 0.288,
+      "p99": 0.985
+     },
+     {
+      "n": 1000,
+      "p50": 0.35,
+      "p99": 1.432
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 2686.5
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 300,
+     "min": 0.979,
+     "p50": 1.314,
+     "p90": 1.788,
+     "p99": 3.712,
+     "max": 4.615,
+     "mean": 1.409
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 1000,
+    "allow": 0,
+    "deny": 1000,
+    "errors": 0,
+    "digest": {
+     "10": "3cd4c973",
+     "100": "9432039e",
+     "1000": "f9eb181e"
+    }
+   }
+  },
+  {
+   "id": "history-mixed-1k",
+   "group": "1. History size, one hot key",
+   "title": "typical 10-rule set (windows 1m, 1h, 1h, 24h, 8h); 1,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 1,
+    "decisionsPerRound": 1000,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 12553,
+   "budgetMs": 90000,
+   "ingest": {
+    "events": 1000,
+    "recorded": 1000,
+    "rejected": 0,
+    "engineMs": 50.1,
+    "eventsPerSec": 19944
+   },
+   "memory": {
+    "retainedEvents": 1000,
+    "heapBytesPerEvent": 2488,
+    "rssBytesPerEvent": 524,
+    "heapUsedMB": 13.1,
+    "rssMB": 120.6,
+    "peakRssMB": 120.6
+   },
+   "latency": {
+    "n": 3000,
+    "min": 1.851,
+    "p50": 3.48,
+    "p90": 5.027,
+    "p99": 7.599,
+    "max": 12.535,
+    "mean": 3.598,
+    "rounds": [
+     {
+      "n": 1000,
+      "p50": 4.294,
+      "p99": 8.344
+     },
+     {
+      "n": 1000,
+      "p50": 3.355,
+      "p99": 5.385
+     },
+     {
+      "n": 1000,
+      "p50": 2.65,
+      "p99": 7.628
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 278
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 30,
+     "min": 1.103,
+     "p50": 1.586,
+     "p90": 2.881,
+     "p99": 5.522,
+     "max": 5.522,
+     "mean": 1.891
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 1000,
+    "allow": 297,
+    "deny": 703,
+    "errors": 0,
+    "digest": {
+     "10": "3a23f195",
+     "100": "32707130",
+     "1000": "5adf874f"
+    }
+   }
+  },
+  {
+   "id": "history-mixed-10k",
+   "group": "1. History size, one hot key",
+   "title": "typical 10-rule set (windows 1m, 1h, 1h, 24h, 8h); 10,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 10000,
+    "keys": 1,
+    "decisionsPerRound": 300,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 28171,
+   "budgetMs": 180000,
+   "ingest": {
+    "events": 10000,
+    "recorded": 10000,
+    "rejected": 0,
+    "engineMs": 247.7,
+    "eventsPerSec": 40377
+   },
+   "memory": {
+    "retainedEvents": 10000,
+    "heapBytesPerEvent": 2403,
+    "rssBytesPerEvent": 3355,
+    "heapUsedMB": 33.6,
+    "rssMB": 148.7,
+    "peakRssMB": 148.7
+   },
+   "latency": {
+    "n": 900,
+    "min": 21.1,
+    "p50": 28.512,
+    "p90": 37.472,
+    "p99": 46.62,
+    "max": 59.754,
+    "mean": 29.668,
+    "rounds": [
+     {
+      "n": 300,
+      "p50": 28.89,
+      "p99": 40.499
+     },
+     {
+      "n": 300,
+      "p50": 31.931,
+      "p99": 56.849
+     },
+     {
+      "n": 300,
+      "p50": 24.229,
+      "p99": 41.237
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 33.7
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 3,
+     "min": 1.651,
+     "p50": 2.32,
+     "p90": 4.508,
+     "p99": 4.508,
+     "max": 4.508,
+     "mean": 2.826
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 300,
+    "allow": 10,
+    "deny": 290,
+    "errors": 0,
+    "digest": {
+     "10": "74d7314a",
+     "100": "d8fd6e57",
+     "300": "cf6458b3"
+    }
+   }
+  },
+  {
+   "id": "history-mixed-100k",
+   "group": "1. History size, one hot key",
+   "title": "typical 10-rule set (windows 1m, 1h, 1h, 24h, 8h); 100,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 100000,
+    "keys": 1,
+    "decisionsPerRound": 30,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 21622,
+   "budgetMs": 300000,
+   "ingest": {
+    "events": 100000,
+    "recorded": 100000,
+    "rejected": 0,
+    "engineMs": 1780.4,
+    "eventsPerSec": 56167
+   },
+   "memory": {
+    "retainedEvents": 100000,
+    "heapBytesPerEvent": 2390,
+    "rssBytesPerEvent": 2555,
+    "heapUsedMB": 238.6,
+    "rssMB": 357.8,
+    "peakRssMB": 358.3
+   },
+   "latency": {
+    "n": 90,
+    "min": 145.74,
+    "p50": 161.941,
+    "p90": 176.997,
+    "p99": 252.537,
+    "max": 252.537,
+    "mean": 163.322,
+    "rounds": [
+     {
+      "n": 30,
+      "p50": 163.96,
+      "p99": 176.367
+     },
+     {
+      "n": 30,
+      "p50": 172.264,
+      "p99": 252.537
+     },
+     {
+      "n": 30,
+      "p50": 150.262,
+      "p99": 172.399
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 6.1
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 3,
+     "min": 1.509,
+     "p50": 1.942,
+     "p90": 2.858,
+     "p99": 2.858,
+     "max": 2.858,
+     "mean": 2.103
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 30,
+    "allow": 0,
+    "deny": 30,
+    "errors": 0,
+    "digest": {
+     "10": "e04efcc6",
+     "30": "f9e6ff96"
+    }
+   }
+  },
+  {
+   "id": "history-mixed-1M",
+   "group": "1. History size, one hot key",
+   "title": "typical 10-rule set (windows 1m, 1h, 1h, 24h, 8h); 1,000,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000000,
+    "keys": 1,
+    "decisionsPerRound": 10,
+    "rounds": 1
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 32461,
+   "budgetMs": 420000,
+   "ingest": {
+    "events": 1000000,
+    "recorded": 1000000,
+    "rejected": 0,
+    "engineMs": 19427.9,
+    "eventsPerSec": 51472
+   },
+   "memory": {
+    "retainedEvents": 1000000,
+    "heapBytesPerEvent": 2397,
+    "rssBytesPerEvent": 2463,
+    "heapUsedMB": 2296.8,
+    "rssMB": 2465.8,
+    "peakRssMB": 2465.8
+   },
+   "latency": {
+    "n": 10,
+    "min": 596.872,
+    "p50": 622.469,
+    "p90": 665.353,
+    "p99": 694.897,
+    "max": 694.897,
+    "mean": 635.889,
+    "rounds": [
+     {
+      "n": 10,
+      "p50": 622.469,
+      "p99": 694.897
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 1.6
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 1,
+     "min": 2.997,
+     "p50": 2.997,
+     "p90": 2.997,
+     "p99": 2.997,
+     "max": 2.997,
+     "mean": 2.997
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 10,
+    "allow": 0,
+    "deny": 10,
+    "errors": 0,
+    "digest": {
+     "10": "c075e10d"
+    }
+   }
+  },
+  {
+   "id": "history-short-100",
+   "group": "1. History size, one hot key",
+   "title": "typical set, every window 1m (60 events); 100 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "short",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 100,
+    "keys": 1,
+    "decisionsPerRound": 1000,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 1292,
+   "budgetMs": 60000,
+   "ingest": {
+    "events": 100,
+    "recorded": 100,
+    "rejected": 0,
+    "engineMs": 2.6,
+    "eventsPerSec": 38832
+   },
+   "memory": {
+    "retainedEvents": 100,
+    "heapBytesPerEvent": 2444,
+    "rssBytesPerEvent": 0,
+    "heapUsedMB": 10.9,
+    "rssMB": 117.6,
+    "peakRssMB": 117.6
+   },
+   "latency": {
+    "n": 3000,
+    "min": 0.046,
+    "p50": 0.057,
+    "p90": 0.1,
+    "p99": 0.525,
+    "max": 1.287,
+    "mean": 0.078,
+    "rounds": [
+     {
+      "n": 1000,
+      "p50": 0.065,
+      "p99": 0.625
+     },
+     {
+      "n": 1000,
+      "p50": 0.054,
+      "p99": 0.455
+     },
+     {
+      "n": 1000,
+      "p50": 0.053,
+      "p99": 0.195
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 12879.3
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2008,
+    "ms": {
+     "n": 300,
+     "min": 0.77,
+     "p50": 0.998,
+     "p90": 1.54,
+     "p99": 2.299,
+     "max": 3.025,
+     "mean": 1.113
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 1000,
+    "allow": 0,
+    "deny": 1000,
+    "errors": 0,
+    "digest": {
+     "10": "90e10e4d",
+     "100": "457fe8cc",
+     "1000": "eab971d8"
+    }
+   }
+  },
+  {
+   "id": "history-short-1k",
+   "group": "1. History size, one hot key",
+   "title": "typical set, every window 1m (60 events); 1,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "short",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 1,
+    "decisionsPerRound": 1000,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 1450,
+   "budgetMs": 90000,
+   "ingest": {
+    "events": 1000,
+    "recorded": 1000,
+    "rejected": 0,
+    "engineMs": 27.4,
+    "eventsPerSec": 36557
+   },
+   "memory": {
+    "retainedEvents": 1000,
+    "heapBytesPerEvent": 2446,
+    "rssBytesPerEvent": 4063,
+    "heapUsedMB": 13,
+    "rssMB": 112.6,
+    "peakRssMB": 112.6
+   },
+   "latency": {
+    "n": 3000,
+    "min": 0.124,
+    "p50": 0.16,
+    "p90": 0.284,
+    "p99": 1.561,
+    "max": 2.738,
+    "mean": 0.227,
+    "rounds": [
+     {
+      "n": 1000,
+      "p50": 0.207,
+      "p99": 1.789
+     },
+     {
+      "n": 1000,
+      "p50": 0.155,
+      "p99": 1.632
+     },
+     {
+      "n": 1000,
+      "p50": 0.149,
+      "p99": 1.454
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 4400.9
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2008,
+    "ms": {
+     "n": 30,
+     "min": 1.086,
+     "p50": 1.206,
+     "p90": 1.724,
+     "p99": 3.11,
+     "max": 3.11,
+     "mean": 1.403
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 1000,
+    "allow": 15,
+    "deny": 985,
+    "errors": 0,
+    "digest": {
+     "10": "99750c65",
+     "100": "882feee6",
+     "1000": "9e8f0f35"
+    }
+   }
+  },
+  {
+   "id": "history-short-10k",
+   "group": "1. History size, one hot key",
+   "title": "typical set, every window 1m (60 events); 10,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "short",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 10000,
+    "keys": 1,
+    "decisionsPerRound": 300,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 2309,
+   "budgetMs": 180000,
+   "ingest": {
+    "events": 10000,
+    "recorded": 10000,
+    "rejected": 0,
+    "engineMs": 211.3,
+    "eventsPerSec": 47316
+   },
+   "memory": {
+    "retainedEvents": 10000,
+    "heapBytesPerEvent": 2404,
+    "rssBytesPerEvent": 4548,
+    "heapUsedMB": 33.6,
+    "rssMB": 151.4,
+    "peakRssMB": 151.4
+   },
+   "latency": {
+    "n": 900,
+    "min": 1.08,
+    "p50": 1.595,
+    "p90": 2.314,
+    "p99": 3.988,
+    "max": 5.996,
+    "mean": 1.722,
+    "rounds": [
+     {
+      "n": 300,
+      "p50": 1.924,
+      "p99": 5.227
+     },
+     {
+      "n": 300,
+      "p50": 1.261,
+      "p99": 2.2
+     },
+     {
+      "n": 300,
+      "p50": 1.65,
+      "p99": 3.008
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 580.9
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2008,
+    "ms": {
+     "n": 3,
+     "min": 1.416,
+     "p50": 1.972,
+     "p90": 3.538,
+     "p99": 3.538,
+     "max": 3.538,
+     "mean": 2.309
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 300,
+    "allow": 4,
+    "deny": 296,
+    "errors": 0,
+    "digest": {
+     "10": "80683ee2",
+     "100": "e8b7c03f",
+     "300": "d175be75"
+    }
+   }
+  },
+  {
+   "id": "history-short-100k",
+   "group": "1. History size, one hot key",
+   "title": "typical set, every window 1m (60 events); 100,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "short",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 100000,
+    "keys": 1,
+    "decisionsPerRound": 30,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 8450,
+   "budgetMs": 300000,
+   "ingest": {
+    "events": 100000,
+    "recorded": 100000,
+    "rejected": 0,
+    "engineMs": 1854.6,
+    "eventsPerSec": 53920
+   },
+   "memory": {
+    "retainedEvents": 100000,
+    "heapBytesPerEvent": 2390,
+    "rssBytesPerEvent": 2662,
+    "heapUsedMB": 238.6,
+    "rssMB": 365.5,
+    "peakRssMB": 365.9
+   },
+   "latency": {
+    "n": 90,
+    "min": 20.779,
+    "p50": 23.899,
+    "p90": 28.245,
+    "p99": 36.103,
+    "max": 36.103,
+    "mean": 24.647,
+    "rounds": [
+     {
+      "n": 30,
+      "p50": 23.177,
+      "p99": 29.711
+     },
+     {
+      "n": 30,
+      "p50": 24.004,
+      "p99": 36.103
+     },
+     {
+      "n": 30,
+      "p50": 24.522,
+      "p99": 31.605
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 40.6
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2008,
+    "ms": {
+     "n": 3,
+     "min": 1.924,
+     "p50": 2.294,
+     "p90": 3.497,
+     "p99": 3.497,
+     "max": 3.497,
+     "mean": 2.572
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 30,
+    "allow": 0,
+    "deny": 30,
+    "errors": 0,
+    "digest": {
+     "10": "f965dfca",
+     "30": "51e215c2"
+    }
+   }
+  },
+  {
+   "id": "history-short-1M",
+   "group": "1. History size, one hot key",
+   "title": "typical set, every window 1m (60 events); 1,000,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "short",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000000,
+    "keys": 1,
+    "decisionsPerRound": 10,
+    "rounds": 1
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 26926,
+   "budgetMs": 420000,
+   "ingest": {
+    "events": 1000000,
+    "recorded": 1000000,
+    "rejected": 0,
+    "engineMs": 20173.6,
+    "eventsPerSec": 49570
+   },
+   "memory": {
+    "retainedEvents": 1000000,
+    "heapBytesPerEvent": 2397,
+    "rssBytesPerEvent": 2468,
+    "heapUsedMB": 2296.8,
+    "rssMB": 2465.2,
+    "peakRssMB": 2465.2
+   },
+   "latency": {
+    "n": 10,
+    "min": 308.398,
+    "p50": 314.974,
+    "p90": 351.41,
+    "p99": 384.446,
+    "max": 384.446,
+    "mean": 329.919,
+    "rounds": [
+     {
+      "n": 10,
+      "p50": 314.974,
+      "p99": 384.446
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 3
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2008,
+    "ms": {
+     "n": 1,
+     "min": 2.939,
+     "p50": 2.939,
+     "p90": 2.939,
+     "p99": 2.939,
+     "max": 2.939,
+     "mean": 2.939
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 10,
+    "allow": 3,
+    "deny": 7,
+    "errors": 0,
+    "digest": {
+     "10": "f41ff87a"
+    }
+   }
+  },
+  {
+   "id": "history-long-100",
+   "group": "1. History size, one hot key",
+   "title": "typical set, every window covers the whole history; 100 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "long",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 100,
+    "keys": 1,
+    "decisionsPerRound": 1000,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 2561,
+   "budgetMs": 60000,
+   "ingest": {
+    "events": 100,
+    "recorded": 100,
+    "rejected": 0,
+    "engineMs": 2.7,
+    "eventsPerSec": 37548
+   },
+   "memory": {
+    "retainedEvents": 100,
+    "heapBytesPerEvent": 2586,
+    "rssBytesPerEvent": 0,
+    "heapUsedMB": 10.9,
+    "rssMB": 119.4,
+    "peakRssMB": 119.4
+   },
+   "latency": {
+    "n": 3000,
+    "min": 0.21,
+    "p50": 0.313,
+    "p90": 0.466,
+    "p99": 1.131,
+    "max": 2.446,
+    "mean": 0.355,
+    "rounds": [
+     {
+      "n": 1000,
+      "p50": 0.345,
+      "p99": 1.293
+     },
+     {
+      "n": 1000,
+      "p50": 0.311,
+      "p99": 1.052
+     },
+     {
+      "n": 1000,
+      "p50": 0.301,
+      "p99": 0.874
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 2814.4
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2022,
+    "ms": {
+     "n": 300,
+     "min": 0.848,
+     "p50": 1.064,
+     "p90": 1.441,
+     "p99": 2.383,
+     "max": 3.039,
+     "mean": 1.156
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 1000,
+    "allow": 0,
+    "deny": 1000,
+    "errors": 0,
+    "digest": {
+     "10": "3cd4c973",
+     "100": "9432039e",
+     "1000": "f9eb181e"
+    }
+   }
+  },
+  {
+   "id": "history-long-1k",
+   "group": "1. History size, one hot key",
+   "title": "typical set, every window covers the whole history; 1,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "long",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 1,
+    "decisionsPerRound": 1000,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 9773,
+   "budgetMs": 90000,
+   "ingest": {
+    "events": 1000,
+    "recorded": 1000,
+    "rejected": 0,
+    "engineMs": 25.6,
+    "eventsPerSec": 39042
+   },
+   "memory": {
+    "retainedEvents": 1000,
+    "heapBytesPerEvent": 2446,
+    "rssBytesPerEvent": 393,
+    "heapUsedMB": 13,
+    "rssMB": 120,
+    "peakRssMB": 120
+   },
+   "latency": {
+    "n": 3000,
+    "min": 1.851,
+    "p50": 2.622,
+    "p90": 3.89,
+    "p99": 5.087,
+    "max": 10.752,
+    "mean": 2.853,
+    "rounds": [
+     {
+      "n": 1000,
+      "p50": 2.764,
+      "p99": 5.189
+     },
+     {
+      "n": 1000,
+      "p50": 2.484,
+      "p99": 4.348
+     },
+     {
+      "n": 1000,
+      "p50": 2.638,
+      "p99": 5.221
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 350.5
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2022,
+    "ms": {
+     "n": 30,
+     "min": 1.076,
+     "p50": 1.216,
+     "p90": 1.496,
+     "p99": 2.743,
+     "max": 2.743,
+     "mean": 1.321
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 1000,
+    "allow": 297,
+    "deny": 703,
+    "errors": 0,
+    "digest": {
+     "10": "3a23f195",
+     "100": "32707130",
+     "1000": "5adf874f"
+    }
+   }
+  },
+  {
+   "id": "history-long-10k",
+   "group": "1. History size, one hot key",
+   "title": "typical set, every window covers the whole history; 10,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "long",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 10000,
+    "keys": 1,
+    "decisionsPerRound": 300,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 38181,
+   "budgetMs": 180000,
+   "ingest": {
+    "events": 10000,
+    "recorded": 10000,
+    "rejected": 0,
+    "engineMs": 198.2,
+    "eventsPerSec": 50464
+   },
+   "memory": {
+    "retainedEvents": 10000,
+    "heapBytesPerEvent": 2404,
+    "rssBytesPerEvent": 3277,
+    "heapUsedMB": 33.6,
+    "rssMB": 151.2,
+    "peakRssMB": 151.2
+   },
+   "latency": {
+    "n": 900,
+    "min": 29.246,
+    "p50": 40.898,
+    "p90": 45.613,
+    "p99": 52.277,
+    "max": 63.554,
+    "mean": 40.998,
+    "rounds": [
+     {
+      "n": 300,
+      "p50": 41.144,
+      "p99": 48.652
+     },
+     {
+      "n": 300,
+      "p50": 38.827,
+      "p99": 53.251
+     },
+     {
+      "n": 300,
+      "p50": 41.795,
+      "p99": 52.277
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 24.4
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2022,
+    "ms": {
+     "n": 3,
+     "min": 1.741,
+     "p50": 1.907,
+     "p90": 3.177,
+     "p99": 3.177,
+     "max": 3.177,
+     "mean": 2.275
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 300,
+    "allow": 24,
+    "deny": 276,
+    "errors": 0,
+    "digest": {
+     "10": "b32ece9a",
+     "100": "d506be98",
+     "300": "7599a7a4"
+    }
+   }
+  },
+  {
+   "id": "history-long-100k",
+   "group": "1. History size, one hot key",
+   "title": "typical set, every window covers the whole history; 100,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "long",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 100000,
+    "keys": 1,
+    "decisionsPerRound": 30,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 48417,
+   "budgetMs": 300000,
+   "ingest": {
+    "events": 100000,
+    "recorded": 100000,
+    "rejected": 0,
+    "engineMs": 1588.3,
+    "eventsPerSec": 62962
+   },
+   "memory": {
+    "retainedEvents": 100000,
+    "heapBytesPerEvent": 2390,
+    "rssBytesPerEvent": 2566,
+    "heapUsedMB": 238.6,
+    "rssMB": 359.6,
+    "peakRssMB": 360.1
+   },
+   "latency": {
+    "n": 90,
+    "min": 322.949,
+    "p50": 433.887,
+    "p90": 522.241,
+    "p99": 637.534,
+    "max": 637.534,
+    "mean": 434.699,
+    "rounds": [
+     {
+      "n": 30,
+      "p50": 434.76,
+      "p99": 521.281
+     },
+     {
+      "n": 30,
+      "p50": 449.421,
+      "p99": 637.534
+     },
+     {
+      "n": 30,
+      "p50": 408.261,
+      "p99": 614.801
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 2.3
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2022,
+    "ms": {
+     "n": 3,
+     "min": 1.858,
+     "p50": 1.874,
+     "p90": 2.956,
+     "p99": 2.956,
+     "max": 2.956,
+     "mean": 2.229
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 30,
+    "allow": 12,
+    "deny": 18,
+    "errors": 0,
+    "digest": {
+     "10": "3647794c",
+     "30": "f3f270dc"
+    }
+   }
+  },
+  {
+   "id": "history-long-1M",
+   "group": "1. History size, one hot key",
+   "title": "typical set, every window covers the whole history; 1,000,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "long",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000000,
+    "keys": 1,
+    "decisionsPerRound": 10,
+    "rounds": 1
+   },
+   "status": "ok",
+   "notes": [
+    "10 of 10 decisions were denied with an error: \"policy 6: temporal evaluation budget exceeded\""
+   ],
+   "wallMs": 74087,
+   "budgetMs": 420000,
+   "ingest": {
+    "events": 1000000,
+    "recorded": 1000000,
+    "rejected": 0,
+    "engineMs": 20758.8,
+    "eventsPerSec": 48172
+   },
+   "memory": {
+    "retainedEvents": 1000000,
+    "heapBytesPerEvent": 2397,
+    "rssBytesPerEvent": 2462,
+    "heapUsedMB": 2296.8,
+    "rssMB": 2466.2,
+    "peakRssMB": 2466.2
+   },
+   "latency": {
+    "n": 10,
+    "min": 3557.212,
+    "p50": 3931.826,
+    "p90": 5712.94,
+    "p99": 5755.271,
+    "max": 5755.271,
+    "mean": 4237.963,
+    "rounds": [
+     {
+      "n": 10,
+      "p50": 3931.826,
+      "p99": 5755.271
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 0.2
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2022,
+    "ms": {
+     "n": 1,
+     "min": 2.993,
+     "p50": 2.993,
+     "p90": 2.993,
+     "p99": 2.993,
+     "max": 2.993,
+     "mean": 2.993
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 10,
+    "allow": 0,
+    "deny": 10,
+    "errors": 10,
+    "digest": {
+     "10": "c6586575"
+    },
+    "firstError": "policy 6: temporal evaluation budget exceeded"
+   }
+  },
+  {
+   "id": "history-aggregate-100",
+   "group": "1. History size, one hot key",
+   "title": "aggregation-heavy set (counts, sums, distinct counts; windows 1h and 24h); 100 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "aggregate",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 100,
+    "keys": 1,
+    "decisionsPerRound": 1000,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 4761,
+   "budgetMs": 60000,
+   "ingest": {
+    "events": 100,
+    "recorded": 100,
+    "rejected": 0,
+    "engineMs": 2.5,
+    "eventsPerSec": 40292
+   },
+   "memory": {
+    "retainedEvents": 100,
+    "heapBytesPerEvent": 2768,
+    "rssBytesPerEvent": 0,
+    "heapUsedMB": 10.9,
+    "rssMB": 115.9,
+    "peakRssMB": 115.9
+   },
+   "latency": {
+    "n": 3000,
+    "min": 0.613,
+    "p50": 0.786,
+    "p90": 1.296,
+    "p99": 1.727,
+    "max": 3.554,
+    "mean": 0.843,
+    "rounds": [
+     {
+      "n": 1000,
+      "p50": 0.799,
+      "p99": 1.768
+     },
+     {
+      "n": 1000,
+      "p50": 0.78,
+      "p99": 1.581
+     },
+     {
+      "n": 1000,
+      "p50": 0.786,
+      "p99": 1.703
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 1185.9
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2711,
+    "ms": {
+     "n": 300,
+     "min": 1.286,
+     "p50": 1.394,
+     "p90": 1.908,
+     "p99": 2.402,
+     "max": 3.18,
+     "mean": 1.502
+    },
+    "heapMB": 0.06
+   },
+   "verdicts": {
+    "decisions": 1000,
+    "allow": 59,
+    "deny": 941,
+    "errors": 0,
+    "digest": {
+     "10": "cf4ab13e",
+     "100": "1b653be7",
+     "1000": "a6fb10ec"
+    }
+   }
+  },
+  {
+   "id": "history-aggregate-1k",
+   "group": "1. History size, one hot key",
+   "title": "aggregation-heavy set (counts, sums, distinct counts; windows 1h and 24h); 1,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "aggregate",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 1,
+    "decisionsPerRound": 1000,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 22797,
+   "budgetMs": 90000,
+   "ingest": {
+    "events": 1000,
+    "recorded": 1000,
+    "rejected": 0,
+    "engineMs": 27.6,
+    "eventsPerSec": 36261
+   },
+   "memory": {
+    "retainedEvents": 1000,
+    "heapBytesPerEvent": 2445,
+    "rssBytesPerEvent": 1704,
+    "heapUsedMB": 13,
+    "rssMB": 116.5,
+    "peakRssMB": 116.5
+   },
+   "latency": {
+    "n": 3000,
+    "min": 6.298,
+    "p50": 6.809,
+    "p90": 7.471,
+    "p99": 9.919,
+    "max": 11.809,
+    "mean": 6.963,
+    "rounds": [
+     {
+      "n": 1000,
+      "p50": 6.661,
+      "p99": 8.64
+     },
+     {
+      "n": 1000,
+      "p50": 6.944,
+      "p99": 10.994
+     },
+     {
+      "n": 1000,
+      "p50": 6.856,
+      "p99": 9.255
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 143.6
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2711,
+    "ms": {
+     "n": 30,
+     "min": 1.511,
+     "p50": 1.645,
+     "p90": 2.379,
+     "p99": 3.43,
+     "max": 3.43,
+     "mean": 1.815
+    },
+    "heapMB": 0.06
+   },
+   "verdicts": {
+    "decisions": 1000,
+    "allow": 73,
+    "deny": 927,
+    "errors": 0,
+    "digest": {
+     "10": "f85fb94e",
+     "100": "1a8cc596",
+     "1000": "68bb9bee"
+    }
+   }
+  },
+  {
+   "id": "history-aggregate-10k",
+   "group": "1. History size, one hot key",
+   "title": "aggregation-heavy set (counts, sums, distinct counts; windows 1h and 24h); 10,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "aggregate",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 10000,
+    "keys": 1,
+    "decisionsPerRound": 300,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 50451,
+   "budgetMs": 180000,
+   "ingest": {
+    "events": 10000,
+    "recorded": 10000,
+    "rejected": 0,
+    "engineMs": 183,
+    "eventsPerSec": 54641
+   },
+   "memory": {
+    "retainedEvents": 10000,
+    "heapBytesPerEvent": 2404,
+    "rssBytesPerEvent": 3342,
+    "heapUsedMB": 33.6,
+    "rssMB": 147.2,
+    "peakRssMB": 147.2
+   },
+   "latency": {
+    "n": 900,
+    "min": 48.203,
+    "p50": 53.819,
+    "p90": 56.518,
+    "p99": 64.519,
+    "max": 76.881,
+    "mean": 54.156,
+    "rounds": [
+     {
+      "n": 300,
+      "p50": 53.718,
+      "p99": 67.325
+     },
+     {
+      "n": 300,
+      "p50": 52.748,
+      "p99": 63.199
+     },
+     {
+      "n": 300,
+      "p50": 54.441,
+      "p99": 59.346
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 18.5
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2711,
+    "ms": {
+     "n": 3,
+     "min": 1.967,
+     "p50": 2.408,
+     "p90": 3.115,
+     "p99": 3.115,
+     "max": 3.115,
+     "mean": 2.497
+    },
+    "heapMB": 0.06
+   },
+   "verdicts": {
+    "decisions": 300,
+    "allow": 0,
+    "deny": 300,
+    "errors": 0,
+    "digest": {
+     "10": "f281071f",
+     "100": "6379beef",
+     "300": "efd7f61f"
+    }
+   }
+  },
+  {
+   "id": "history-aggregate-100k",
+   "group": "1. History size, one hot key",
+   "title": "aggregation-heavy set (counts, sums, distinct counts; windows 1h and 24h); 100,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "aggregate",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 100000,
+    "keys": 1,
+    "decisionsPerRound": 30,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 37870,
+   "budgetMs": 300000,
+   "ingest": {
+    "events": 100000,
+    "recorded": 100000,
+    "rejected": 0,
+    "engineMs": 1633.3,
+    "eventsPerSec": 61226
+   },
+   "memory": {
+    "retainedEvents": 100000,
+    "heapBytesPerEvent": 2390,
+    "rssBytesPerEvent": 2562,
+    "heapUsedMB": 238.6,
+    "rssMB": 361.3,
+    "peakRssMB": 361.9
+   },
+   "latency": {
+    "n": 90,
+    "min": 281.842,
+    "p50": 321.32,
+    "p90": 370.444,
+    "p99": 435.892,
+    "max": 435.892,
+    "mean": 327.24,
+    "rounds": [
+     {
+      "n": 30,
+      "p50": 343.025,
+      "p99": 423.245
+     },
+     {
+      "n": 30,
+      "p50": 314.287,
+      "p99": 435.892
+     },
+     {
+      "n": 30,
+      "p50": 310.654,
+      "p99": 393.248
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 3.1
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2711,
+    "ms": {
+     "n": 3,
+     "min": 1.915,
+     "p50": 2.63,
+     "p90": 3.842,
+     "p99": 3.842,
+     "max": 3.842,
+     "mean": 2.796
+    },
+    "heapMB": 0.06
+   },
+   "verdicts": {
+    "decisions": 30,
+    "allow": 0,
+    "deny": 30,
+    "errors": 0,
+    "digest": {
+     "10": "a7bee47e",
+     "30": "c076da97"
+    }
+   }
+  },
+  {
+   "id": "history-aggregate-1M",
+   "group": "1. History size, one hot key",
+   "title": "aggregation-heavy set (counts, sums, distinct counts; windows 1h and 24h); 1,000,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "aggregate",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000000,
+    "keys": 1,
+    "decisionsPerRound": 10,
+    "rounds": 1
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 31325,
+   "budgetMs": 420000,
+   "ingest": {
+    "events": 1000000,
+    "recorded": 1000000,
+    "rejected": 0,
+    "engineMs": 17746.8,
+    "eventsPerSec": 56348
+   },
+   "memory": {
+    "retainedEvents": 1000000,
+    "heapBytesPerEvent": 2397,
+    "rssBytesPerEvent": 2460,
+    "heapUsedMB": 2296.8,
+    "rssMB": 2465.6,
+    "peakRssMB": 2465.6
+   },
+   "latency": {
+    "n": 10,
+    "min": 656.748,
+    "p50": 664.659,
+    "p90": 673.555,
+    "p99": 674.081,
+    "max": 674.081,
+    "mean": 666.314,
+    "rounds": [
+     {
+      "n": 10,
+      "p50": 664.659,
+      "p99": 674.081
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 1.5
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2711,
+    "ms": {
+     "n": 1,
+     "min": 4.42,
+     "p50": 4.42,
+     "p90": 4.42,
+     "p99": 4.42,
+     "max": 4.42,
+     "mean": 4.42
+    },
+    "heapMB": 0.06
+   },
+   "verdicts": {
+    "decisions": 10,
+    "allow": 0,
+    "deny": 10,
+    "errors": 0,
+    "digest": {
+     "10": "9409f60c"
+    }
+   }
+  },
+  {
+   "id": "history-cedar-100",
+   "group": "1. History size, one hot key",
+   "title": "plain Cedar 10-rule set, no temporal rules; 100 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "cedar",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 100,
+    "keys": 1,
+    "decisionsPerRound": 1000,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 925,
+   "budgetMs": 60000,
+   "ingest": {
+    "events": 100,
+    "recorded": 100,
+    "rejected": 0,
+    "engineMs": 2.4,
+    "eventsPerSec": 41843
+   },
+   "memory": {
+    "retainedEvents": 100,
+    "heapBytesPerEvent": 2399,
+    "rssBytesPerEvent": 0,
+    "heapUsedMB": 10.6,
+    "rssMB": 111.1,
+    "peakRssMB": 111.1
+   },
+   "latency": {
+    "n": 3000,
+    "min": 0.034,
+    "p50": 0.041,
+    "p90": 0.057,
+    "p99": 0.097,
+    "max": 0.636,
+    "mean": 0.047,
+    "rounds": [
+     {
+      "n": 1000,
+      "p50": 0.046,
+      "p99": 0.104
+     },
+     {
+      "n": 1000,
+      "p50": 0.04,
+      "p99": 0.098
+     },
+     {
+      "n": 1000,
+      "p50": 0.037,
+      "p99": 0.067
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 21435.7
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 1305,
+    "ms": {
+     "n": 300,
+     "min": 0.489,
+     "p50": 0.585,
+     "p90": 0.85,
+     "p99": 1.281,
+     "max": 2.485,
+     "mean": 0.636
+    },
+    "heapMB": 0.04
+   },
+   "verdicts": {
+    "decisions": 1000,
+    "allow": 291,
+    "deny": 709,
+    "errors": 0,
+    "digest": {
+     "10": "06337f41",
+     "100": "11d5876d",
+     "1000": "c56ac76e"
+    }
+   }
+  },
+  {
+   "id": "history-cedar-1k",
+   "group": "1. History size, one hot key",
+   "title": "plain Cedar 10-rule set, no temporal rules; 1,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "cedar",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 1,
+    "decisionsPerRound": 1000,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 1092,
+   "budgetMs": 90000,
+   "ingest": {
+    "events": 1000,
+    "recorded": 1000,
+    "rejected": 0,
+    "engineMs": 24.2,
+    "eventsPerSec": 41374
+   },
+   "memory": {
+    "retainedEvents": 1000,
+    "heapBytesPerEvent": 2424,
+    "rssBytesPerEvent": 2490,
+    "heapUsedMB": 12.7,
+    "rssMB": 113.4,
+    "peakRssMB": 113.4
+   },
+   "latency": {
+    "n": 3000,
+    "min": 0.098,
+    "p50": 0.112,
+    "p90": 0.183,
+    "p99": 1.221,
+    "max": 2.077,
+    "mean": 0.151,
+    "rounds": [
+     {
+      "n": 1000,
+      "p50": 0.116,
+      "p99": 1.231
+     },
+     {
+      "n": 1000,
+      "p50": 0.111,
+      "p99": 1.059
+     },
+     {
+      "n": 1000,
+      "p50": 0.113,
+      "p99": 1.326
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 6613.7
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 1305,
+    "ms": {
+     "n": 30,
+     "min": 0.698,
+     "p50": 0.841,
+     "p90": 1.075,
+     "p99": 2.11,
+     "max": 2.11,
+     "mean": 0.933
+    },
+    "heapMB": 0.04
+   },
+   "verdicts": {
+    "decisions": 1000,
+    "allow": 305,
+    "deny": 695,
+    "errors": 0,
+    "digest": {
+     "10": "bf0c836f",
+     "100": "9fdb4b66",
+     "1000": "1156d7e3"
+    }
+   }
+  },
+  {
+   "id": "history-cedar-10k",
+   "group": "1. History size, one hot key",
+   "title": "plain Cedar 10-rule set, no temporal rules; 10,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "cedar",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 10000,
+    "keys": 1,
+    "decisionsPerRound": 300,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 1703,
+   "budgetMs": 180000,
+   "ingest": {
+    "events": 10000,
+    "recorded": 10000,
+    "rejected": 0,
+    "engineMs": 209.7,
+    "eventsPerSec": 47682
+   },
+   "memory": {
+    "retainedEvents": 10000,
+    "heapBytesPerEvent": 2401,
+    "rssBytesPerEvent": 4614,
+    "heapUsedMB": 33.3,
+    "rssMB": 152.4,
+    "peakRssMB": 152.4
+   },
+   "latency": {
+    "n": 900,
+    "min": 0.878,
+    "p50": 1.015,
+    "p90": 1.374,
+    "p99": 1.72,
+    "max": 2.847,
+    "mean": 1.095,
+    "rounds": [
+     {
+      "n": 300,
+      "p50": 1.152,
+      "p99": 1.825
+     },
+     {
+      "n": 300,
+      "p50": 0.961,
+      "p99": 1.647
+     },
+     {
+      "n": 300,
+      "p50": 0.954,
+      "p99": 1.469
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 913.1
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 1305,
+    "ms": {
+     "n": 3,
+     "min": 0.892,
+     "p50": 1.883,
+     "p90": 2.505,
+     "p99": 2.505,
+     "max": 2.505,
+     "mean": 1.76
+    },
+    "heapMB": 0.04
+   },
+   "verdicts": {
+    "decisions": 300,
+    "allow": 90,
+    "deny": 210,
+    "errors": 0,
+    "digest": {
+     "10": "79f4e254",
+     "100": "836bef3a",
+     "300": "79f917be"
+    }
+   }
+  },
+  {
+   "id": "history-cedar-100k",
+   "group": "1. History size, one hot key",
+   "title": "plain Cedar 10-rule set, no temporal rules; 100,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "cedar",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 100000,
+    "keys": 1,
+    "decisionsPerRound": 30,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 8495,
+   "budgetMs": 300000,
+   "ingest": {
+    "events": 100000,
+    "recorded": 100000,
+    "rejected": 0,
+    "engineMs": 1605.4,
+    "eventsPerSec": 62289
+   },
+   "memory": {
+    "retainedEvents": 100000,
+    "heapBytesPerEvent": 2390,
+    "rssBytesPerEvent": 2660,
+    "heapUsedMB": 238.3,
+    "rssMB": 362.1,
+    "peakRssMB": 362.5
+   },
+   "latency": {
+    "n": 90,
+    "min": 23.596,
+    "p50": 26.088,
+    "p90": 31.057,
+    "p99": 35.242,
+    "max": 35.242,
+    "mean": 27.141,
+    "rounds": [
+     {
+      "n": 30,
+      "p50": 26.015,
+      "p99": 29.96
+     },
+     {
+      "n": 30,
+      "p50": 30.311,
+      "p99": 35.242
+     },
+     {
+      "n": 30,
+      "p50": 24.597,
+      "p99": 26.561
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 36.8
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 1305,
+    "ms": {
+     "n": 3,
+     "min": 0.996,
+     "p50": 2.05,
+     "p90": 2.372,
+     "p99": 2.372,
+     "max": 2.372,
+     "mean": 1.806
+    },
+    "heapMB": 0.04
+   },
+   "verdicts": {
+    "decisions": 30,
+    "allow": 10,
+    "deny": 20,
+    "errors": 0,
+    "digest": {
+     "10": "8287b7bb",
+     "30": "865c82c5"
+    }
+   }
+  },
+  {
+   "id": "history-cedar-1M",
+   "group": "1. History size, one hot key",
+   "title": "plain Cedar 10-rule set, no temporal rules; 1,000,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "cedar",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000000,
+    "keys": 1,
+    "decisionsPerRound": 10,
+    "rounds": 1
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 23814,
+   "budgetMs": 420000,
+   "ingest": {
+    "events": 1000000,
+    "recorded": 1000000,
+    "rejected": 0,
+    "engineMs": 18238.5,
+    "eventsPerSec": 54829
+   },
+   "memory": {
+    "retainedEvents": 1000000,
+    "heapBytesPerEvent": 2397,
+    "rssBytesPerEvent": 2472,
+    "heapUsedMB": 2296.5,
+    "rssMB": 2466.4,
+    "peakRssMB": 2472.7
+   },
+   "latency": {
+    "n": 10,
+    "min": 243.864,
+    "p50": 248.036,
+    "p90": 261.036,
+    "p99": 284.298,
+    "max": 284.298,
+    "mean": 252.476,
+    "rounds": [
+     {
+      "n": 10,
+      "p50": 248.036,
+      "p99": 284.298
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 4
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 1305,
+    "ms": {
+     "n": 1,
+     "min": 1.748,
+     "p50": 1.748,
+     "p90": 1.748,
+     "p99": 1.748,
+     "max": 1.748,
+     "mean": 1.748
+    },
+    "heapMB": 0.04
+   },
+   "verdicts": {
+    "decisions": 10,
+    "allow": 3,
+    "deny": 7,
+    "errors": 0,
+    "digest": {
+     "10": "5a354cae"
+    }
+   }
+  },
+  {
+   "id": "history-mixed-100k-unbudgeted",
+   "group": "1. History size, one hot key",
+   "title": "typical 10-rule set (windows 1m, 1h, 1h, 24h, 8h); 100,000 events; step budget lifted",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "raised",
+    "eventsPerKey": 100000,
+    "keys": 1,
+    "decisionsPerRound": 20,
+    "rounds": 1
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 6640,
+   "budgetMs": 240000,
+   "ingest": {
+    "events": 100000,
+    "recorded": 100000,
+    "rejected": 0,
+    "engineMs": 1945.9,
+    "eventsPerSec": 51390
+   },
+   "memory": {
+    "retainedEvents": 100000,
+    "heapBytesPerEvent": 2390,
+    "rssBytesPerEvent": 2585,
+    "heapUsedMB": 238.6,
+    "rssMB": 363.3,
+    "peakRssMB": 363.8
+   },
+   "latency": {
+    "n": 20,
+    "min": 156.533,
+    "p50": 168.227,
+    "p90": 193.035,
+    "p99": 329.471,
+    "max": 329.471,
+    "mean": 184.039,
+    "rounds": [
+     {
+      "n": 20,
+      "p50": 168.227,
+      "p99": 329.471
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 5.4
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 1,
+     "min": 3.231,
+     "p50": 3.231,
+     "p90": 3.231,
+     "p99": 3.231,
+     "max": 3.231,
+     "mean": 3.231
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 20,
+    "allow": 0,
+    "deny": 20,
+    "errors": 0,
+    "digest": {
+     "10": "e04efcc6",
+     "20": "f4ea2ece"
+    }
+   }
+  },
+  {
+   "id": "history-mixed-1M-unbudgeted",
+   "group": "1. History size, one hot key",
+   "title": "typical 10-rule set (windows 1m, 1h, 1h, 24h, 8h); 1,000,000 events; step budget lifted",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "raised",
+    "eventsPerKey": 1000000,
+    "keys": 1,
+    "decisionsPerRound": 5,
+    "rounds": 1
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 29035,
+   "budgetMs": 600000,
+   "ingest": {
+    "events": 1000000,
+    "recorded": 1000000,
+    "rejected": 0,
+    "engineMs": 22636.6,
+    "eventsPerSec": 44176
+   },
+   "memory": {
+    "retainedEvents": 1000000,
+    "heapBytesPerEvent": 2397,
+    "rssBytesPerEvent": 2461,
+    "heapUsedMB": 2296.8,
+    "rssMB": 2466.8,
+    "peakRssMB": 2466.8
+   },
+   "latency": {
+    "n": 5,
+    "min": 451.307,
+    "p50": 455.622,
+    "p90": 462.867,
+    "p99": 462.867,
+    "max": 462.867,
+    "mean": 456.408,
+    "rounds": [
+     {
+      "n": 5,
+      "p50": 455.622,
+      "p99": 462.867
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 2.2
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 1,
+     "min": 2.922,
+     "p50": 2.922,
+     "p90": 2.922,
+     "p99": 2.922,
+     "max": 2.922,
+     "mean": 2.922
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 5,
+    "allow": 0,
+    "deny": 5,
+    "errors": 0,
+    "digest": {
+     "5": "1cc07f50"
+    }
+   }
+  },
+  {
+   "id": "history-long-100k-unbudgeted",
+   "group": "1. History size, one hot key",
+   "title": "typical set, every window covers the whole history; 100,000 events; step budget lifted",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "long",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "raised",
+    "eventsPerKey": 100000,
+    "keys": 1,
+    "decisionsPerRound": 20,
+    "rounds": 1
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 10836,
+   "budgetMs": 240000,
+   "ingest": {
+    "events": 100000,
+    "recorded": 100000,
+    "rejected": 0,
+    "engineMs": 1658.4,
+    "eventsPerSec": 60299
+   },
+   "memory": {
+    "retainedEvents": 100000,
+    "heapBytesPerEvent": 2390,
+    "rssBytesPerEvent": 2582,
+    "heapUsedMB": 238.6,
+    "rssMB": 362.3,
+    "peakRssMB": 362.9
+   },
+   "latency": {
+    "n": 20,
+    "min": 321.022,
+    "p50": 359.716,
+    "p90": 452.267,
+    "p99": 545.233,
+    "max": 545.233,
+    "mean": 390.321,
+    "rounds": [
+     {
+      "n": 20,
+      "p50": 359.716,
+      "p99": 545.233
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 2.6
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2022,
+    "ms": {
+     "n": 1,
+     "min": 2.726,
+     "p50": 2.726,
+     "p90": 2.726,
+     "p99": 2.726,
+     "max": 2.726,
+     "mean": 2.726
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 20,
+    "allow": 8,
+    "deny": 12,
+    "errors": 0,
+    "digest": {
+     "10": "3647794c",
+     "20": "904dd59f"
+    }
+   }
+  },
+  {
+   "id": "history-long-1M-unbudgeted",
+   "group": "1. History size, one hot key",
+   "title": "typical set, every window covers the whole history; 1,000,000 events; step budget lifted",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "long",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "raised",
+    "eventsPerKey": 1000000,
+    "keys": 1,
+    "decisionsPerRound": 5,
+    "rounds": 1
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 63696,
+   "budgetMs": 600000,
+   "ingest": {
+    "events": 1000000,
+    "recorded": 1000000,
+    "rejected": 0,
+    "engineMs": 20536.3,
+    "eventsPerSec": 48694
+   },
+   "memory": {
+    "retainedEvents": 1000000,
+    "heapBytesPerEvent": 2397,
+    "rssBytesPerEvent": 2463,
+    "heapUsedMB": 2296.8,
+    "rssMB": 2465.3,
+    "peakRssMB": 2465.3
+   },
+   "latency": {
+    "n": 5,
+    "min": 4727.186,
+    "p50": 6334.91,
+    "p90": 6734.301,
+    "p99": 6734.301,
+    "max": 6734.301,
+    "mean": 5877.304,
+    "rounds": [
+     {
+      "n": 5,
+      "p50": 6334.91,
+      "p99": 6734.301
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 0.2
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2022,
+    "ms": {
+     "n": 1,
+     "min": 2.911,
+     "p50": 2.911,
+     "p90": 2.911,
+     "p99": 2.911,
+     "max": 2.911,
+     "mean": 2.911
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 5,
+    "allow": 1,
+    "deny": 4,
+    "errors": 0,
+    "digest": {
+     "5": "60fd6029"
+    }
+   }
+  },
+  {
+   "id": "history-aggregate-100k-unbudgeted",
+   "group": "1. History size, one hot key",
+   "title": "aggregation-heavy set (counts, sums, distinct counts; windows 1h and 24h); 100,000 events; step budget lifted",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "aggregate",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "raised",
+    "eventsPerKey": 100000,
+    "keys": 1,
+    "decisionsPerRound": 20,
+    "rounds": 1
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 10512,
+   "budgetMs": 240000,
+   "ingest": {
+    "events": 100000,
+    "recorded": 100000,
+    "rejected": 0,
+    "engineMs": 1905,
+    "eventsPerSec": 52495
+   },
+   "memory": {
+    "retainedEvents": 100000,
+    "heapBytesPerEvent": 2390,
+    "rssBytesPerEvent": 2568,
+    "heapUsedMB": 238.6,
+    "rssMB": 364,
+    "peakRssMB": 364.5
+   },
+   "latency": {
+    "n": 20,
+    "min": 310.999,
+    "p50": 327.649,
+    "p90": 372.181,
+    "p99": 379.407,
+    "max": 379.407,
+    "mean": 336.071,
+    "rounds": [
+     {
+      "n": 20,
+      "p50": 327.649,
+      "p99": 379.407
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 3
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2711,
+    "ms": {
+     "n": 1,
+     "min": 4.903,
+     "p50": 4.903,
+     "p90": 4.903,
+     "p99": 4.903,
+     "max": 4.903,
+     "mean": 4.903
+    },
+    "heapMB": 0.06
+   },
+   "verdicts": {
+    "decisions": 20,
+    "allow": 0,
+    "deny": 20,
+    "errors": 0,
+    "digest": {
+     "10": "a7bee47e",
+     "20": "e42339e6"
+    }
+   }
+  },
+  {
+   "id": "history-aggregate-1M-unbudgeted",
+   "group": "1. History size, one hot key",
+   "title": "aggregation-heavy set (counts, sums, distinct counts; windows 1h and 24h); 1,000,000 events; step budget lifted",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "aggregate",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "raised",
+    "eventsPerKey": 1000000,
+    "keys": 1,
+    "decisionsPerRound": 5,
+    "rounds": 1
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 30393,
+   "budgetMs": 600000,
+   "ingest": {
+    "events": 1000000,
+    "recorded": 1000000,
+    "rejected": 0,
+    "engineMs": 19675.7,
+    "eventsPerSec": 50824
+   },
+   "memory": {
+    "retainedEvents": 1000000,
+    "heapBytesPerEvent": 2397,
+    "rssBytesPerEvent": 2460,
+    "heapUsedMB": 2296.8,
+    "rssMB": 2462.6,
+    "peakRssMB": 2462.6
+   },
+   "latency": {
+    "n": 5,
+    "min": 779.682,
+    "p50": 790.293,
+    "p90": 860.135,
+    "p99": 860.135,
+    "max": 860.135,
+    "mean": 809.377,
+    "rounds": [
+     {
+      "n": 5,
+      "p50": 790.293,
+      "p99": 860.135
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 1.2
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2711,
+    "ms": {
+     "n": 1,
+     "min": 3.508,
+     "p50": 3.508,
+     "p90": 3.508,
+     "p99": 3.508,
+     "max": 3.508,
+     "mean": 3.508
+    },
+    "heapMB": 0.06
+   },
+   "verdicts": {
+    "decisions": 5,
+    "allow": 0,
+    "deny": 5,
+    "errors": 0,
+    "digest": {
+     "5": "d08e0d95"
+    }
+   }
+  },
+  {
+   "id": "rules-wide-10",
+   "group": "2. Policy set size",
+   "title": "10 rules, ten per action (a request is in scope of ten); 1,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 1,
+    "decisionsPerRound": 500,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 5019,
+   "budgetMs": 60000,
+   "ingest": {
+    "events": 1000,
+    "recorded": 1000,
+    "rejected": 0,
+    "engineMs": 27.9,
+    "eventsPerSec": 35833
+   },
+   "memory": {
+    "retainedEvents": 1000,
+    "heapBytesPerEvent": 2446,
+    "rssBytesPerEvent": 131,
+    "heapUsedMB": 13,
+    "rssMB": 117.1,
+    "peakRssMB": 117.1
+   },
+   "latency": {
+    "n": 1500,
+    "min": 1.799,
+    "p50": 2.586,
+    "p90": 3.64,
+    "p99": 4.536,
+    "max": 7.288,
+    "mean": 2.741,
+    "rounds": [
+     {
+      "n": 500,
+      "p50": 2.757,
+      "p99": 5.06
+     },
+     {
+      "n": 500,
+      "p50": 2.419,
+      "p99": 4.015
+     },
+     {
+      "n": 500,
+      "p50": 2.64,
+      "p99": 4.312
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 364.8
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 15,
+     "min": 1.163,
+     "p50": 1.648,
+     "p90": 1.946,
+     "p99": 3.36,
+     "max": 3.36,
+     "mean": 1.675
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 500,
+    "allow": 155,
+    "deny": 345,
+    "errors": 0,
+    "digest": {
+     "10": "3a23f195",
+     "100": "32707130",
+     "500": "16b60a21"
+    }
+   }
+  },
+  {
+   "id": "rules-wide-100",
+   "group": "2. Policy set size",
+   "title": "100 rules, ten per action (a request is in scope of ten); 1,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 100,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 1,
+    "decisionsPerRound": 500,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 2603,
+   "budgetMs": 60000,
+   "ingest": {
+    "events": 1000,
+    "recorded": 1000,
+    "rejected": 0,
+    "engineMs": 32.6,
+    "eventsPerSec": 30649
+   },
+   "memory": {
+    "retainedEvents": 1000,
+    "heapBytesPerEvent": 2456,
+    "rssBytesPerEvent": 1573,
+    "heapUsedMB": 13.3,
+    "rssMB": 121,
+    "peakRssMB": 121
+   },
+   "latency": {
+    "n": 1500,
+    "min": 0.789,
+    "p50": 1.107,
+    "p90": 1.618,
+    "p99": 2.868,
+    "max": 5.673,
+    "mean": 1.223,
+    "rounds": [
+     {
+      "n": 500,
+      "p50": 1.192,
+      "p99": 3.276
+     },
+     {
+      "n": 500,
+      "p50": 1.132,
+      "p99": 2.507
+     },
+     {
+      "n": 500,
+      "p50": 0.993,
+      "p99": 2.252
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 817.6
+   },
+   "load": {
+    "rules": 100,
+    "policyBytes": 20204,
+    "ms": {
+     "n": 15,
+     "min": 5.692,
+     "p50": 7.338,
+     "p90": 9.02,
+     "p99": 9.221,
+     "max": 9.221,
+     "mean": 7.294
+    },
+    "heapMB": 0.19
+   },
+   "verdicts": {
+    "decisions": 500,
+    "allow": 155,
+    "deny": 345,
+    "errors": 0,
+    "digest": {
+     "10": "eb9dab42",
+     "100": "9c5c4fef",
+     "500": "09895991"
+    }
+   }
+  },
+  {
+   "id": "rules-wide-1k",
+   "group": "2. Policy set size",
+   "title": "1,000 rules, ten per action (a request is in scope of ten); 1,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 1000,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 1,
+    "decisionsPerRound": 500,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 3839,
+   "budgetMs": 120000,
+   "ingest": {
+    "events": 1000,
+    "recorded": 1000,
+    "rejected": 0,
+    "engineMs": 22.5,
+    "eventsPerSec": 44416
+   },
+   "memory": {
+    "retainedEvents": 1000,
+    "heapBytesPerEvent": 2384,
+    "rssBytesPerEvent": 0,
+    "heapUsedMB": 15.3,
+    "rssMB": 142,
+    "peakRssMB": 142.4
+   },
+   "latency": {
+    "n": 1500,
+    "min": 0.904,
+    "p50": 1.122,
+    "p90": 1.68,
+    "p99": 2.688,
+    "max": 3.923,
+    "mean": 1.25,
+    "rounds": [
+     {
+      "n": 500,
+      "p50": 1.118,
+      "p99": 2.757
+     },
+     {
+      "n": 500,
+      "p50": 1.142,
+      "p99": 2.38
+     },
+     {
+      "n": 500,
+      "p50": 1.111,
+      "p99": 2.09
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 800.2
+   },
+   "load": {
+    "rules": 1000,
+    "policyBytes": 204258,
+    "ms": {
+     "n": 15,
+     "min": 68.955,
+     "p50": 78.582,
+     "p90": 97.822,
+     "p99": 102.711,
+     "max": 102.711,
+     "mean": 80.847
+    },
+    "heapMB": 2
+   },
+   "verdicts": {
+    "decisions": 500,
+    "allow": 155,
+    "deny": 345,
+    "errors": 0,
+    "digest": {
+     "10": "eb9dab42",
+     "100": "9c5c4fef",
+     "500": "09895991"
+    }
+   }
+  },
+  {
+   "id": "rules-wide-10k",
+   "group": "2. Policy set size",
+   "title": "10,000 rules, ten per action (a request is in scope of ten); 1,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10000,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 1,
+    "decisionsPerRound": 300,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 33616,
+   "budgetMs": 300000,
+   "ingest": {
+    "events": 1000,
+    "recorded": 1000,
+    "rejected": 0,
+    "engineMs": 27.5,
+    "eventsPerSec": 36386
+   },
+   "memory": {
+    "retainedEvents": 1000,
+    "heapBytesPerEvent": 2416,
+    "rssBytesPerEvent": 131,
+    "heapUsedMB": 33.2,
+    "rssMB": 195.8,
+    "peakRssMB": 208.4
+   },
+   "latency": {
+    "n": 900,
+    "min": 3.575,
+    "p50": 4.805,
+    "p90": 6.533,
+    "p99": 7.779,
+    "max": 10.778,
+    "mean": 5.024,
+    "rounds": [
+     {
+      "n": 300,
+      "p50": 6.042,
+      "p99": 8.356
+     },
+     {
+      "n": 300,
+      "p50": 4.567,
+      "p99": 7.49
+     },
+     {
+      "n": 300,
+      "p50": 4.497,
+      "p99": 6.367
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 199
+   },
+   "load": {
+    "rules": 10000,
+    "policyBytes": 2065650,
+    "ms": {
+     "n": 9,
+     "min": 2660.661,
+     "p50": 2773.678,
+     "p90": 3084.139,
+     "p99": 3084.139,
+     "max": 3084.139,
+     "mean": 2830.254
+    },
+    "heapMB": 18.01
+   },
+   "verdicts": {
+    "decisions": 300,
+    "allow": 92,
+    "deny": 208,
+    "errors": 0,
+    "digest": {
+     "10": "eb9dab42",
+     "100": "9c5c4fef",
+     "300": "3f7037a4"
+    }
+   }
+  },
+  {
+   "id": "rules-dense-100",
+   "group": "2. Policy set size",
+   "title": "100 rules, all on one action (a request evaluates every one); 1,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 100,
+    "shape": "dense",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 1,
+    "decisionsPerRound": 200,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 16096,
+   "budgetMs": 120000,
+   "ingest": {
+    "events": 1000,
+    "recorded": 1000,
+    "rejected": 0,
+    "engineMs": 23.9,
+    "eventsPerSec": 41806
+   },
+   "memory": {
+    "retainedEvents": 1000,
+    "heapBytesPerEvent": 2455,
+    "rssBytesPerEvent": 131,
+    "heapUsedMB": 13.3,
+    "rssMB": 138.1,
+    "peakRssMB": 138.1
+   },
+   "latency": {
+    "n": 600,
+    "min": 17.099,
+    "p50": 18.902,
+    "p90": 33.588,
+    "p99": 45.857,
+    "max": 54.884,
+    "mean": 22.663,
+    "rounds": [
+     {
+      "n": 200,
+      "p50": 18.514,
+      "p99": 24.282
+     },
+     {
+      "n": 200,
+      "p50": 18.532,
+      "p99": 30.913
+     },
+     {
+      "n": 200,
+      "p50": 28.812,
+      "p99": 50.459
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 44.1
+   },
+   "load": {
+    "rules": 100,
+    "policyBytes": 20210,
+    "ms": {
+     "n": 6,
+     "min": 5.69,
+     "p50": 7.519,
+     "p90": 8.879,
+     "p99": 8.879,
+     "max": 8.879,
+     "mean": 7.367
+    },
+    "heapMB": 0.19
+   },
+   "verdicts": {
+    "decisions": 200,
+    "allow": 106,
+    "deny": 94,
+    "errors": 0,
+    "digest": {
+     "10": "adb884f7",
+     "100": "b4727cc0",
+     "200": "c8fed495"
+    }
+   }
+  },
+  {
+   "id": "rules-dense-1k",
+   "group": "2. Policy set size",
+   "title": "1,000 rules, all on one action (a request evaluates every one); 1,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 1000,
+    "shape": "dense",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 1,
+    "decisionsPerRound": 50,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 47713,
+   "budgetMs": 240000,
+   "ingest": {
+    "events": 1000,
+    "recorded": 1000,
+    "rejected": 0,
+    "engineMs": 28.6,
+    "eventsPerSec": 34955
+   },
+   "memory": {
+    "retainedEvents": 1000,
+    "heapBytesPerEvent": 2422,
+    "rssBytesPerEvent": 0,
+    "heapUsedMB": 15.1,
+    "rssMB": 138.2,
+    "peakRssMB": 138.9
+   },
+   "latency": {
+    "n": 150,
+    "min": 193.792,
+    "p50": 285.247,
+    "p90": 358.019,
+    "p99": 480.002,
+    "max": 491.305,
+    "mean": 289.856,
+    "rounds": [
+     {
+      "n": 50,
+      "p50": 293.983,
+      "p99": 491.305
+     },
+     {
+      "n": 50,
+      "p50": 302.454,
+      "p99": 389.599
+     },
+     {
+      "n": 50,
+      "p50": 246.619,
+      "p99": 342.294
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 3.4
+   },
+   "load": {
+    "rules": 1000,
+    "policyBytes": 203132,
+    "ms": {
+     "n": 3,
+     "min": 60.381,
+     "p50": 110.137,
+     "p90": 115.042,
+     "p99": 115.042,
+     "max": 115.042,
+     "mean": 95.187
+    },
+    "heapMB": 1.82
+   },
+   "verdicts": {
+    "decisions": 50,
+    "allow": 30,
+    "deny": 20,
+    "errors": 0,
+    "digest": {
+     "10": "1e32e0c7",
+     "50": "ceb9cc0b"
+    }
+   }
+  },
+  {
+   "id": "rules-dense-10k",
+   "group": "2. Policy set size",
+   "title": "10,000 rules, all on one action (a request evaluates every one); 1,000 events",
+   "kind": "latency",
+   "params": {
+    "rules": 10000,
+    "shape": "dense",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 1,
+    "decisionsPerRound": 10,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [
+    "10 of 10 decisions were denied with an error: \"policy 7224: temporal evaluation budget exceeded\""
+   ],
+   "wallMs": 90167,
+   "budgetMs": 420000,
+   "ingest": {
+    "events": 1000,
+    "recorded": 1000,
+    "rejected": 0,
+    "engineMs": 30,
+    "eventsPerSec": 33308
+   },
+   "memory": {
+    "retainedEvents": 1000,
+    "heapBytesPerEvent": 2415,
+    "rssBytesPerEvent": 0,
+    "heapUsedMB": 32.2,
+    "rssMB": 200.3,
+    "peakRssMB": 212
+   },
+   "latency": {
+    "n": 30,
+    "min": 1838.723,
+    "p50": 2409.632,
+    "p90": 2893.904,
+    "p99": 3555.472,
+    "max": 3555.472,
+    "mean": 2427.032,
+    "rounds": [
+     {
+      "n": 10,
+      "p50": 2445.023,
+      "p99": 3021.749
+     },
+     {
+      "n": 10,
+      "p50": 2225.198,
+      "p99": 3310.54
+     },
+     {
+      "n": 10,
+      "p50": 2378.361,
+      "p99": 3555.472
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 0.4
+   },
+   "load": {
+    "rules": 10000,
+    "policyBytes": 2041446,
+    "ms": {
+     "n": 3,
+     "min": 584.54,
+     "p50": 637.456,
+     "p90": 660.778,
+     "p99": 660.778,
+     "max": 660.778,
+     "mean": 627.591
+    },
+    "heapMB": 16.84
+   },
+   "verdicts": {
+    "decisions": 10,
+    "allow": 0,
+    "deny": 10,
+    "errors": 10,
+    "digest": {
+     "10": "c6586575"
+    },
+    "firstError": "policy 7224: temporal evaluation budget exceeded"
+   }
+  },
+  {
+   "id": "keys-100x1k",
+   "group": "3. Many keys in one engine",
+   "title": "100 keys x 1,000 events interleaved; typical set",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 100,
+    "decisionsPerRound": 200,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 27791,
+   "budgetMs": 240000,
+   "ingest": {
+    "events": 100000,
+    "recorded": 100000,
+    "rejected": 0,
+    "engineMs": 3207,
+    "eventsPerSec": 31182
+   },
+   "memory": {
+    "retainedEvents": 100000,
+    "heapBytesPerEvent": 2389,
+    "rssBytesPerEvent": 2563,
+    "heapUsedMB": 238.6,
+    "rssMB": 360,
+    "peakRssMB": 360.5
+   },
+   "latency": {
+    "n": 600,
+    "min": 22.863,
+    "p50": 29.64,
+    "p90": 39.829,
+    "p99": 45.842,
+    "max": 51.962,
+    "mean": 31.071,
+    "rounds": [
+     {
+      "n": 200,
+      "p50": 32.564,
+      "p99": 46.146
+     },
+     {
+      "n": 200,
+      "p50": 29.347,
+      "p99": 47.297
+     },
+     {
+      "n": 200,
+      "p50": 27.835,
+      "p99": 42.527
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 32.2
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 3,
+     "min": 1.684,
+     "p50": 2.107,
+     "p90": 10.295,
+     "p99": 10.295,
+     "max": 10.295,
+     "mean": 4.695
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 200,
+    "allow": 29,
+    "deny": 171,
+    "errors": 0,
+    "digest": {
+     "10": "f98ef537",
+     "100": "46261cef",
+     "200": "065c5cf6"
+    }
+   }
+  },
+  {
+   "id": "keys-1kx100",
+   "group": "3. Many keys in one engine",
+   "title": "1,000 keys x 100 events interleaved; typical set",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 100,
+    "keys": 1000,
+    "decisionsPerRound": 200,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 27579,
+   "budgetMs": 240000,
+   "ingest": {
+    "events": 100000,
+    "recorded": 100000,
+    "rejected": 0,
+    "engineMs": 2442.8,
+    "eventsPerSec": 40937
+   },
+   "memory": {
+    "retainedEvents": 100000,
+    "heapBytesPerEvent": 2389,
+    "rssBytesPerEvent": 2553,
+    "heapUsedMB": 238.6,
+    "rssMB": 360.2,
+    "peakRssMB": 360.6
+   },
+   "latency": {
+    "n": 600,
+    "min": 27.51,
+    "p50": 32.373,
+    "p90": 37.993,
+    "p99": 41.478,
+    "max": 46.439,
+    "mean": 33.041,
+    "rounds": [
+     {
+      "n": 200,
+      "p50": 31.516,
+      "p99": 40.393
+     },
+     {
+      "n": 200,
+      "p50": 32.482,
+      "p99": 40.192
+     },
+     {
+      "n": 200,
+      "p50": 33.269,
+      "p99": 44.146
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 30.3
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 3,
+     "min": 1.318,
+     "p50": 2.657,
+     "p90": 3.072,
+     "p99": 3.072,
+     "max": 3.072,
+     "mean": 2.349
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 200,
+    "allow": 15,
+    "deny": 185,
+    "errors": 0,
+    "digest": {
+     "10": "6e0b7bbd",
+     "100": "0da4b41b",
+     "200": "cfb1310a"
+    }
+   }
+  },
+  {
+   "id": "keys-10kx10",
+   "group": "3. Many keys in one engine",
+   "title": "10,000 keys x 10 events interleaved; typical set",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 10,
+    "keys": 10000,
+    "decisionsPerRound": 200,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 24230,
+   "budgetMs": 240000,
+   "ingest": {
+    "events": 100000,
+    "recorded": 100000,
+    "rejected": 0,
+    "engineMs": 2288.4,
+    "eventsPerSec": 43699
+   },
+   "memory": {
+    "retainedEvents": 100000,
+    "heapBytesPerEvent": 2390,
+    "rssBytesPerEvent": 2565,
+    "heapUsedMB": 238.7,
+    "rssMB": 361.4,
+    "peakRssMB": 361.8
+   },
+   "latency": {
+    "n": 600,
+    "min": 18.145,
+    "p50": 25.276,
+    "p90": 33.934,
+    "p99": 43.785,
+    "max": 45.583,
+    "mean": 26.378,
+    "rounds": [
+     {
+      "n": 200,
+      "p50": 26.373,
+      "p99": 44.511
+     },
+     {
+      "n": 200,
+      "p50": 24.671,
+      "p99": 31.456
+     },
+     {
+      "n": 200,
+      "p50": 25.013,
+      "p99": 33.935
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 37.9
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 3,
+     "min": 1.75,
+     "p50": 2.404,
+     "p90": 4.043,
+     "p99": 4.043,
+     "max": 4.043,
+     "mean": 2.732
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 200,
+    "allow": 2,
+    "deny": 198,
+    "errors": 0,
+    "digest": {
+     "10": "4522b690",
+     "100": "00dcb378",
+     "200": "32a32eda"
+    }
+   }
+  },
+  {
+   "id": "keys-1kx300",
+   "group": "3. Many keys in one engine",
+   "title": "1,000 keys x 300 events interleaved; typical set",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 300,
+    "keys": 1000,
+    "decisionsPerRound": 50,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 46316,
+   "budgetMs": 420000,
+   "ingest": {
+    "events": 300000,
+    "recorded": 300000,
+    "rejected": 0,
+    "engineMs": 7303.7,
+    "eventsPerSec": 41075
+   },
+   "memory": {
+    "retainedEvents": 300000,
+    "heapBytesPerEvent": 2390,
+    "rssBytesPerEvent": 2475,
+    "heapUsedMB": 694.5,
+    "rssMB": 821.9,
+    "peakRssMB": 823.8
+   },
+   "latency": {
+    "n": 150,
+    "min": 73.309,
+    "p50": 117.467,
+    "p90": 144.433,
+    "p99": 233.505,
+    "max": 237.188,
+    "mean": 118.408,
+    "rounds": [
+     {
+      "n": 50,
+      "p50": 95.893,
+      "p99": 237.188
+     },
+     {
+      "n": 50,
+      "p50": 118.023,
+      "p99": 175.039
+     },
+     {
+      "n": 50,
+      "p50": 127.065,
+      "p99": 170.878
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 8.4
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 3,
+     "min": 3.327,
+     "p50": 3.521,
+     "p90": 4.839,
+     "p99": 4.839,
+     "max": 4.839,
+     "mean": 3.896
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 50,
+    "allow": 14,
+    "deny": 36,
+    "errors": 0,
+    "digest": {
+     "10": "527d6e15",
+     "50": "907cccac"
+    }
+   }
+  },
+  {
+   "id": "keys-10kx100",
+   "group": "3. Many keys in one engine",
+   "title": "10,000 keys x 100 events interleaved; typical set",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 100,
+    "keys": 10000,
+    "decisionsPerRound": 10,
+    "rounds": 1
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 37966,
+   "budgetMs": 420000,
+   "ingest": {
+    "events": 1000000,
+    "recorded": 1000000,
+    "rejected": 0,
+    "engineMs": 27607.5,
+    "eventsPerSec": 36222
+   },
+   "memory": {
+    "retainedEvents": 1000000,
+    "heapBytesPerEvent": 2390,
+    "rssBytesPerEvent": 2447,
+    "heapUsedMB": 2289.7,
+    "rssMB": 2452.7,
+    "peakRssMB": 2466.9
+   },
+   "latency": {
+    "n": 10,
+    "min": 370.412,
+    "p50": 417.27,
+    "p90": 481.605,
+    "p99": 484.465,
+    "max": 484.465,
+    "mean": 428.394,
+    "rounds": [
+     {
+      "n": 10,
+      "p50": 417.27,
+      "p99": 484.465
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 2.3
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 1,
+     "min": 3.615,
+     "p50": 3.615,
+     "p90": 3.615,
+     "p99": 3.615,
+     "max": 3.615,
+     "mean": 3.615
+    },
+    "heapMB": 0.07
+   },
+   "verdicts": {
+    "decisions": 10,
+    "allow": 3,
+    "deny": 7,
+    "errors": 0,
+    "digest": {
+     "10": "1112f8c6"
+    }
+   }
+  },
+  {
+   "id": "keys-100x1k-unpinned",
+   "group": "3. Many keys in one engine",
+   "title": "100 keys x 1,000 events interleaved, no partition pin (one shared history); typical set",
+   "kind": "latency",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "none",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "eventsPerKey": 1000,
+    "keys": 100,
+    "decisionsPerRound": 50,
+    "rounds": 3
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 55373,
+   "budgetMs": 300000,
+   "ingest": {
+    "events": 100000,
+    "recorded": 100000,
+    "rejected": 0,
+    "engineMs": 2285.5,
+    "eventsPerSec": 43754
+   },
+   "memory": {
+    "retainedEvents": 100000,
+    "heapBytesPerEvent": 2340,
+    "rssBytesPerEvent": 2587,
+    "heapUsedMB": 233.8,
+    "rssMB": 357.7,
+    "peakRssMB": 358.3
+   },
+   "latency": {
+    "n": 150,
+    "min": 242.311,
+    "p50": 298.944,
+    "p90": 335.052,
+    "p99": 365.37,
+    "max": 375.921,
+    "mean": 298.78,
+    "rounds": [
+     {
+      "n": 50,
+      "p50": 296.872,
+      "p99": 363.068
+     },
+     {
+      "n": 50,
+      "p50": 298.579,
+      "p99": 355.487
+     },
+     {
+      "n": 50,
+      "p50": 299.233,
+      "p99": 375.921
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 3.3
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2012,
+    "ms": {
+     "n": 3,
+     "min": 1.769,
+     "p50": 4.047,
+     "p90": 6.442,
+     "p99": 6.442,
+     "max": 6.442,
+     "mean": 4.086
+    },
+    "heapMB": 0.06
+   },
+   "verdicts": {
+    "decisions": 50,
+    "allow": 16,
+    "deny": 34,
+    "errors": 0,
+    "digest": {
+     "10": "f98ef537",
+     "50": "b14fbb1f"
+    }
+   }
+  },
+  {
+   "id": "workers-1",
+   "group": "4. One engine per worker thread",
+   "title": "1 worker thread(s), each with its own engine holding 10 keys x 1,000 events; typical set",
+   "kind": "workers",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "workers": 1,
+    "eventsPerKey": 1000,
+    "keysPerWorker": 10,
+    "decisionsPerWorker": 1500
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 13872,
+   "budgetMs": 180000,
+   "latency": {
+    "n": 1500,
+    "min": 5.147,
+    "p50": 8.433,
+    "p90": 10.634,
+    "p99": 13.694,
+    "max": 20.387,
+    "mean": 8.571,
+    "rounds": [
+     {
+      "n": 1500,
+      "p50": 8.433,
+      "p99": 13.694
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 116.1
+   },
+   "metrics": {
+    "wallMs": 12915.9,
+    "sumOfWorkerRates": 116.1
+   },
+   "verdicts": {
+    "decisions": 1500,
+    "allow": 170,
+    "deny": 1330,
+    "errors": 0,
+    "digest": {}
+   },
+   "memory": {
+    "retainedEvents": 10000,
+    "heapBytesPerEvent": 0,
+    "rssBytesPerEvent": 8915,
+    "heapUsedMB": 0,
+    "rssMB": 184.9,
+    "peakRssMB": 185
+   }
+  },
+  {
+   "id": "workers-2",
+   "group": "4. One engine per worker thread",
+   "title": "2 worker thread(s), each with its own engine holding 10 keys x 1,000 events; typical set",
+   "kind": "workers",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "workers": 2,
+    "eventsPerKey": 1000,
+    "keysPerWorker": 10,
+    "decisionsPerWorker": 1500
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 17680,
+   "budgetMs": 180000,
+   "latency": {
+    "n": 3000,
+    "min": 5.142,
+    "p50": 9.643,
+    "p90": 11.922,
+    "p99": 14.924,
+    "max": 25.962,
+    "mean": 9.735,
+    "rounds": [
+     {
+      "n": 1500,
+      "p50": 8.419,
+      "p99": 14.166
+     },
+     {
+      "n": 1500,
+      "p50": 10.866,
+      "p99": 15.155
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 182.8
+   },
+   "metrics": {
+    "wallMs": 16411,
+    "sumOfWorkerRates": 207.5
+   },
+   "verdicts": {
+    "decisions": 3000,
+    "allow": 300,
+    "deny": 2700,
+    "errors": 0,
+    "digest": {}
+   },
+   "memory": {
+    "retainedEvents": 20000,
+    "heapBytesPerEvent": 0,
+    "rssBytesPerEvent": 8947,
+    "heapUsedMB": 0,
+    "rssMB": 267.4,
+    "peakRssMB": 269.1
+   }
+  },
+  {
+   "id": "workers-4",
+   "group": "4. One engine per worker thread",
+   "title": "4 worker thread(s), each with its own engine holding 10 keys x 1,000 events; typical set",
+   "kind": "workers",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "workers": 4,
+    "eventsPerKey": 1000,
+    "keysPerWorker": 10,
+    "decisionsPerWorker": 1500
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 19728,
+   "budgetMs": 180000,
+   "latency": {
+    "n": 6000,
+    "min": 5.77,
+    "p50": 10.366,
+    "p90": 16.287,
+    "p99": 25.379,
+    "max": 43.822,
+    "mean": 11.443,
+    "rounds": [
+     {
+      "n": 1500,
+      "p50": 10.548,
+      "p99": 24.309
+     },
+     {
+      "n": 1500,
+      "p50": 10.274,
+      "p99": 24.356
+     },
+     {
+      "n": 1500,
+      "p50": 10.256,
+      "p99": 26.151
+     },
+     {
+      "n": 1500,
+      "p50": 10.269,
+      "p99": 27.899
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 340
+   },
+   "metrics": {
+    "wallMs": 17648.9,
+    "sumOfWorkerRates": 348.2
+   },
+   "verdicts": {
+    "decisions": 6000,
+    "allow": 523,
+    "deny": 5477,
+    "errors": 0,
+    "digest": {}
+   },
+   "memory": {
+    "retainedEvents": 40000,
+    "heapBytesPerEvent": 0,
+    "rssBytesPerEvent": 8748,
+    "heapUsedMB": 0,
+    "rssMB": 433.2,
+    "peakRssMB": 438.4
+   }
+  },
+  {
+   "id": "workers-8",
+   "group": "4. One engine per worker thread",
+   "title": "8 worker thread(s), each with its own engine holding 10 keys x 1,000 events; typical set",
+   "kind": "workers",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "workers": 8,
+    "eventsPerKey": 1000,
+    "keysPerWorker": 10,
+    "decisionsPerWorker": 1500
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 30145,
+   "budgetMs": 180000,
+   "latency": {
+    "n": 12000,
+    "min": 6.727,
+    "p50": 14.198,
+    "p90": 25.789,
+    "p99": 36.385,
+    "max": 57.988,
+    "mean": 16.548,
+    "rounds": [
+     {
+      "n": 1500,
+      "p50": 13.763,
+      "p99": 34.822
+     },
+     {
+      "n": 1500,
+      "p50": 13.615,
+      "p99": 34.777
+     },
+     {
+      "n": 1500,
+      "p50": 13.854,
+      "p99": 35.513
+     },
+     {
+      "n": 1500,
+      "p50": 13.693,
+      "p99": 34.435
+     },
+     {
+      "n": 1500,
+      "p50": 13.126,
+      "p99": 32.74
+     },
+     {
+      "n": 1500,
+      "p50": 14.597,
+      "p99": 38.354
+     },
+     {
+      "n": 1500,
+      "p50": 13.782,
+      "p99": 34.559
+     },
+     {
+      "n": 1500,
+      "p50": 15.777,
+      "p99": 41.362
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 434.8
+   },
+   "metrics": {
+    "wallMs": 27597.5,
+    "sumOfWorkerRates": 482.5
+   },
+   "verdicts": {
+    "decisions": 12000,
+    "allow": 1056,
+    "deny": 10944,
+    "errors": 0,
+    "digest": {}
+   },
+   "memory": {
+    "retainedEvents": 80000,
+    "heapBytesPerEvent": 0,
+    "rssBytesPerEvent": 8585,
+    "heapUsedMB": 0,
+    "rssMB": 756.9,
+    "peakRssMB": 771.1
+   }
+  },
+  {
+   "id": "workers-12",
+   "group": "4. One engine per worker thread",
+   "title": "12 worker thread(s), each with its own engine holding 10 keys x 1,000 events; typical set",
+   "kind": "workers",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "none",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "workers": 12,
+    "eventsPerKey": 1000,
+    "keysPerWorker": 10,
+    "decisionsPerWorker": 1500
+   },
+   "status": "ok",
+   "notes": [],
+   "wallMs": 39993,
+   "budgetMs": 180000,
+   "latency": {
+    "n": 18000,
+    "min": 6.298,
+    "p50": 23.669,
+    "p90": 33.345,
+    "p99": 44.771,
+    "max": 67.202,
+    "mean": 22.881,
+    "rounds": [
+     {
+      "n": 1500,
+      "p50": 23.344,
+      "p99": 43.701
+     },
+     {
+      "n": 1500,
+      "p50": 24.537,
+      "p99": 45.05
+     },
+     {
+      "n": 1500,
+      "p50": 21.868,
+      "p99": 40.377
+     },
+     {
+      "n": 1500,
+      "p50": 24.32,
+      "p99": 42.132
+     },
+     {
+      "n": 1500,
+      "p50": 23.848,
+      "p99": 43.566
+     },
+     {
+      "n": 1500,
+      "p50": 22.278,
+      "p99": 42.733
+     },
+     {
+      "n": 1500,
+      "p50": 22.479,
+      "p99": 40.859
+     },
+     {
+      "n": 1500,
+      "p50": 24.863,
+      "p99": 47.048
+     },
+     {
+      "n": 1500,
+      "p50": 23.176,
+      "p99": 47.907
+     },
+     {
+      "n": 1500,
+      "p50": 26.189,
+      "p99": 46.64
+     },
+     {
+      "n": 1500,
+      "p50": 23.874,
+      "p99": 41.608
+     },
+     {
+      "n": 1500,
+      "p50": 23.391,
+      "p99": 41.318
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 487
+   },
+   "metrics": {
+    "wallMs": 36959.7,
+    "sumOfWorkerRates": 523.5
+   },
+   "verdicts": {
+    "decisions": 18000,
+    "allow": 1440,
+    "deny": 16560,
+    "errors": 0,
+    "digest": {}
+   },
+   "memory": {
+    "retainedEvents": 120000,
+    "heapBytesPerEvent": 0,
+    "rssBytesPerEvent": 8315,
+    "heapUsedMB": 0,
+    "rssMB": 1051.3,
+    "peakRssMB": 1072.7
+   }
+  },
+  {
+   "id": "stream-10m-1key-1M",
+   "group": "5. Live stream under max_horizon",
+   "title": "1,000,000 events on one key, max_horizon = 10m (600 events retained), one in four a request",
+   "kind": "stream",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "10m",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "events": 1000000,
+    "keys": 1,
+    "requestShare": 0.25
+   },
+   "status": "partial",
+   "notes": [
+    "processed 730624 of 1000000 events within the 300s budget"
+   ],
+   "wallMs": 270148,
+   "budgetMs": 300000,
+   "ingest": {
+    "events": 730624,
+    "recorded": 730624,
+    "rejected": 0,
+    "engineMs": 268374.9,
+    "eventsPerSec": 2722
+   },
+   "memory": {
+    "retainedEvents": 601,
+    "heapBytesPerEvent": 0,
+    "rssBytesPerEvent": 0,
+    "heapUsedMB": 5.5,
+    "rssMB": 166.6,
+    "peakRssMB": 166.6
+   },
+   "latency": {
+    "n": 183053,
+    "min": 0.14,
+    "p50": 1.397,
+    "p90": 1.86,
+    "p99": 2.536,
+    "max": 11.717,
+    "mean": 1.391,
+    "rounds": [
+     {
+      "n": 61018,
+      "p50": 1.434,
+      "p99": 2.664
+     },
+     {
+      "n": 61018,
+      "p50": 1.396,
+      "p99": 2.492
+     },
+     {
+      "n": 61017,
+      "p50": 1.346,
+      "p99": 2.481
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 718.7,
+    "eventsPerSec": 2722
+   },
+   "verdicts": {
+    "decisions": 183053,
+    "allow": 93747,
+    "deny": 89306,
+    "errors": 0,
+    "digest": {
+     "10": "3cd4c973",
+     "100": "cddb5237",
+     "1000": "4b29e78e",
+     "183053": "351f6c83"
+    }
+   },
+   "tables": [
+    {
+     "title": "History-only events (append latency, ms)",
+     "columns": [
+      "n",
+      "p50",
+      "p90",
+      "p99",
+      "max"
+     ],
+     "rows": [
+      [
+       547571,
+       0.023,
+       0.038,
+       0.058,
+       3.124
+      ]
+     ]
+    }
+   ],
+   "metrics": {
+    "appendP50Ms": 0.023,
+    "appendP99Ms": 0.058
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2014,
+    "ms": {
+     "n": 1,
+     "min": 3.049,
+     "p50": 3.049,
+     "p90": 3.049,
+     "p99": 3.049,
+     "max": 3.049,
+     "mean": 3.049
+    }
+   }
+  },
+  {
+   "id": "stream-1h-1key-1M",
+   "group": "5. Live stream under max_horizon",
+   "title": "1,000,000 events on one key, max_horizon = 1h (3,600 events retained), one in four a request",
+   "kind": "stream",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "1h",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "events": 1000000,
+    "keys": 1,
+    "requestShare": 0.25
+   },
+   "status": "partial",
+   "notes": [
+    "processed 113408 of 1000000 events within the 300s budget"
+   ],
+   "wallMs": 270072,
+   "budgetMs": 300000,
+   "ingest": {
+    "events": 113408,
+    "recorded": 113408,
+    "rejected": 0,
+    "engineMs": 269504.1,
+    "eventsPerSec": 421
+   },
+   "memory": {
+    "retainedEvents": 3601,
+    "heapBytesPerEvent": 0,
+    "rssBytesPerEvent": 0,
+    "heapUsedMB": 5.5,
+    "rssMB": 163.8,
+    "peakRssMB": 168
+   },
+   "latency": {
+    "n": 28655,
+    "min": 0.14,
+    "p50": 8.795,
+    "p90": 13.216,
+    "p99": 19.216,
+    "max": 58.567,
+    "mean": 9.297,
+    "rounds": [
+     {
+      "n": 9552,
+      "p50": 8.268,
+      "p99": 15.098
+     },
+     {
+      "n": 9552,
+      "p50": 8.988,
+      "p99": 15.742
+     },
+     {
+      "n": 9551,
+      "p50": 9.044,
+      "p99": 21.954
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 107.6,
+    "eventsPerSec": 421
+   },
+   "verdicts": {
+    "decisions": 28655,
+    "allow": 15089,
+    "deny": 13566,
+    "errors": 0,
+    "digest": {
+     "10": "3cd4c973",
+     "100": "cddb5237",
+     "1000": "5bb56e3e",
+     "28655": "d1f3a64f"
+    }
+   },
+   "tables": [
+    {
+     "title": "History-only events (append latency, ms)",
+     "columns": [
+      "n",
+      "p50",
+      "p90",
+      "p99",
+      "max"
+     ],
+     "rows": [
+      [
+       84753,
+       0.021,
+       0.08,
+       0.111,
+       1.574
+      ]
+     ]
+    }
+   ],
+   "metrics": {
+    "appendP50Ms": 0.021,
+    "appendP99Ms": 0.111
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2011,
+    "ms": {
+     "n": 1,
+     "min": 2.81,
+     "p50": 2.81,
+     "p90": 2.81,
+     "p99": 2.81,
+     "max": 2.81,
+     "mean": 2.81
+    }
+   }
+  },
+  {
+   "id": "stream-1h-100keys-1M",
+   "group": "5. Live stream under max_horizon",
+   "title": "1,000,000 events over 100 keys, max_horizon = 1h (up to 360,000 events retained), one in four a request",
+   "kind": "stream",
+   "params": {
+    "rules": 10,
+    "shape": "wide",
+    "mix": "typical",
+    "windows": "mixed",
+    "pin": "tenant",
+    "maxHorizon": "1h",
+    "seed": 1,
+    "historyLimit": "raised",
+    "stepBudget": "default",
+    "events": 1000000,
+    "keys": 100,
+    "requestShare": 0.25
+   },
+   "status": "partial",
+   "notes": [
+    "processed 76500 of 1000000 events within the 300s budget"
+   ],
+   "wallMs": 272346,
+   "budgetMs": 300000,
+   "ingest": {
+    "events": 76500,
+    "recorded": 76500,
+    "rejected": 0,
+    "engineMs": 271736.5,
+    "eventsPerSec": 282
+   },
+   "memory": {
+    "retainedEvents": 76500,
+    "heapBytesPerEvent": 2378,
+    "rssBytesPerEvent": 2765,
+    "heapUsedMB": 184.2,
+    "rssMB": 318,
+    "peakRssMB": 318.4
+   },
+   "latency": {
+    "n": 19058,
+    "min": 0.084,
+    "p50": 13.186,
+    "p90": 27.668,
+    "p99": 37.423,
+    "max": 189.209,
+    "mean": 14.175,
+    "rounds": [
+     {
+      "n": 6353,
+      "p50": 2.022,
+      "p99": 9.243
+     },
+     {
+      "n": 6353,
+      "p50": 13.186,
+      "p99": 26.857
+     },
+     {
+      "n": 6352,
+      "p50": 25.422,
+      "p99": 43.499
+     }
+    ]
+   },
+   "throughput": {
+    "decisionsPerSec": 70.5,
+    "eventsPerSec": 282
+   },
+   "verdicts": {
+    "decisions": 19058,
+    "allow": 7338,
+    "deny": 11720,
+    "errors": 0,
+    "digest": {
+     "10": "3cd4c973",
+     "100": "b6953966",
+     "1000": "7e11a24b",
+     "19058": "b18c1e6f"
+    }
+   },
+   "tables": [
+    {
+     "title": "History-only events (append latency, ms)",
+     "columns": [
+      "n",
+      "p50",
+      "p90",
+      "p99",
+      "max"
+     ],
+     "rows": [
+      [
+       57442,
+       0.017,
+       0.066,
+       0.086,
+       0.824
+      ]
+     ]
+    }
+   ],
+   "metrics": {
+    "appendP50Ms": 0.017,
+    "appendP99Ms": 0.086
+   },
+   "load": {
+    "rules": 10,
+    "policyBytes": 2011,
+    "ms": {
+     "n": 1,
+     "min": 2.93,
+     "p50": 2.93,
+     "p90": 2.93,
+     "p99": 2.93,
+     "max": 2.93,
+     "mean": 2.93
+    }
+   }
+  },
+  {
+   "id": "probe-step-budget",
+   "group": "6. Worst cases",
+   "title": "How long a step-budget deny takes to come back",
+   "kind": "probe",
+   "params": {
+    "probe": "step-budget",
+    "quick": false
+   },
+   "status": "ok",
+   "notes": [
+    "with the default budget this policy starts denying every request once the principal has 2236 logins and no logout inside the window: a deny, as designed, but one that a legitimate long session reaches"
+   ],
+   "wallMs": 5305,
+   "budgetMs": 120000,
+   "metrics": {
+    "budgetDenyP50Ms": 46.98,
+    "budgetDenyMaxMs": 56.05,
+    "unbudgetedP50Ms": 184.06,
+    "firstBudgetDenyAtLogins": 2236
+   },
+   "tables": [
+    {
+     "title": "Step-budget exhaustion: open-session `since` over 4000 logins and no logout (about n^2 = 16000000 steps unbudgeted)",
+     "columns": [
+      "stepBudget",
+      "decision p50 ms",
+      "max ms",
+      "outcome"
+     ],
+     "rows": [
+      [
+       "50,000",
+       1.6,
+       10.6,
+       "deny: policy 0: temporal evaluation budget exceeded"
+      ],
+      [
+       "500,000",
+       4.99,
+       8.1,
+       "deny: policy 0: temporal evaluation budget exceeded"
+      ],
+      [
+       "5,000,000 (default)",
+       46.98,
+       56.05,
+       "deny: policy 0: temporal evaluation budget exceeded"
+      ],
+      [
+       "unlimited",
+       184.06,
+       222.5,
+       "allow"
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "id": "probe-unticked-scan",
+   "group": "6. Worst cases",
+   "title": "Work the step budget does not count",
+   "kind": "probe",
+   "params": {
+    "probe": "unticked-scan",
+    "quick": false
+   },
+   "status": "ok",
+   "notes": [
+    "stopped growing the history after a single decision took 35750 ms at 16000 events",
+    "once the step budget is what ends the evaluation, the deny takes 4354.3 ms at 2000 events and 35749.7 ms at 16000 events: the budget bounds steps, not time"
+   ],
+   "wallMs": 68346,
+   "budgetMs": 300000,
+   "tables": [
+    {
+     "title": "Work the step budget does not count: `!(formerly within 1s X) since within 30d Y` over n anchors, default step budget",
+     "columns": [
+      "history events",
+      "one decision ms",
+      "outcome"
+     ],
+     "rows": [
+      [
+       250,
+       25.4,
+       "allow"
+      ],
+      [
+       500,
+       168.1,
+       "allow"
+      ],
+      [
+       1000,
+       1137.6,
+       "allow"
+      ],
+      [
+       2000,
+       4354.3,
+       "deny: policy 0: temporal evaluation budget exceeded"
+      ],
+      [
+       4000,
+       8120.4,
+       "deny: policy 0: temporal evaluation budget exceeded"
+      ],
+      [
+       8000,
+       18223.3,
+       "deny: policy 0: temporal evaluation budget exceeded"
+      ],
+      [
+       16000,
+       35749.7,
+       "deny: policy 0: temporal evaluation budget exceeded"
+      ]
+     ]
+    }
+   ],
+   "metrics": {
+    "largestHistory": 16000,
+    "msAtLargestHistory": 35749.7
+   }
+  },
+  {
+   "id": "probe-like",
+   "group": "6. Worst cases",
+   "title": "`like` against hostile patterns and inputs",
+   "kind": "probe",
+   "params": {
+    "probe": "like",
+    "quick": false
+   },
+   "status": "ok",
+   "notes": [
+    "fixedPattern: time grows like n^0.64 over the largest three sizes",
+    "patternGrowsWithInput: time grows like n^2.11 over the largest three sizes",
+    "escapedStars: time grows like n^2.89 over the largest three sizes"
+   ],
+   "wallMs": 25683,
+   "budgetMs": 180000,
+   "tables": [
+    {
+     "title": "Fixed pattern `*a*a*a*a*a*a*a*a*a*a*b`, input `a` x n (the input is what a caller controls)",
+     "columns": [
+      "input length",
+      "pattern length (source)",
+      "one decision ms (min of 3)",
+      "x previous"
+     ],
+     "rows": [
+      [
+       1000,
+       22,
+       0.295,
+       ""
+      ],
+      [
+       10000,
+       22,
+       0.513,
+       "1.7x"
+      ],
+      [
+       100000,
+       22,
+       1.403,
+       "2.7x"
+      ],
+      [
+       1000000,
+       22,
+       9.763,
+       "7.0x"
+      ]
+     ]
+    },
+    {
+     "title": "Pattern `*` + `a` x n/2 + `b`, input `a` x n (pattern and input grow together)",
+     "columns": [
+      "input length",
+      "pattern length (source)",
+      "one decision ms (min of 3)",
+      "x previous"
+     ],
+     "rows": [
+      [
+       1000,
+       502,
+       2.898,
+       ""
+      ],
+      [
+       2000,
+       1002,
+       11.346,
+       "3.9x"
+      ],
+      [
+       4000,
+       2002,
+       45.3,
+       "4.0x"
+      ],
+      [
+       8000,
+       4002,
+       183.212,
+       "4.0x"
+      ],
+      [
+       16000,
+       8002,
+       780.326,
+       "4.3x"
+      ],
+      [
+       32000,
+       16002,
+       3403.474,
+       "4.4x"
+      ]
+     ]
+    },
+    {
+     "title": "Pattern `*` + `\\*` x n/2 + `b`, input `*` x n (many escaped stars)",
+     "columns": [
+      "input length",
+      "pattern length (source)",
+      "one decision ms (min of 3)",
+      "x previous"
+     ],
+     "rows": [
+      [
+       250,
+       252,
+       1.735,
+       ""
+      ],
+      [
+       500,
+       502,
+       8.692,
+       "5.0x"
+      ],
+      [
+       1000,
+       1002,
+       59.946,
+       "6.9x"
+      ],
+      [
+       2000,
+       2002,
+       444.319,
+       "7.4x"
+      ],
+      [
+       4000,
+       4002,
+       3296.646,
+       "7.4x"
+      ]
+     ]
+    }
+   ],
+   "metrics": {
+    "fixedPatternExponent": 0.64,
+    "fixedPatternLargestMs": 9.76,
+    "patternGrowsWithInputExponent": 2.11,
+    "patternGrowsWithInputLargestMs": 3403.47,
+    "escapedStarsExponent": 2.89,
+    "escapedStarsLargestMs": 3296.65
+   }
+  },
+  {
+   "id": "probe-nesting",
+   "group": "6. Worst cases",
+   "title": "Deeply nested policies, schemas, traces and events",
+   "kind": "probe",
+   "params": {
+    "probe": "nesting",
+    "quick": false
+   },
+   "status": "ok",
+   "notes": [
+    "loading a temporal condition wrapped in d parentheses grows like d^1.51 over the largest three depths measured",
+    "19 of 40 cases overflowed the JavaScript stack (a RangeError, which is catchable, but is not a DogwoodError and is not a depth limit)"
+   ],
+   "wallMs": 2095,
+   "budgetMs": 180000,
+   "tables": [
+    {
+     "title": "Deeply nested input: what comes back",
+     "columns": [
+      "input",
+      "depth",
+      "outcome",
+      "ms"
+     ],
+     "rows": [
+      [
+       "policy: Cedar condition in d parentheses",
+       100,
+       "loaded; decision allow",
+       8.3
+      ],
+      [
+       "policy: Cedar condition in d parentheses",
+       1000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       4.8
+      ],
+      [
+       "policy: Cedar condition in d parentheses",
+       10000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       17.8
+      ],
+      [
+       "policy: Cedar condition in d parentheses",
+       100000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       77.2
+      ],
+      [
+       "policy: d nested `!` in a Cedar condition",
+       100,
+       "loaded; decision allow",
+       1.9
+      ],
+      [
+       "policy: d nested `!` in a Cedar condition",
+       1000,
+       "loaded; decision allow",
+       4
+      ],
+      [
+       "policy: d nested `!` in a Cedar condition",
+       10000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       4.9
+      ],
+      [
+       "policy: d nested `!` in a Cedar condition",
+       100000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       41.1
+      ],
+      [
+       "policy: d-term `&&` chain in a Cedar condition",
+       100,
+       "loaded; decision allow",
+       2.2
+      ],
+      [
+       "policy: d-term `&&` chain in a Cedar condition",
+       1000,
+       "loaded; decision allow",
+       15.8
+      ],
+      [
+       "policy: d-term `&&` chain in a Cedar condition",
+       10000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       17.2
+      ],
+      [
+       "policy: d-term `&&` chain in a Cedar condition",
+       100000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       97.3
+      ],
+      [
+       "policy: temporal condition in d parentheses",
+       100,
+       "loaded; decision deny",
+       8.3
+      ],
+      [
+       "policy: temporal condition in d parentheses",
+       1000,
+       "loaded; decision deny",
+       448.6
+      ],
+      [
+       "policy: temporal condition in d parentheses",
+       10000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       6.9
+      ],
+      [
+       "policy: temporal condition in d parentheses",
+       100000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       70.2
+      ],
+      [
+       "policy: d nested `formerly within 1s`",
+       100,
+       "loaded; decision deny",
+       3.5
+      ],
+      [
+       "policy: d nested `formerly within 1s`",
+       1000,
+       "loaded; decision deny",
+       19.4
+      ],
+      [
+       "policy: d nested `formerly within 1s`",
+       10000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       47.8
+      ],
+      [
+       "policy: d nested `formerly within 1s`",
+       100000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       233.2
+      ],
+      [
+       "schema: record type nested d deep",
+       100,
+       "accepted",
+       0.7
+      ],
+      [
+       "schema: record type nested d deep",
+       1000,
+       "accepted",
+       1.6
+      ],
+      [
+       "schema: record type nested d deep",
+       10000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       17.5
+      ],
+      [
+       "schema: record type nested d deep",
+       100000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       161.8
+      ],
+      [
+       "trace line: set value nested d deep",
+       100,
+       "accepted",
+       0.8
+      ],
+      [
+       "trace line: set value nested d deep",
+       1000,
+       "accepted",
+       0.9
+      ],
+      [
+       "trace line: set value nested d deep",
+       10000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       7.2
+      ],
+      [
+       "trace line: set value nested d deep",
+       100000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       88.9
+      ],
+      [
+       "process(): logged field nested d deep (does not fit the schema)",
+       100,
+       "returned: recorded=false, field input.memo has the wrong type",
+       1
+      ],
+      [
+       "process(): logged field nested d deep (does not fit the schema)",
+       1000,
+       "returned: recorded=false, field input.memo has the wrong type",
+       0.9
+      ],
+      [
+       "process(): logged field nested d deep (does not fit the schema)",
+       10000,
+       "returned: recorded=false, field input.memo has the wrong type",
+       2.7
+      ],
+      [
+       "process(): logged field nested d deep (does not fit the schema)",
+       100000,
+       "returned: recorded=false, field input.memo has the wrong type",
+       3
+      ],
+      [
+       "process(): entity attribute nested d deep (entities are not schema-checked)",
+       100,
+       "returned: recorded=true, allowed=true",
+       6
+      ],
+      [
+       "process(): entity attribute nested d deep (entities are not schema-checked)",
+       1000,
+       "returned: recorded=true, allowed=true",
+       1.9
+      ],
+      [
+       "process(): entity attribute nested d deep (entities are not schema-checked)",
+       10000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       1.5
+      ],
+      [
+       "process(): entity attribute nested d deep (entities are not schema-checked)",
+       100000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       3.1
+      ],
+      [
+       "process(): history-only event with context nested d deep (context is checked only on decisions)",
+       100,
+       "returned: recorded=true",
+       0.9
+      ],
+      [
+       "process(): history-only event with context nested d deep (context is checked only on decisions)",
+       1000,
+       "returned: recorded=true",
+       1.7
+      ],
+      [
+       "process(): history-only event with context nested d deep (context is checked only on decisions)",
+       10000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       1.5
+      ],
+      [
+       "process(): history-only event with context nested d deep (context is checked only on decisions)",
+       100000,
+       "RangeError (stack overflow): Maximum call stack size exceeded",
+       7.4
+      ]
+     ]
+    },
+    {
+     "title": "Policy load time against parenthesis depth in a temporal condition",
+     "columns": [
+      "depth",
+      "load ms (min of 3)",
+      "x previous"
+     ],
+     "rows": [
+      [
+       100,
+       2.8,
+       ""
+      ],
+      [
+       200,
+       6.8,
+       "2.4x"
+      ],
+      [
+       400,
+       16.3,
+       "2.4x"
+      ],
+      [
+       800,
+       41.1,
+       "2.5x"
+      ],
+      [
+       1600,
+       131.4,
+       "3.2x"
+      ]
+     ]
+    }
+   ],
+   "metrics": {
+    "stackOverflows": 19,
+    "notACleanError": 19,
+    "cases": 40,
+    "parenthesisLoadExponent": 1.51
+   }
+  },
+  {
+   "id": "probe-history-limit",
+   "group": "6. Worst cases",
+   "title": "What happens at the default history limit",
+   "kind": "probe",
+   "params": {
+    "probe": "history-limit",
+    "quick": false
+   },
+   "status": "ok",
+   "notes": [
+    "the limit counts events of every key together, and a full history refuses every later event and denies every later request until the process restarts (nothing is evicted without `max_horizon`)"
+   ],
+   "wallMs": 5464,
+   "budgetMs": 120000,
+   "tables": [
+    {
+     "title": "Default `historyLimit` (100,000) with no `max_horizon`: where recording stops",
+     "columns": [
+      "keys",
+      "events offered",
+      "first refusal at position",
+      "reason",
+      "refused append p50 ms",
+      "decision with full history p50 ms",
+      "that decision"
+     ],
+     "rows": [
+      [
+       1,
+       100500,
+       100000,
+       "history is full",
+       0.0061,
+       0.0367,
+       "deny: history is full"
+      ],
+      [
+       1000,
+       100500,
+       100000,
+       "history is full",
+       0.0057,
+       0.0124,
+       "deny: history is full"
+      ]
+     ]
+    }
+   ],
+   "metrics": {
+    "firstRefusalAt": 100000,
+    "fullHistoryDecisionP50Ms": 0.0367
+   }
+  },
+  {
+   "id": "reference-cli",
+   "group": "7. Reference implementation",
+   "title": "Reference CLI (`dogwood replay`), whole-trace",
+   "kind": "reference",
+   "params": {
+    "target": "cli",
+    "quick": false,
+    "reference": "dogwood 1.3.0"
+   },
+   "status": "ok",
+   "notes": [
+    "whole-trace times include process start, policy loading and trace parsing for both implementations (and Node start-up plus TypeScript stripping for dogwood-ts)",
+    "\"per added decision\" is (time with D requests - time with 1 request) / (D - 1): start-up and history loading cancel, run-to-run noise does not",
+    "every verdict line, including the determining rules, matched the reference"
+   ],
+   "wallMs": 232664,
+   "budgetMs": 900000,
+   "tables": [
+    {
+     "title": "Whole-trace replay in a fresh process: reference CLI (dogwood 1.3.0) against `node bench/replay-cli.ts`, typical 10-rule set, one key",
+     "columns": [
+      "history events",
+      "D",
+      "reference: history + 1 request (s)",
+      "reference: history + D requests (s)",
+      "reference: per added decision (ms)",
+      "dogwood-ts: history + 1 (s)",
+      "dogwood-ts: history + D (s)",
+      "dogwood-ts: per added decision (ms)",
+      "dogwood-ts in-process decision p50 (ms)",
+      "verdicts agreeing"
+     ],
+     "rows": [
+      [
+       100,
+       200,
+       0.014,
+       0.081,
+       0.336,
+       0.238,
+       0.422,
+       0.927,
+       0.597,
+       "200/200"
+      ],
+      [
+       1000,
+       200,
+       0.051,
+       0.546,
+       2.487,
+       0.314,
+       1.38,
+       5.354,
+       3.58,
+       "200/200"
+      ],
+      [
+       10000,
+       100,
+       0.406,
+       3.401,
+       30.254,
+       0.814,
+       4.079,
+       32.983,
+       28.265,
+       "100/100"
+      ],
+      [
+       100000,
+       20,
+       5.584,
+       32.117,
+       1396.462,
+       8.099,
+       14.499,
+       336.882,
+       435.124,
+       "20/20"
+      ]
+     ]
+    }
+   ],
+   "metrics": {
+    "referencePerDecisionMs@100": 0.336,
+    "tsProcessPerDecisionMs@100": 0.927,
+    "referencePerDecisionMs@1000": 2.487,
+    "tsProcessPerDecisionMs@1000": 5.354,
+    "referencePerDecisionMs@10000": 30.254,
+    "tsProcessPerDecisionMs@10000": 32.983,
+    "referencePerDecisionMs@100000": 1396.462,
+    "tsProcessPerDecisionMs@100000": 336.882,
+    "verdictMismatches": 0
+   }
+  },
+  {
+   "id": "reference-wasm",
+   "group": "7. Reference implementation",
+   "title": "@aws/dogwood-wasm live authorizer, per call",
+   "kind": "reference",
+   "params": {
+    "target": "wasm",
+    "quick": false,
+    "reference": "@aws/dogwood-wasm@1.2.0 (Apache-2.0)"
+   },
+   "status": "partial",
+   "notes": [
+    "at 100000 history events the wasm build completed 3 of 10 decisions in its share of the budget",
+    "both engines receive the same events in the same order, one engine after the other in one process; converting each event to the wasm input shape is outside the timed call",
+    "the first row of each load column includes one-time compilation (wasm instantiation, JIT warm-up)",
+    "the wasm authorizer keeps every event (no horizon pruning) and crosses the JS/wasm boundary on every call; that boundary cost is part of what a Node host would pay",
+    "every verdict, including the determining rules, matched the wasm build"
+   ],
+   "wallMs": 243027,
+   "budgetMs": 900000,
+   "tables": [
+    {
+     "title": "In-process, one call per event: @aws/dogwood-wasm@1.2.0 live authorizer against Engine.process, typical 10-rule set, default (principal-pinned) event schema, one key",
+     "columns": [
+      "history events",
+      "decisions (wasm / dogwood-ts)",
+      "wasm: load (ms)",
+      "wasm: append (µs/event)",
+      "wasm: decision p50 (ms)",
+      "wasm: p99 (ms)",
+      "dogwood-ts: load (ms)",
+      "dogwood-ts: append (µs/event)",
+      "dogwood-ts: decision p50 (ms)",
+      "dogwood-ts: p99 (ms)",
+      "verdicts agreeing"
+     ],
+     "rows": [
+      [
+       100,
+       "200 / 200",
+       180.2,
+       550.1,
+       1.463,
+       5.098,
+       13.7,
+       98.9,
+       1.765,
+       6.887,
+       "200/200"
+      ],
+      [
+       1000,
+       "200 / 200",
+       8.3,
+       105.7,
+       17.258,
+       23.676,
+       5.1,
+       56.4,
+       15.276,
+       23.173,
+       "200/200"
+      ],
+      [
+       10000,
+       "100 / 100",
+       7.5,
+       96.5,
+       491.55,
+       645.466,
+       4.4,
+       28.5,
+       69.541,
+       106.606,
+       "100/100"
+      ],
+      [
+       100000,
+       "3 / 10",
+       7.2,
+       121.7,
+       44285.419,
+       68658.495,
+       9.3,
+       23.5,
+       551.822,
+       791.715,
+       "3/3"
+      ]
+     ]
+    }
+   ],
+   "metrics": {
+    "wasmDecisionP50Ms@100": 1.463,
+    "tsDecisionP50Ms@100": 1.765,
+    "wasmDecisionP50Ms@1000": 17.258,
+    "tsDecisionP50Ms@1000": 15.276,
+    "wasmDecisionP50Ms@10000": 491.55,
+    "tsDecisionP50Ms@10000": 69.541,
+    "wasmDecisionP50Ms@100000": 44285.419,
+    "tsDecisionP50Ms@100000": 551.822,
+    "verdictMismatches": 0
+   }
+  },
+  {
+   "id": "postgres-concurrent-writers",
+   "group": "8. Postgres store",
+   "title": "Postgres store under concurrent writers",
+   "kind": "placeholder",
+   "params": {},
+   "status": "not-implemented",
+   "notes": [
+    "NOT YET IMPLEMENTED: the Postgres history store does not exist yet (workstream D). This scenario is added in part 2 of the benchmark work."
+   ],
+   "wallMs": 0,
+   "budgetMs": 10000
+  }
+ ]
+}
