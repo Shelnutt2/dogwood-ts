@@ -180,6 +180,33 @@ test('a world of many actions: the same findings both ways, in the same order, a
   assert.equal(all.count.everyEnvironment, CASES.filter((c) => !c.accepted && !/impossible/.test(String(c.first))).length, 'only the policies with a finding in some environment are checked in every one');
 });
 
+test('temporal conditions: an action like one before it is left out, and the first finding is the same', () => {
+  // The rules on temporal conditions (src/temporal-validity.ts) go through the actions too, in the order of their uids, up to the first finding.
+  const head = `entity Team; entity User = { level: Long, name?: String, team: Team }; entity Bot = { level: String }; entity Doc = { size: Long }; entity Img = { size: String };
+  type In = { n: Long, s: String };`;
+  const of = (principals: string, resources: string, context: string): string => `appliesTo { principal: [${principals}], resource: [${resources}], context: ${context} }`;
+  const alike = of('User', 'Doc', '{ input: In }');
+  const schema = (odd: string): string => `namespace W {\n${head}\n${Array.from({ length: 30 }, (_, i) => `action A${String(i).padStart(2, '0')} ${i === 17 || i === 23 ? odd : alike};`).join('\n')}\naction Z ${alike};\n}\n`;
+  const rule = (args: string, guard = ''): string => `permit (principal, action, resource) when { ${guard || 'true'} && temporal { formerly within 1h W::Action::"Z"::request{ ${args} } } };`;
+  const compare = (cmp: string): string => `permit (principal, action, resource) when temporal { exists (x: Long). (formerly within 1h W::Action::"Z"::request{ input.n: x } && ${cmp}) };`;
+  const cases: { name: string; odd: string; policy: string; first: RegExp | undefined }[] = [
+    { name: 'nothing differs', odd: alike, policy: rule('input.n: context.input.n'), first: undefined },
+    { name: 'a context without the attribute', odd: of('User', 'Doc', '{ input: { s: String } }'), policy: rule('input.n: context.input.n'), first: /no field `n`|attribute/ },
+    { name: 'a context without input', odd: of('User', 'Doc', '{ s: String }'), policy: rule('input.n: context.input.n'), first: /W::Action::"A17"/ },
+    { name: 'a context with it optional', odd: of('User', 'Doc', '{ input: { n?: Long, s: String } }'), policy: rule('input.n: context.input.n'), first: /optional attribute `.*n` of the context of `W::Action::"A17"`/ },
+    { name: 'a context with it of another type', odd: of('User', 'Doc', '{ input: { n: String, s: String } }'), policy: rule('input.n: context.input.n'), first: /expects `int` but got `string`/ },
+    { name: 'another principal type', odd: of('Bot', 'Doc', '{ input: In }'), policy: rule('input.n: principal.level'), first: /expects `int` but got `string`/ },
+    { name: 'one more principal type', odd: of('User, Bot', 'Doc', '{ input: In }'), policy: compare('x < principal.level'), first: /numeric/ },
+    { name: 'another resource type', odd: of('User', 'Img', '{ input: In }'), policy: rule('input.n: resource.size'), first: /expects `int` but got `string`/ },
+    { name: 'one more resource type', odd: of('User', 'Doc, Img', '{ input: In }'), policy: compare('x < resource.size'), first: /numeric/ },
+  ];
+  for (const c of cases) {
+    const { result } = bothWays({ policies: c.policy, schema: schema(c.odd) }, c.name);
+    assert.equal(result.accepted, c.first === undefined, `${c.name}: ${result.messages.join(' | ')}`);
+    if (c.first) assert.match(result.messages[0] ?? '', c.first, c.name);
+  }
+});
+
 test('a context is told apart by what it declares, not by where it is declared', () => {
   // The same record written inline, as a common type and through an alias is one context; one attribute's type, presence or requiredness makes another.
   const schema = `namespace W {

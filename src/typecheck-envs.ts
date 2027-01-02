@@ -111,6 +111,43 @@ function merge(a: readonly number[], b: readonly number[]): number[] {
 }
 
 /**
+ * A number for a type: two types share one exactly when they are the same
+ * type written out, with the same kinds, names and flags, and for a record
+ * the same attributes in the same order. Everything a check does with a type
+ * depends on that much of it and no more (none compares types by identity
+ * except as a shortcut to an answer their structure gives), so a check cannot
+ * tell two contexts with one number apart. A type shared by several
+ * declarations is numbered once.
+ */
+export class TypeIds {
+  private readonly typeIds = new WeakMap<Ty, number>();
+  private readonly shapes = new Map<string, number>();
+
+  of(t: Ty): number {
+    const known = this.typeIds.get(t);
+    if (known !== undefined) return known;
+    let shape: string;
+    switch (t.k) {
+      case 'bool': shape = t.v === undefined ? 'b' : t.v ? 'bt' : 'bf'; break;
+      case 'entity': shape = `e${t.name}`; break;
+      case 'ext': shape = `x${t.name}`; break;
+      case 'set': shape = t.of === undefined ? 's' : `s${this.of(t.of)}`; break;
+      case 'record': {
+        // A name is quoted, so each attribute ends where the next one's quote begins.
+        shape = t.open ? 'R' : 'r';
+        for (const [name, a] of t.attrs) shape += `${JSON.stringify(name)}${a.required ? '!' : '?'}${this.of(a.ty)}`;
+        break;
+      }
+      default: shape = `p${t.k}`;
+    }
+    let id = this.shapes.get(shape);
+    if (id === undefined) this.shapes.set(shape, (id = this.shapes.size));
+    this.typeIds.set(t, id);
+    return id;
+  }
+}
+
+/**
  * How much the divisions of one schema's environments have in store, in
  * numbers held. Keeping a division only saves working it out again, so over
  * the limit none is kept: a policy set of many long lists of actions then
@@ -308,8 +345,7 @@ export class EnvSpace implements SharedFacts {
   private readonly regular: boolean;
   private all: EnvSet;
   private readonly limit: number;
-  private readonly typeIds = new WeakMap<Ty, number>();
-  private readonly shapes = new Map<string, number>();
+  private readonly types = new TypeIds();
   private readonly setIds = new Map<ReadonlySet<string>, number>();
 
   readonly principalOf = (env: number): Answer => this.principal[env]!;
@@ -352,37 +388,7 @@ export class EnvSpace implements SharedFacts {
   /** The environments of the action with this key; null when two actions have it, undefined when none has. */
   range(key: string): readonly [number, number] | null | undefined { return this.ranges.get(key); }
 
-  /**
-   * A number that two types share exactly when they are the same type written
-   * out: the same kinds, names and flags, and for a record the same
-   * attributes in the same order. Everything the checker does with a type
-   * depends on that much of it and no more (it never compares types by
-   * identity except as a shortcut to an answer their structure gives), so a
-   * check cannot tell two contexts with one number apart. A type shared by
-   * several declarations is numbered once.
-   */
-  typeId(t: Ty): number {
-    const known = this.typeIds.get(t);
-    if (known !== undefined) return known;
-    let shape: string;
-    switch (t.k) {
-      case 'bool': shape = t.v === undefined ? 'b' : t.v ? 'bt' : 'bf'; break;
-      case 'entity': shape = `e${t.name}`; break;
-      case 'ext': shape = `x${t.name}`; break;
-      case 'set': shape = t.of === undefined ? 's' : `s${this.typeId(t.of)}`; break;
-      case 'record': {
-        // A name is quoted, so each attribute ends where the next one's quote begins.
-        shape = t.open ? 'R' : 'r';
-        for (const [name, a] of t.attrs) shape += `${JSON.stringify(name)}${a.required ? '!' : '?'}${this.typeId(a.ty)}`;
-        break;
-      }
-      default: shape = `p${t.k}`;
-    }
-    let id = this.shapes.get(shape);
-    if (id === undefined) this.shapes.set(shape, (id = this.shapes.size));
-    this.typeIds.set(t, id);
-    return id;
-  }
+  typeId(t: Ty): number { return this.types.of(t); }
   /** A number for a set of action uids, by identity: the same number is the same set. */
   setId(set: ReadonlySet<string>): number {
     let id = this.setIds.get(set);
