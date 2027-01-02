@@ -225,22 +225,26 @@ function ruleLimit(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
  * read, outside the engine, on objects built both ways; the first is the
  * figure a fix should move.
  */
-function rescanRead(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
-  const short: WorkloadSpec = { ...DEFAULT_SPEC, windows: 'short' };
-  const all = policies(short).trim().split('\n\n');
+export function rescanRuleSets(spec: WorkloadSpec): [name: string, text: string][] {
+  const all = policies(spec).trim().split('\n\n');
   const first = (what: string, test: (p: string) => boolean): string => {
     const found = all.find(test);
     if (found === undefined) throw new Error(`the typical rule set has no ${what} rule`);
     return found;
   };
   const cedar = first('plain Cedar permit', (p) => !p.includes('temporal') && p.includes('permit'));
-  const sets: [name: string, text: string][] = [
+  return [
     ['one plain Cedar rule (no temporal condition)', cedar],
-    ['that rule and one `formerly within 1m`', `${first('formerly', (p) => /formerly within/.test(p) && !/count|sum|since/.test(p))}\n\n${cedar}`],
-    ['that rule and one `count` over 1m', `${first('count', (p) => /count/.test(p))}\n\n${cedar}`],
+    ['that rule and one `formerly within`', `${first('formerly', (p) => /formerly within/.test(p) && !/count|sum|since/.test(p))}\n\n${cedar}`],
+    ['that rule and one `count`', `${first('count', (p) => /count/.test(p))}\n\n${cedar}`],
     ['that rule and one `since`', `${first('since', (p) => / since /.test(p))}\n\n${cedar}`],
     ['the typical ten-rule set', all.join('\n\n')],
   ];
+}
+
+function rescanRead(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
+  const short: WorkloadSpec = { ...DEFAULT_SPEC, windows: 'short' };
+  const sets = rescanRuleSets(short);
   const table: Table = {
     title: 'Rescanning evaluator (`incremental: false`, step budget lifted), one key, every window one minute (60 events): one decision',
     columns: ['events on the key', 'rules', 'decision p50 ms', 'max ms', 'ns per stored event (p50 / events)', 'first verdict'], rows: [],
@@ -346,6 +350,71 @@ function loadActions(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void
   res.notes.push(`with ${rules.toLocaleString('en-US')} rules, load time grows like (number of actions)^${round(exponent)} over the largest three action counts`);
   const unused = res.metrics[`loadMs@10rules/${most}actions`]!, small = res.metrics[`loadMs@10rules/1actions`]!;
   res.notes.push(`ten rules load in ${small} ms under a schema of one action and in ${unused} ms under one that declares ${most.toLocaleString('en-US')}: ${unused > small * 20 ? 'the schema\'s actions cost time on their own' : 'declared actions cost little on their own; the time goes where rules and actions meet'}`);
+}
+
+// ---------------------------------------------------------------- the aggregation rules, one at a time
+
+const UNIT_SECONDS: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86_400 };
+
+/**
+ * Each rule of the aggregation-heavy set on its own beside one plain permit,
+ * by the default evaluator, on keys of growing size. History events are one
+ * second apart, so a window of w seconds holds min(n, w) of a key's n events:
+ * a rule whose cost follows what is in its window stops growing once the key
+ * is longer than the window, and one whose cost follows the key does not.
+ */
+function aggregateRules(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
+  const spec: WorkloadSpec = { ...DEFAULT_SPEC, mix: 'aggregate' };
+  const all = policies(spec).trim().split('\n\n');
+  const permit = all.find((p) => !p.includes('temporal') && p.includes('permit'));
+  if (permit === undefined) throw new Error('the aggregation-heavy set has no plain permit');
+  const describe = (p: string): { kind: string; window: string; seconds: number } => {
+    const w = /within (\d+)([smhd])/.exec(p);
+    if (!w) throw new Error(`no window in: ${p}`);
+    const kind = /\(sum /.test(p) ? 'sum of an amount' : /count for \(inv: String\)/.test(p) ? 'count of distinct invoices' : /"Approve"/.test(p) ? 'count of approvals' : 'count of calls';
+    return { kind, window: `${w[1]}${w[2]}`, seconds: Number(w[1]) * UNIT_SECONDS[w[2]!]! };
+  };
+  const rules = all.filter((p) => p.includes('temporal')).map((text) => ({ text, ...describe(text), note: '' }));
+  // The set has a distinct count over a minute and over an hour. One over a day, to tell the window from the key.
+  const hour = rules.find((r) => r.kind === 'count of distinct invoices' && r.window === '1h');
+  if (hour === undefined) throw new Error('the aggregation-heavy set has no distinct count over an hour');
+  rules.push({ ...hour, text: hour.text.replace('within 1h', 'within 1d'), window: '1d', seconds: 86_400, note: ' (the 1h rule with its window changed)' });
+  const order = ['count of calls', 'count of approvals', 'sum of an amount', 'count of distinct invoices'];
+  rules.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.seconds - b.seconds);
+
+  const sizes = sc.quick ? [1000, 10_000] : [1000, 10_000, 100_000, 300_000];
+  const label = (n: number) => n.toLocaleString('en-US');
+  const table: Table = {
+    title: 'Default evaluator: one plain permit and one aggregation rule, decision p50 ms by the number of events on the key (one a second, so a window holds at most its length in seconds)',
+    columns: ['aggregate', 'window', 'plan', ...sizes.map((n) => `${label(n)} events`), `p99 at ${label(sizes[sizes.length - 1]!)}`, 'largest / smallest p50', `last step (${label(sizes[sizes.length - 1]!)} / ${label(sizes[sizes.length - 2]!)})`],
+    rows: [],
+  };
+  res.tables = [table];
+  res.metrics = {};
+  const cases = [{ text: '', kind: 'none: the permit alone', window: '', seconds: 0, note: '' }, ...rules];
+  for (const rule of cases) {
+    const text = rule.text === '' ? permit : `${rule.text}\n\n${permit}`;
+    const p50: number[] = [];
+    let plan = '', last = 0;
+    for (const n of sizes) {
+      io.phase(`aggregate rules: ${rule.kind} ${rule.window}, ${n} events`);
+      const driver = buildEngine({ policies: text, schema: cedarSchema(spec), eventSchema: eventSchema(spec), ...UNLIMITED_PER_KEY });
+      const s = driver.plan().summary;
+      plan = s.conditions === 0 ? 'no temporal condition' : s.indexed === s.conditions ? 'indexed' : s.rescan > 0 ? 'rescanned' : 'partial';
+      for (let i = 0; i < n; i++) {
+        const out = driver.process(historyEvent(spec, 0, i));
+        if (!out.recorded) throw new Error(`a history event was refused at ${i}: ${out.reason}`);
+      }
+      for (let d = 0; d < 50; d++) timed(driver, requestEvent(spec, 0, n, 1000 + d)); // warm-up
+      const ms = summarize(Array.from({ length: 300 }, (_, d) => timed(driver, requestEvent(spec, 0, n, d)).ms));
+      p50.push(ms.p50);
+      last = ms.p99;
+      if (rule.text !== '') res.metrics[`${rule.kind} ${rule.window}@${n}`] = round(ms.p50, 3);
+    }
+    table.rows.push([`${rule.kind}${rule.note}`, rule.window, plan, ...p50.map((v) => round(v, 3)), round(last, 3), `${(Math.max(...p50) / Math.min(...p50)).toFixed(1)}x`, `${(p50[p50.length - 1]! / p50[p50.length - 2]!).toFixed(1)}x`]);
+    io.partial(res);
+  }
+  res.notes.push('a window of 1m holds 60 events, of 1h 3,600 and of 1d 86,400 once the key is that long; before that it holds the whole key');
 }
 
 // ---------------------------------------------------------------- like
@@ -582,6 +651,7 @@ export function runProbe(sc: ProbeScenario, io: Reporter): ScenarioResult {
   else if (sc.probe === 'rule-limit') ruleLimit(sc, res, io);
   else if (sc.probe === 'rescan-read') rescanRead(sc, res, io);
   else if (sc.probe === 'load-actions') loadActions(sc, res, io);
+  else if (sc.probe === 'aggregate-rules') aggregateRules(sc, res, io);
   else if (sc.probe === 'nesting') nesting(sc, res, io);
   else historyLimit(sc, res, io);
   res.wallMs = Math.round(now() - started);

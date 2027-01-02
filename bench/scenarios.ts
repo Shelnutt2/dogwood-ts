@@ -151,6 +151,7 @@ function worstCases(quick: boolean): Scenario[] {
     probe('rule-limit', 'How many temporal rules a pinned event schema admits, and what a decision costs under them', quick ? 60 : 420),
     probe('rescan-read', 'What the rescanning evaluator pays for each stored event', quick ? 60 : 300),
     probe('load-actions', 'Policy load time against the number of actions', quick ? 60 : 300),
+    probe('aggregate-rules', 'The aggregation rules one at a time, against the size of the key', quick ? 60 : 420),
     probe('like', '`like` against hostile patterns and inputs', quick ? 30 : 180),
     probe('nesting', 'Deeply nested policies, schemas, traces and events', quick ? 40 : 180),
     probe('history-limit', 'What happens at the default history limit', quick ? 40 : 120),

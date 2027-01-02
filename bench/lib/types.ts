@@ -56,7 +56,7 @@ export interface WorkersScenario extends Base {
 }
 export interface ProbeScenario extends Base {
   kind: 'probe';
-  probe: 'step-budget' | 'like' | 'nesting' | 'history-limit' | 'rule-limit' | 'rescan-read' | 'load-actions';
+  probe: 'step-budget' | 'like' | 'nesting' | 'history-limit' | 'rule-limit' | 'rescan-read' | 'load-actions' | 'aggregate-rules';
   /** Smaller sizes, for `--quick`. */
   quick: boolean;
 }

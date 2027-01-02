@@ -1,0 +1,66 @@
+/**
+ * The rescanning evaluator of several source trees on the same input: one key,
+ * the typical rules one at a time and together. The suite is bound to this
+ * tree's API, so it cannot time another commit; this can, as long as that
+ * commit's `Engine` takes the same events:
+ *
+ *     git worktree add /tmp/before <commit>
+ *     node bench/rescan-ab.ts /tmp/before/src src
+ *
+ * Options: `--events N` (default 100000), `--windows short|mixed|long` (default
+ * short: every window one minute). Every engine is built with `incremental:
+ * false` and its limits lifted; a tree from before one of those options
+ * existed does not read it, and was rescanning anyway.
+ */
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { rescanRuleSets } from './lib/probes.ts';
+import { median } from './lib/stats.ts';
+import { DEFAULT_SPEC, cedarSchema, eventSchema, historyEvent, requestEvent, type WorkloadSpec } from './lib/workload.ts';
+
+const args = process.argv.slice(2);
+const option = (name: string, fallback: string): string => {
+  const at = args.indexOf(name);
+  return at < 0 ? fallback : args.splice(at, 2)[1] ?? fallback;
+};
+const events = Number(option('--events', '100000'));
+const windows = option('--windows', 'short');
+if (windows !== 'short' && windows !== 'mixed' && windows !== 'long') throw new Error(`--windows ${windows}: short, mixed or long`);
+if (!Number.isInteger(events) || events < 1) throw new Error('--events takes a positive whole number');
+if (args.length < 1) throw new Error('usage: node bench/rescan-ab.ts [--events N] [--windows short|mixed|long] <src dir> [<src dir> ...]');
+
+const spec: WorkloadSpec = { ...DEFAULT_SPEC, windows };
+const BIG = Number.MAX_SAFE_INTEGER;
+const sets = rescanRuleSets(spec);
+const p50: number[][] = sets.map(() => []);
+
+for (const dir of args) {
+  const mod = await import(pathToFileURL(resolve(dir, 'index.ts')).href);
+  for (const [k, [name, text]] of sets.entries()) {
+    const options: Record<string, unknown> = { policies: text, schema: cedarSchema(spec), eventSchema: eventSchema(spec), historyLimit: BIG, maxWindowBytes: BIG, stepBudget: BIG, incremental: false };
+    if (typeof mod.MemoryStore === 'function') options['store'] = new mod.MemoryStore({ maxEvents: BIG, maxBytes: BIG });
+    const engine = new mod.Engine(options);
+    for (let i = 0; i < events; i++) {
+      const out = engine.process(historyEvent(spec, 0, i));
+      if (out.recorded === false) throw new Error(`${dir}: a history event was refused at ${i}: ${out.reason}`);
+    }
+    const ms: number[] = [];
+    for (let d = 0; d < 21; d++) {
+      const ev = requestEvent(spec, 0, events, d);
+      const t = performance.now();
+      engine.process(ev);
+      ms.push(performance.now() - t);
+    }
+    p50[k]!.push(median(ms));
+    process.stderr.write(`${dir}: ${name}: ${median(ms).toFixed(3)} ms\n`);
+  }
+}
+
+const cell = (v: number) => (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(3));
+console.log(`Rescanning evaluator, one key of ${events.toLocaleString('en-US')} events, ${windows} windows: decision p50 ms over 21 decisions\n`);
+console.log(`| rules | ${args.join(' | ')} |${args.length > 1 ? ' last / first |' : ''}`);
+console.log(`| --- |${args.map(() => ' --- |').join('')}${args.length > 1 ? ' --- |' : ''}`);
+for (const [k, [name]] of sets.entries()) {
+  const row = p50[k]!;
+  console.log(`| ${name} | ${row.map(cell).join(' | ')} |${args.length > 1 ? ` ${(row[row.length - 1]! / row[0]!).toFixed(1)}x |` : ''}`);
+}
