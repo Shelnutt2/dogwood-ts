@@ -69,7 +69,7 @@
     "verify:published": "node scripts/verify-published.mjs",
     "bench": "node --expose-gc bench/run.ts",
     "bench:quick": "node --expose-gc bench/run.ts --quick",
-    "bench:ci": "node bench/ci-check.ts"
+    "bench:ci": "node --expose-gc bench/run.ts --quick --shape bench/shape-baseline.json"
   },
   "peerDependencies": {
     "pg": "^8.11.0"

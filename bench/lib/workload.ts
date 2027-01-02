@@ -48,6 +48,8 @@ export interface WorkloadSpec {
    * so a request evaluates all of them.
    */
   shape: 'wide' | 'dense';
+  /** `wide` only: rules on each action, so `rules / rulesPerAction` actions. Default 10. */
+  rulesPerAction?: number;
   mix: Mix;
   windows: Windows;
   /**
@@ -100,7 +102,8 @@ export function seconds(duration: string): number {
 const duration = (s: number): string => (s % 86400 === 0 ? `${s / 86400}d` : s % 3600 === 0 ? `${s / 3600}h` : s % 60 === 0 ? `${s / 60}m` : `${s}s`);
 
 const agents = (spec: WorkloadSpec): number => (spec.pin === 'principal' ? 1 : spec.agentsPerKey);
-export const toolCount = (spec: WorkloadSpec): number => (spec.shape === 'dense' ? 1 : Math.max(1, Math.ceil(spec.rules / 10)));
+const perAction = (spec: WorkloadSpec): number => spec.rulesPerAction ?? 10;
+export const toolCount = (spec: WorkloadSpec): number => (spec.shape === 'dense' ? 1 : Math.max(1, Math.ceil(spec.rules / perAction(spec))));
 const hotTools = (spec: WorkloadSpec): number => Math.min(HOT_TOOLS, toolCount(spec));
 
 // ---------------------------------------------------------------- schemas
@@ -284,7 +287,7 @@ export function policies(spec: WorkloadSpec): string {
   const templates = TEMPLATES[spec.mix];
   const out: string[] = [];
   for (let r = 0; r < spec.rules; r++) {
-    const tool = spec.shape === 'dense' ? 0 : Math.floor(r / 10);
+    const tool = spec.shape === 'dense' ? 0 : Math.floor(r / perAction(spec));
     const rng = new Rng(mix32(spec.seed, r, 0x51ed));
     out.push(`@id("r${r}")\n${templates[r % templates.length]!(`Tool${tool}`, { ...shape, rng })}`);
   }

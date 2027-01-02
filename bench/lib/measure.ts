@@ -30,11 +30,20 @@ export function baseResult(sc: Scenario, params: ScenarioResult['params']): Scen
 export const specParams = (spec: WorkloadSpec, limits: Limits): ScenarioResult['params'] => ({
   rules: spec.rules, shape: spec.shape, mix: spec.mix, windows: spec.windows, pin: spec.pin,
   maxHorizon: spec.maxHorizon ?? 'none', seed: spec.seed, historyLimit: limits.historyLimit, stepBudget: limits.stepBudget,
+  evaluation: limits.evaluation ?? 'indexed',
 });
+
+/** How the engine says it will evaluate the temporal conditions of its policy set. */
+export function planText(driver: Driver): string {
+  const s = driver.plan().summary;
+  return `${s.conditions} temporal conditions: ${s.indexed} indexed, ${s.partial} partial, ${s.rescan} rescanned`;
+}
 
 // ---------------------------------------------------------------- verdicts
 
 /** Tallies verdicts and digests the first N of them, with their determining rules. */
+/** Prefix lengths at which the digest is kept, so that runs of different lengths can be compared on what they share. */
+const MARKS = new Set([5, 8, 10, 20, 30, 40, 50, 100, 200, 300, 400, 500, 1000, 2000]);
 export class Verdicts {
   decisions = 0; allow = 0; deny = 0; forbidden = 0; errors = 0;
   firstError: string | undefined;
@@ -49,7 +58,7 @@ export class Verdicts {
     else if (!d.allowed && d.rules.length) this.forbidden++;
     this.hash = fnv1a(`${tag}${d.rules.join(',')};`, this.hash);
     this.decisions++;
-    if (this.decisions === 10 || this.decisions === 100 || this.decisions === 1000) this.marks[String(this.decisions)] = this.hex();
+    if (MARKS.has(this.decisions)) this.marks[String(this.decisions)] = this.hex();
   }
   private hex(): string { return this.hash.toString(16).padStart(8, '0'); }
   digest(): Record<string, string> { return { ...this.marks, [String(this.decisions)]: this.hex() }; }
@@ -175,6 +184,26 @@ export function runLatency(sc: LatencyScenario, io: Reporter): ScenarioResult {
   const src = sources(spec);
   const options = engineOptions(src, sc.limits);
 
+  if (sc.expectLoadError !== undefined) {
+    io.phase('loading a policy set that should be refused');
+    const t0 = now();
+    let error: string | undefined;
+    try { buildEngine(options); } catch (e) { error = e instanceof Error ? e.message : String(e); }
+    const ms = round(now() - t0, 1);
+    res.params['loadRefused'] = error !== undefined;
+    res.metrics = { loadRefusedAfterMs: ms };
+    if (error === undefined) {
+      res.status = 'failed';
+      res.notes.push(`the policy set was expected to be refused at load ("${sc.expectLoadError}") and it loaded, in ${ms} ms`);
+    } else if (!error.includes(sc.expectLoadError)) {
+      res.status = 'failed';
+      res.notes.push(`the policy set was refused at load for another reason than "${sc.expectLoadError}": ${error.slice(0, 300)}`);
+    } else {
+      res.notes.push(`refused at load after ${ms} ms, as expected: ${error.slice(0, 300)}`);
+    }
+    return finish();
+  }
+
   io.phase('warm-up');
   warmJit(src, spec, sc.limits, Math.min(2000, sc.budgetMs * 0.05));
 
@@ -201,7 +230,10 @@ export function runLatency(sc: LatencyScenario, io: Reporter): ScenarioResult {
       loadMs.push(now() - t0);
       // Per-event memory is measured from here, so the policy set is not counted against the events.
       const before = first ? memoryAfterGc() : undefined;
-      if (first) policyHeapMB = round((before!.heapUsed - empty!.heapUsed) / MB, 2);
+      if (first) {
+        policyHeapMB = round((before!.heapUsed - empty!.heapUsed) / MB, 2);
+        res.params['plan'] = planText(driver);
+      }
 
       io.phase(`round ${r + 1}/${sc.rounds}: loading ${sc.eventsPerKey} events for each of ${sc.keys} key(s)`);
       const loaded = preload(driver, spec, sc.eventsPerKey, sc.keys, first ? deadline : roundDeadline);
@@ -223,7 +255,12 @@ export function runLatency(sc: LatencyScenario, io: Reporter): ScenarioResult {
         break;
       }
       const at = loaded.reached;
-      for (let w = 0; w < ENGINE_WARMUP; w++) driver.process(requestEvent(spec, keyFor(spec, sc.keys, d), at, d++));
+      for (let w = 0; w < ENGINE_WARMUP; w++) {
+        const t = now();
+        driver.process(requestEvent(spec, keyFor(spec, sc.keys, d), at, d++));
+        // The first decision on a key is where an index is built, when one is used: it is not in the latency figures.
+        if (first && w === 0) res.metrics = { ...res.metrics, firstDecisionMs: round(now() - t) };
+      }
 
       io.phase(`round ${r + 1}/${sc.rounds}: measuring`);
       const stopAt = Math.min(sc.decisions, samples.length + perEngine(sc));
@@ -236,6 +273,9 @@ export function runLatency(sc: LatencyScenario, io: Reporter): ScenarioResult {
         if (now() >= roundDeadline) break;
       }
       if (first) {
+        // Indexes are built on first use, so memory is read again once decisions have been made.
+        const held = res.memory!.retainedEvents + d;
+        if (res.memory!.heapBytesPerEvent > 0) res.metrics = { ...res.metrics, heapBytesPerEventAfterDecisions: Math.round((memoryAfterGc().heapUsed - before!.heapUsed) / held) };
         // Enough for a first report if the budget ends this process before the round completes.
         res.latency = { ...summarize(samples.values()), rounds: [] };
         io.partial(res);

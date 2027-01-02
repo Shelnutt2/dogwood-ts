@@ -1,11 +1,16 @@
 /**
  * Worst-case probes. Each one builds a small adversarial input, measures what
  * the engine does with it, and reports a table. They measure; they do not
- * assert. The CI check (`ci-check.ts`) is where thresholds live.
+ * assert. The scaling-shape check (`compare.ts --shape`) is where thresholds live.
  */
-import { DogwoodError, long, parseTraceLine, type Event, type Options, type Value } from '../../src/index.ts';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import { join } from 'node:path';
+import { DEFAULT_EVENT_SCHEMA, DogwoodError, long, parseTraceLine, type Event, type Options, type Value } from '../../src/index.ts';
 import { UNLIMITED_PER_KEY, buildEngine, type Driver } from './driver.ts';
 import { baseResult } from './measure.ts';
+import { Rng } from './prng.ts';
+import { cliPath, spawnTimed } from './reference.ts';
 import { growthExponent, median, summarize } from './stats.ts';
 import type { ProbeScenario, Reporter, ScenarioResult, Table } from './types.ts';
 import { DEFAULT_SPEC, T0, cedarSchema, eventSchema, historyEvent, makeEvent, record, requestEvent, toTraceLine, type WorkloadSpec } from './workload.ts';
@@ -17,7 +22,7 @@ const act = (name: string) => `Bench::Action::"${name}"`;
 const base = (policies: string, overrides: Partial<Options> = {}): Options =>
   ({ policies, schema: cedarSchema(spec), eventSchema: eventSchema(spec), ...UNLIMITED_PER_KEY, ...overrides });
 
-const login = (i: number): Event => makeEvent(spec, T0 + i, 0, 0, 'Login', 'response', record([['device', 'd0']]), record([['ok', true]]), `l${i}`);
+const login = (i: number, device = 'd0'): Event => makeEvent(spec, T0 + i, 0, 0, 'Login', 'response', record([['device', device]]), record([['ok', true]]), `l${i}`);
 const request = (i: number, memo = 'probe'): Event =>
   makeEvent(spec, T0 + i, 0, 0, 'Tool0', 'request', record([['invoice', 'inv'], ['amount', long(1n)], ['memo', memo]]), undefined, `q${i}`);
 
@@ -33,77 +38,178 @@ const verdict = (r: { allowed: boolean; error: string }) => (r.allowed ? 'allow'
 
 // ---------------------------------------------------------------- step budget
 
-/**
- * `since` re-checks its left side at every step after every anchor, so a
- * history of anchors with no terminator costs about n^2 steps. That is what
- * the step budget is for: measure how long the deny takes to come back.
- */
-function stepBudget(sc: ProbeScenario, res: ScenarioResult): void {
-  const policy = `permit (principal, action == ${act('Tool0')}, resource)
-when temporal { !${act('Logout')}::response{ callerPrincipal: principal } since within 30d ${act('Login')}::response{ callerPrincipal: principal } };`;
-  const n = 4000;
-  const table: Table = { title: `Step-budget exhaustion: open-session \`since\` over ${n} logins and no logout (about n^2 = ${n * n} steps unbudgeted)`, columns: ['stepBudget', 'decision p50 ms', 'max ms', 'outcome'], rows: [] };
-  const budgets: [string, number | undefined][] = [['50,000', 50_000], ['500,000', 500_000], ['5,000,000 (default)', undefined], ['unlimited', Number.MAX_SAFE_INTEGER]];
-  for (const [label, budget] of budgets) {
-    const driver = buildEngine(base(policy, budget === undefined ? {} : { stepBudget: budget }));
-    for (let i = 0; i < n; i++) driver.process(login(i));
-    const runs = Array.from({ length: sc.quick ? 5 : 15 }, (_, r) => timed(driver, request(n + r)));
-    const ms = summarize(runs.map((r) => r.ms));
-    table.rows.push([label, round(ms.p50), round(ms.max), verdict(runs[0]!)]);
-    if (budget === undefined) res.metrics = { ...res.metrics, budgetDenyP50Ms: round(ms.p50), budgetDenyMaxMs: round(ms.max) };
-    if (budget === Number.MAX_SAFE_INTEGER) res.metrics = { ...res.metrics, unbudgetedP50Ms: round(ms.p50) };
-  }
-  res.tables = [table];
+const EVALUATIONS = ['indexed', 'rescan'] as const;
+const evaluationOptions = (e: (typeof EVALUATIONS)[number]): Partial<Options> => (e === 'rescan' ? { incremental: false } : {});
 
-  // Where the cliff is: the fewest logins (with no logout) at which the default budget turns the decision into a deny.
-  const denies = (logins: number): boolean => {
-    const driver = buildEngine(base(policy));
-    for (let i = 0; i < logins; i++) driver.process(login(i));
-    return timed(driver, request(logins)).error.includes('budget');
+/**
+ * How long a decision takes when it is the step budget that ends it, under
+ * the default budget, by both evaluators. The cases are the ones that used to
+ * run for seconds or minutes: `since` re-checking its left side after every
+ * anchor (about n^2 steps), the same with a `formerly` inside (work the old
+ * budget did not count), and three nested windows (about n^3).
+ */
+function stepBudget(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
+  const L = (field = 'callerPrincipal: principal') => `${act('Login')}::response{ ${field} }`;
+  const O = (field = 'callerPrincipal: principal') => `${act('Logout')}::response{ ${field} }`;
+  const permit = `permit (principal, action == ${act('Tool0')}, resource)`;
+  const nested = (a: string, b: string, c: string, extra = '') => `permit (principal, action, resource);
+forbid (principal, action == ${act('Tool0')}, resource) when temporal { exists (d: String). ${extra}formerly within 24h (${L(`input.device: ${a}`)} && formerly within 24h (${L(`input.device: ${b}`)} && ${extra ? 'd != e && ' : ''}formerly within 24h (${L(`input.device: ${c}`)} && formerly within 1s ${O(`input.device: ${c}`)}))) };`;
+  const cases: { name: string; policy: string; sizes: number[]; devices: number }[] = [
+    { name: 'open session: `!Logout since within 30d Login`, n logins and no logout', policy: `${permit}\nwhen temporal { !${O()} since within 30d ${L()} };`, sizes: sc.quick ? [4000] : [4000, 16_000, 64_000], devices: 1 },
+    { name: 'the same with `!(formerly within 1s Logout)` on the left', policy: `${permit}\nwhen temporal { !(formerly within 1s ${O()}) since within 30d ${L()} };`, sizes: sc.quick ? [2000] : [2000, 16_000, 64_000], devices: 1 },
+    { name: 'three nested 24h windows over n logins from one device', policy: nested('d', 'd', 'd'), sizes: sc.quick ? [3000] : [3000, 30_000], devices: 1 },
+    { name: 'three nested 24h windows over n logins from seven devices, nothing to look up by', policy: nested('d', 'e', 'd', 'exists (e: String). '), sizes: sc.quick ? [3000] : [3000, 30_000], devices: 7 },
+  ];
+  const table: Table = {
+    title: 'Time until the decision comes back, default step budget (500,000 steps), by both evaluators',
+    columns: ['case', 'history events', 'evaluation', 'plan', 'decision p50 ms', 'max ms', 'outcome'], rows: [],
   };
-  let lo = 100, hi = n;
-  if (!denies(lo) && denies(hi)) {
+  res.tables = [table];
+  const worst: Record<string, number[]> = { indexed: [], rescan: [] };
+  for (const c of cases) {
+    for (const evaluation of EVALUATIONS) {
+      for (const n of c.sizes) {
+        io.phase(`${c.name} at ${n}, ${evaluation}`);
+        const driver = buildEngine(base(c.policy, evaluationOptions(evaluation)));
+        for (let i = 0; i < n; i++) driver.process(login(i, `d${i % c.devices}`));
+        const runs = Array.from({ length: sc.quick ? 3 : 5 }, (_, r) => timed(driver, request(n + r)));
+        const ms = summarize(runs.map((r) => r.ms));
+        const s = driver.plan().summary;
+        table.rows.push([c.name, n, evaluation, `${s.indexed} indexed, ${s.partial} partial, ${s.rescan} rescanned`, round(ms.p50), round(ms.max), verdict(runs[0]!)]);
+        if (runs.some((r) => r.error.includes('budget'))) worst[evaluation]!.push(ms.max);
+        io.partial(res);
+        // Do not grow a history on which one decision already takes seconds.
+        if (ms.max > 5000) { res.notes.push(`${c.name}, ${evaluation}: not tried above ${n} events, where one decision took ${Math.round(ms.max)} ms`); break; }
+      }
+    }
+  }
+  res.metrics = {};
+  for (const evaluation of EVALUATIONS) {
+    const all = worst[evaluation]!;
+    if (!all.length) { res.notes.push(`${evaluation}: no case ran out of steps`); continue; }
+    res.metrics[`budgetDenyWorstMs_${evaluation}`] = round(Math.max(...all));
+    res.metrics[`budgetDenyBestMs_${evaluation}`] = round(Math.min(...all));
+    res.notes.push(`${evaluation}: the decisions that ran out of steps came back after at most ${round(Math.min(...all))} to ${round(Math.max(...all))} ms (the slowest single decision of each case and size)`);
+  }
+
+  // Where the cliff is: the fewest logins (with no logout) at which the default budget turns the first case into a deny.
+  const top = sc.quick ? 4000 : 64_000;
+  for (const evaluation of EVALUATIONS) {
+    io.phase(`cliff, ${evaluation}`);
+    const denies = (logins: number): boolean => {
+      const driver = buildEngine(base(cases[0]!.policy, evaluationOptions(evaluation)));
+      for (let i = 0; i < logins; i++) driver.process(login(i));
+      return timed(driver, request(logins)).error.includes('budget');
+    };
+    let lo = 100, hi = top;
+    if (denies(lo)) { res.notes.push(`${evaluation}: the open-session rule is denied for budget with only ${lo} logins`); continue; }
+    if (!denies(hi)) { res.notes.push(`${evaluation}: the open-session rule is still decided, not denied for budget, with ${hi} logins and no logout`); continue; }
     while (lo + 1 < hi) { const mid = (lo + hi) >> 1; if (denies(mid)) hi = mid; else lo = mid; }
-    res.metrics = { ...res.metrics, firstBudgetDenyAtLogins: hi };
-    res.notes.push(`with the default budget this policy starts denying every request once the principal has ${hi} logins and no logout inside the window: a deny, as designed, but one that a legitimate long session reaches`);
+    res.metrics[`firstBudgetDenyAtLogins_${evaluation}`] = hi;
+    res.notes.push(`${evaluation}: the open-session rule starts denying every request for budget once the principal has ${hi} logins and no logout inside the window`);
   }
 }
 
-// ---------------------------------------------------------------- scans the budget does not count
+// ---------------------------------------------------------------- how many temporal rules a pinned event schema admits
 
 /**
- * `formerly` walks the whole visible history on every call and counts a step
- * only for events inside its window. Under `since`, which calls it at every
- * step after every anchor, the uncounted work per counted step grows with
- * history, so the time to exhaust a fixed step budget grows with history too.
+ * Five rule shapes over 50 actions, in the namespace of the reference's own
+ * examples, under the default event schema (which pins the caller). The
+ * reference rewrites every temporal condition to a key-local form under a
+ * universal pin and charges the nodes of the rewrite to one budget of
+ * 1,000,000 for the whole policy text; so does this validator. These rules
+ * cost about 200 nodes each, so a set of 10,000 is refused at load by both,
+ * and loads under the same event schema without its pin. The probe shows the
+ * refusal, asks the reference validator the same question when its CLI is
+ * there, and times decisions on the sets that load, by both evaluators.
  */
-function untickedScan(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
-  const policy = `permit (principal, action == ${act('Tool0')}, resource)
-when temporal { !(formerly within 1s ${act('Logout')}::response{ callerPrincipal: principal }) since within 30d ${act('Login')}::response{ callerPrincipal: principal } };`;
-  const table: Table = { title: 'Work the step budget does not count: `!(formerly within 1s X) since within 30d Y` over n anchors, default step budget', columns: ['history events', 'one decision ms', 'outcome'], rows: [] };
-  const points: { x: number; y: number }[] = [];
-  const stopAfterMs = sc.quick ? 3000 : 20_000;
-  for (const n of sc.quick ? [250, 500, 1000, 2000] : [250, 500, 1000, 2000, 4000, 8000, 16000]) {
-    const driver = buildEngine(base(policy));
-    for (let i = 0; i < n; i++) driver.process(login(i));
-    io.phase(`unticked scan at ${n} events`);
-    const r = timed(driver, request(n));
-    table.rows.push([n, round(r.ms, 1), verdict(r)]);
-    points.push({ x: n, y: r.ms });
-    res.tables = [table];
-    io.partial(res);
-    if (r.ms > stopAfterMs) {
-      res.notes.push(`stopped growing the history after a single decision took ${Math.round(r.ms)} ms at ${n} events`);
-      break;
+function ruleLimit(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
+  const A = (i: number) => `App::Action::"A${i}"`;
+  const schema = `namespace App { entity Team; entity User in [Team]; entity Doc;
+ action ${Array.from({ length: 50 }, (_, i) => `"A${i}"`).join(', ')} appliesTo { principal: [User], resource: [Doc], context: { input: { doc: String, amount: Long } } }; }`;
+  const rule = (i: number): string => {
+    const a = A((i * 7) % 50);
+    switch (i % 5) {
+      case 0: return `permit (principal, action == ${a}, resource) when temporal { count_within(1h, ${a}::request{ input.doc: context.input.doc }) <= ${1000 + i} };`;
+      case 1: return `forbid (principal, action == ${a}, resource) when temporal { sum_within(x, 1h, ${a}::request{ input.amount: x }) > ${1_000_000_000 + i} };`;
+      case 2: return `forbid (principal in App::Team::"t${i}", action == ${a}, resource) when { context.input.amount > ${i} };`;
+      case 3: return `forbid (principal, action == ${a}, resource == App::Doc::"d${i}") when temporal { formerly within 2h ${a}::request{ input.doc: "never${i}" } };`;
+      default: return `forbid (principal, action == ${a}, resource) when temporal { ${a}::request{ input.doc: "x${i}" } since within 30m ${a}::request{ input.doc: "y${i}" } };`;
     }
+  };
+  const unpinned = DEFAULT_EVENT_SCHEMA.replaceAll('pin callerPrincipal', 'callerPrincipal').replaceAll(' = principal,', ',');
+  const user: Value = { k: 'entity', type: 'App::User', id: 'u' }, doc: Value = { k: 'entity', type: 'App::Doc', id: 'd' };
+  const event = (ts: number, action: number, docName: string): Event => {
+    const input = (): Value => record([['doc', docName], ['amount', long(1n)]]);
+    return {
+      ts, ns: 'App::Action', action: `A${action}`, kind: 'request',
+      logged: new Map<string, Value>([['input', input()], ['callerPrincipal', user], ['callerResource', doc], ['requestId', 'r'], ['sessionId', 's']]),
+      context: new Map<string, Value>([['input', input()]]), entities: new Map(),
+      principal: { type: 'App::User', id: 'u' }, resource: { type: 'App::Doc', id: 'd' },
+    };
+  };
+  const cli = cliPath();
+  const haveCli = cli !== undefined && existsSync(cli);
+  if (!haveCli) res.notes.push('the reference validator was not asked: set DOGWOOD_CLI or DOGWOOD_REPO (see lib/reference.ts)');
+  const dir = join(process.env['BENCH_SCRATCH'] ?? join(os.tmpdir(), 'dogwood-ts-bench'), 'rule-limit');
+  const table: Table = {
+    title: 'Five rule shapes over 50 actions (200 rules an action at 10,000); 2,000 events on the key',
+    columns: ['rules', 'event schema', 'this validator', 'load ms (min of 3)', 'reference `dogwood validate`', 'plan', 'indexed p50 ms', 'indexed p99 ms', 'rescan p50 ms', 'rescan p99 ms', 'indexed: allow / deny / error'], rows: [],
+  };
+  res.tables = [table];
+  res.metrics = {};
+  const cases: [rules: number, pinned: boolean][] = sc.quick ? [[1000, true], [10_000, true]] : [[10, true], [100, true], [1000, true], [5000, true], [10_000, true], [10_000, false]];
+  for (const [n, pinned] of cases) {
+    const tag = `${n}${pinned ? '' : 'unpinned'}`;
+    io.phase(`rule limit: ${n} rules, ${pinned ? 'default event schema' : 'no pin'}`);
+    const policies = Array.from({ length: n }, (_, i) => rule(i)).join('\n');
+    const options: Options = { schema, policies, ...(pinned ? {} : { eventSchema: unpinned }) };
+    let refused: string | undefined;
+    const loads: number[] = [];
+    for (let k = 0; k < 3 && refused === undefined; k++) {
+      const t = now();
+      try { buildEngine(options); } catch (e) { refused = e instanceof Error ? e.message : String(e); }
+      loads.push(now() - t);
+    }
+    const loadMs = round(Math.min(...loads), 1);
+    let reference = 'not asked';
+    if (haveCli) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'p.dogwood'), policies);
+      writeFileSync(join(dir, 's.cedarschema'), schema);
+      writeFileSync(join(dir, 'e.dwschema'), unpinned);
+      const r = spawnTimed(cli, ['validate', '--policy-schema', join(dir, 's.cedarschema'), ...(pinned ? [] : ['--event-schema', join(dir, 'e.dwschema')]), join(dir, 'p.dogwood')]);
+      const said = `${r.stdout}\n${r.stderr}`.split('\n').map((l) => l.replace(/[^\x20-\x7e]/g, ' ').replace(/\s+/g, ' ').trim()).filter(Boolean);
+      reference = r.ok ? `accepted (${Math.round(r.ms)} ms, whole process)` : `refused: ${(said.find((l) => /budget|exceed/i.test(l)) ?? said[0] ?? 'no message').slice(0, 160)}`;
+      if (r.ok === (refused !== undefined)) res.notes.push(`VALIDATORS DISAGREE at ${n} rules, ${pinned ? 'default event schema' : 'no pin'}: this one ${refused === undefined ? 'accepted' : 'refused'}, the reference ${r.ok ? 'accepted' : 'refused'}`);
+    }
+    const row: (string | number)[] = [n, pinned ? 'default (pins the caller)' : 'default without its pin', refused === undefined ? 'accepted' : `refused: ${refused.slice(0, 160)}`, loadMs, reference];
+    table.rows.push(row);
+    if (refused !== undefined) { res.metrics[`refusedAfterMs@${tag}`] = loadMs; io.partial(res); continue; }
+    res.metrics[`loadMs@${tag}`] = loadMs;
+    const rng = new Rng(n);
+    const make = (i: number): Event => event(Math.floor(i / 10), rng.int(50), `doc${rng.int(100)}`);
+    const measure = (evaluation: (typeof EVALUATIONS)[number], count: number) => {
+      const driver = buildEngine({ ...options, ...evaluationOptions(evaluation), ...(evaluation === 'rescan' ? { stepBudget: Number.MAX_SAFE_INTEGER } : {}) });
+      for (let i = 0; i < 2000; i++) driver.process(make(i));
+      for (let i = 0; i < 20; i++) driver.process(make(2000 + i));
+      const ms: number[] = [];
+      let allow = 0, deny = 0, errors = 0;
+      for (let i = 0; i < count; i++) {
+        const r = timed(driver, make(2020 + i));
+        ms.push(r.ms);
+        if (r.allowed) allow++; else if (r.error) errors++; else deny++;
+      }
+      const p = driver.plan().summary;
+      return { s: summarize(ms), mix: `${allow} / ${deny} / ${errors}`, plan: `${p.indexed} of ${p.conditions} conditions indexed` };
+    };
+    const indexed = measure('indexed', sc.quick ? 300 : 2000), rescan = measure('rescan', n >= 5000 ? 50 : 200);
+    row.push(indexed.plan, round(indexed.s.p50, 3), round(indexed.s.p99, 3), round(rescan.s.p50, 3), round(rescan.s.p99, 3), indexed.mix);
+    res.metrics[`indexedP50Ms@${tag}`] = round(indexed.s.p50, 3);
+    res.metrics[`indexedP99Ms@${tag}`] = round(indexed.s.p99, 3);
+    res.metrics[`rescanP50Ms@${tag}`] = round(rescan.s.p50, 3);
+    io.partial(res);
   }
-  const exhausted = table.rows.filter((r) => String(r[2]).includes('budget'));
-  if (exhausted.length >= 2) {
-    const first = exhausted[0]!, last = exhausted[exhausted.length - 1]!;
-    res.notes.push(`once the step budget is what ends the evaluation, the deny takes ${first[1]} ms at ${first[0]} events and ${last[1]} ms at ${last[0]} events: the budget bounds steps, not time`);
-  }
-  const last = points[points.length - 1]!;
-  res.metrics = { largestHistory: last.x, msAtLargestHistory: round(last.y, 1) };
 }
 
 // ---------------------------------------------------------------- like
@@ -116,7 +222,7 @@ function like(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
     for (let r = 0; r < 3; r++) {
       const one = timed(driver, request(r, input));
       best = Math.min(best, one.ms);
-      what = one.evaluated ? `matched: ${verdict(one)}` : one.error;
+      what = one.evaluated ? `evaluated: ${verdict(one)}` : one.error;
       evaluated &&= one.evaluated;
     }
     return { ms: best, what, evaluated };
@@ -335,9 +441,9 @@ function historyLimit(sc: ProbeScenario, res: ScenarioResult, io: Reporter): voi
 export function runProbe(sc: ProbeScenario, io: Reporter): ScenarioResult {
   const started = now();
   const res = baseResult(sc, { probe: sc.probe, quick: sc.quick });
-  if (sc.probe === 'step-budget') stepBudget(sc, res);
-  else if (sc.probe === 'unticked-scan') untickedScan(sc, res, io);
+  if (sc.probe === 'step-budget') stepBudget(sc, res, io);
   else if (sc.probe === 'like') like(sc, res, io);
+  else if (sc.probe === 'rule-limit') ruleLimit(sc, res, io);
   else if (sc.probe === 'nesting') nesting(sc, res, io);
   else historyLimit(sc, res, io);
   res.wallMs = Math.round(now() - started);

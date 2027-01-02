@@ -5,7 +5,12 @@ import type { WorkloadSpec } from './workload.ts';
 
 /** `default` leaves the engine option unset; `raised` lifts it out of the way so it is not what is measured. */
 /** `historyLimit: 'raised'` lifts every retention limit (events and bytes per key, and the in-memory store's caps), not only `Options.historyLimit`. */
-export interface Limits { historyLimit: 'default' | 'raised'; stepBudget: 'default' | 'raised' }
+/**
+ * `evaluation`: `indexed` is the engine's default (`incremental: true`: plans over per-key indexes and a policy index);
+ * `rescan` is `incremental: false`, the evaluator from before incremental evaluation, which walks the window and
+ * considers every policy. Absent means `indexed`.
+ */
+export interface Limits { historyLimit: 'default' | 'raised'; stepBudget: 'default' | 'raised'; evaluation?: 'indexed' | 'rescan' }
 export const DEFAULT_LIMITS: Limits = { historyLimit: 'default', stepBudget: 'default' };
 
 interface Base {
@@ -25,6 +30,8 @@ export interface LatencyScenario extends Base {
   /** Measured decisions wanted per round. */
   decisions: number;
   rounds: number;
+  /** The policy set is expected to be refused at load with an error containing this; loading it is then the failure. */
+  expectLoadError?: string;
 }
 export interface StreamScenario extends Base {
   kind: 'stream';
@@ -49,7 +56,7 @@ export interface WorkersScenario extends Base {
 }
 export interface ProbeScenario extends Base {
   kind: 'probe';
-  probe: 'step-budget' | 'unticked-scan' | 'like' | 'nesting' | 'history-limit';
+  probe: 'step-budget' | 'like' | 'nesting' | 'history-limit' | 'rule-limit';
   /** Smaller sizes, for `--quick`. */
   quick: boolean;
 }
@@ -67,8 +74,12 @@ export interface PostgresScenario extends Base {
   eventsPerKey: number;
   keys: number;
   clients: number;
-  /** Worker threads the clients are spread over, each with its own engine and pool; 0 keeps them all in one thread. */
-  threads: number;
+  /** Separate operating-system processes the clients are spread over, each with its own engine, window cache and pool; 0 keeps them all in the scenario's own process. */
+  processes: number;
+  /** The engine's per-process window cache, which is also what indexes are kept on. Off is `cache: false`: every decision reads and rescans its key's window. */
+  cache: boolean;
+  /** Retention limits lifted on the engine (a key above 100,000 events or 64 MiB). */
+  raiseLimits?: boolean;
   /** Every client writes to key 0. Otherwise no two calls in flight share a key. */
   hot: boolean;
   /** `latency`: decisions measured. `writers`: events sent, over all clients. */

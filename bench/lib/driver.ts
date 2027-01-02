@@ -11,7 +11,7 @@ import { Engine, MemoryStore, type Event, type Options, type Outcome } from '../
 import type { Limits } from './types.ts';
 import { cedarSchema, eventSchema, policies, type WorkloadSpec } from './workload.ts';
 
-export interface Driver { process(ev: Event): Outcome }
+export interface Driver { process(ev: Event): Outcome; plan(): ReturnType<Engine['plan']> }
 
 /** Large enough that no limit is reached by any scenario. */
 const RAISED = Number.MAX_SAFE_INTEGER;
@@ -37,18 +37,19 @@ export function engineOptions(src: Sources, limits: Limits, overrides: Partial<O
   const options: Options = { ...src };
   if (limits.historyLimit === 'raised') Object.assign(options, UNLIMITED_PER_KEY);
   if (limits.stepBudget === 'raised') options.stepBudget = RAISED;
+  if (limits.evaluation === 'rescan') options.incremental = false;
   return { ...options, ...overrides };
 }
 
 /**
- * Test hooks for the CI check, read once from the environment. They slow the
+ * Test hooks for the scaling-shape check, read once from the environment. They slow the
  * benchmark's calls into the engine from outside; nothing under `src/` changes.
  *
  * - `BENCH_INJECT_SLOWDOWN=<factor>`: every `process` call takes `factor`
  *   times as long (a uniform regression).
- * - `BENCH_INJECT_QUADRATIC=1`: every decision also spins for 10 ns times the
- *   square of the number of events already seen (a complexity regression:
- *   nothing at a few hundred events, dominant at a few thousand).
+ * - `BENCH_INJECT_QUADRATIC=1`: every decision also spins for 0.1 ns times
+ *   the square of the number of events already seen (a complexity regression:
+ *   nothing at a few hundred events, 10 ms at 10,000, a second at 100,000).
  */
 const slowdown = Number(process.env['BENCH_INJECT_SLOWDOWN'] ?? '1');
 const quadratic = process.env['BENCH_INJECT_QUADRATIC'] === '1';
@@ -61,12 +62,13 @@ class Slowed implements Driver {
   private seen = 0;
   private inner: Engine;
   constructor(inner: Engine) { this.inner = inner; }
+  plan(): ReturnType<Engine['plan']> { return this.inner.plan(); }
   process(ev: Event): Outcome {
     const start = performance.now();
     const out = this.inner.process(ev);
     const took = performance.now() - start;
     if (slowdown > 1) spinUntil(start + took * slowdown);
-    if (quadratic && out.decision) spinUntil(performance.now() + this.seen * this.seen * 1e-5);
+    if (quadratic && out.decision) spinUntil(performance.now() + this.seen * this.seen * 1e-7);
     this.seen++;
     return out;
   }

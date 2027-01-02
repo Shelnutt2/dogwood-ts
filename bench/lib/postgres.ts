@@ -23,10 +23,11 @@
  * Without `DOGWOOD_PG_URL` the scenarios report `skipped` and say why.
  */
 import { randomBytes } from 'node:crypto';
-import { Worker } from 'node:worker_threads';
+import { fork, type ChildProcess } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import type { Event } from '../../src/index.ts';
 import { PostgresEngine, type PgClient, type PgPool, type PostgresOutcome } from '../../src/postgres.ts';
-import { sources } from './driver.ts';
+import { UNLIMITED_PER_KEY, sources } from './driver.ts';
 import { peakRss } from './machine.ts';
 import { Verdicts, baseResult, noteVerdicts, roundSummary, specParams } from './measure.ts';
 import { Samples, summarize } from './stats.ts';
@@ -67,8 +68,14 @@ function counting(inner: PgPool): { pool: PgPool; statements: () => number } {
   return { pool, statements: () => n };
 }
 
-function engineFor(spec: WorkloadSpec, pool: PgPool, prefix: string): PostgresEngine {
-  return new PostgresEngine(sources(spec), { pool, prefix });
+export interface EngineChoice { cache: boolean; raiseLimits: boolean }
+/**
+ * Cache on is the engine as it comes. Cache off is `cache: false`, with the step budget lifted so that rescanning a
+ * large window finishes and can be timed (under the default budget it is denied).
+ */
+function engineFor(spec: WorkloadSpec, pool: PgPool, prefix: string, choice: EngineChoice): PostgresEngine {
+  const options = { ...sources(spec), ...(choice.raiseLimits ? UNLIMITED_PER_KEY : {}), ...(choice.cache ? {} : { stepBudget: Number.MAX_SAFE_INTEGER }) };
+  return new PostgresEngine(options, choice.cache ? { pool, prefix } : { pool, prefix, cache: false });
 }
 
 // ---------------------------------------------------------------- the measured clients
@@ -77,7 +84,8 @@ export interface PgJob {
   url: string;
   prefix: string;
   spec: WorkloadSpec;
-  /** Indexes of the clients this thread runs, out of `totalClients`. */
+  choice: EngineChoice;
+  /** Indexes of the clients this process runs, out of `totalClients`. */
   clients: number[];
   totalClients: number;
   /** Keys in the store. Client c works on the keys k with k % totalClients == c, or all on key 0 when `hot`. */
@@ -134,34 +142,37 @@ async function runClients(job: PgJob, engine: PostgresEngine, ready: () => Promi
   return done;
 }
 
-/** Body of one client thread (`bench/pg-worker.ts`): its own pool and engine on the shared store. */
+/** Body of one client process (`bench/pg-worker.ts`): its own pool, engine and window cache on the shared store. */
 export async function pgWorkerMain(job: PgJob, ready: () => Promise<void>): Promise<PgDone> {
   const pool = await openPool(job.url, job.clients.length);
   try {
-    return await runClients(job, engineFor(job.spec, pool, job.prefix), ready);
+    return await runClients(job, engineFor(job.spec, pool, job.prefix, job.choice), ready);
   } finally {
     await pool.end().catch(() => undefined);
   }
 }
 
-function inThreads(jobs: PgJob[]): { ready: Promise<void>; go: () => void; done: Promise<PgDone[]>; stop: () => Promise<unknown> } {
-  const workers: Worker[] = [];
+function inProcesses(jobs: PgJob[]): { ready: Promise<void>; go: () => void; done: Promise<PgDone[]>; stop: () => void } {
+  const children: ChildProcess[] = [];
   const readied: Promise<void>[] = [], finished: Promise<PgDone>[] = [];
   for (const job of jobs) {
-    const worker = new Worker(new URL('../pg-worker.ts', import.meta.url), { workerData: job });
-    workers.push(worker);
-    let markReady!: () => void, markDone!: (d: PgDone) => void, fail!: (e: unknown) => void;
+    // `advanced` serialization carries the typed arrays of latencies back as they are.
+    const child = fork(fileURLToPath(new URL('../pg-worker.ts', import.meta.url)), [], { serialization: 'advanced', stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+    children.push(child);
+    let markReady!: () => void, markDone!: (d: PgDone) => void, fail!: (e: unknown) => void, finishedOk = false;
     readied.push(new Promise<void>((ok) => { markReady = ok; }));
     finished.push(new Promise<PgDone>((ok, bad) => { markDone = ok; fail = bad; }));
-    worker.on('message', (m: { type: 'ready' } | { type: 'done'; done: PgDone }) => { if (m.type === 'ready') markReady(); else markDone(m.done); });
-    worker.on('error', fail);
+    child.on('message', (m: { type: 'ready' } | { type: 'done'; done: PgDone }) => { if (m.type === 'ready') markReady(); else { finishedOk = true; markDone(m.done); } });
+    child.on('error', fail);
+    child.on('exit', (code, signal) => { if (!finishedOk) fail(new Error(`a client process ended with ${signal ? `signal ${signal}` : `exit code ${code}`} before reporting`)); });
+    child.send(job);
   }
   const done = Promise.all(finished);
   return {
     ready: Promise.race([Promise.all(readied).then(() => undefined), done.then(() => undefined)]),
-    go: () => { for (const w of workers) w.postMessage('go'); },
+    go: () => { for (const c of children) c.send('go'); },
     done,
-    stop: () => Promise.all(workers.map((w) => w.terminate())),
+    stop: () => { for (const c of children) if (c.exitCode === null && c.signalCode === null) c.kill('SIGKILL'); },
   };
 }
 
@@ -174,7 +185,7 @@ export async function runPostgres(sc: PostgresScenario, io: Reporter): Promise<S
   const deadline = started + sc.budgetMs * 0.9;
   const spec: WorkloadSpec = { ...sc.spec, windowEvents: sc.eventsPerKey + (sc.test === 'writers' ? Math.ceil(sc.operations / (sc.hot ? 1 : sc.keys)) : 0) };
   const res = baseResult(sc, {
-    ...specParams(spec, DEFAULT_LIMITS), test: sc.test, eventsPerKey: sc.eventsPerKey, keys: sc.keys, clients: sc.clients, threads: sc.threads,
+    ...specParams(spec, DEFAULT_LIMITS), test: sc.test, eventsPerKey: sc.eventsPerKey, keys: sc.keys, clients: sc.clients, processes: sc.processes, cache: sc.cache, evaluation: sc.cache ? 'indexed' : 'rescan',
     hotKey: sc.hot, operations: sc.operations, requestShare: sc.requestShare,
   });
   const finish = () => { res.wallMs = round(now() - started, 0); return res; };
@@ -186,7 +197,7 @@ export async function runPostgres(sc: PostgresScenario, io: Reporter): Promise<S
   }
   let pool: Pool;
   try {
-    pool = await openPool(url, Math.max(16, sc.threads ? 4 : sc.clients));
+    pool = await openPool(url, Math.max(16, sc.processes ? 4 : sc.clients));
   } catch (e) {
     res.status = 'skipped';
     res.notes.push(`the \`pg\` driver could not be loaded (${e instanceof Error ? e.message : String(e)}): run \`npm ci\``);
@@ -205,7 +216,8 @@ export async function runPostgres(sc: PostgresScenario, io: Reporter): Promise<S
       + (durable ? 'commits wait for the write-ahead log to reach disk' : 'test settings, a commit does not wait for the disk, so these figures leave out what a durable commit costs'));
 
     const counted = counting(pool);
-    const engine = engineFor(spec, counted.pool, prefix);
+    const choice: EngineChoice = { cache: sc.cache, raiseLimits: sc.raiseLimits === true };
+    const engine = engineFor(spec, counted.pool, prefix, choice);
     await engine.migrate();
     migrated = true;
 
@@ -273,23 +285,36 @@ export async function runPostgres(sc: PostgresScenario, io: Reporter): Promise<S
       decisionMs = decisions.values();
       appendMs = appends.values();
       res.metrics = { statementsPerDecision: round(perDecision, 2), statementsPerAppend: round(appends.length ? (counted.statements() - beforeAppends) / appends.length : 0, 2) };
+      if (sc.cache && now() < deadline) {
+        // What a decision costs when another process has written to the key since this one last looked: the cached window is stale and is read again.
+        io.phase('measuring the decision after another engine wrote to the key');
+        const other = engineFor(spec, pool, prefix, { cache: false, raiseLimits: choice.raiseLimits });
+        const stale: number[] = [];
+        for (let k = 0; k < 3 && now() < deadline; k++) {
+          see(await other.process(historyEvent(spec, 0, sc.eventsPerKey + sc.appends + k)));
+          const t = now();
+          see(await engine.process(requestEvent(spec, 0, sc.eventsPerKey, 2_000_000 + k)));
+          stale.push(now() - t);
+        }
+        if (stale.length) res.metrics['staleCacheDecisionMs'] = round(stale.sort((x, y) => x - y)[stale.length >> 1]!);
+      }
       if (decisions.length < sc.operations || appends.length < sc.appends) {
         res.status = 'partial';
         res.notes.push(`completed ${decisions.length} of ${sc.operations} decisions and ${appends.length} of ${sc.appends} appends within the ${sc.budgetMs / 1000}s budget`);
       }
     } else {
       const left = Math.max(1000, deadline - now());
-      const threads = Math.max(1, sc.threads);
-      const jobs: PgJob[] = Array.from({ length: threads }, (_, t) => ({
-        url, prefix, spec, totalClients: sc.clients, keys: sc.keys, hot: sc.hot, eventsPerKey: sc.eventsPerKey,
-        clients: Array.from({ length: sc.clients }, (_, c) => c).filter((c) => c % threads === t),
-        operations: Math.ceil(sc.operations / threads), requestShare: sc.requestShare, budgetMs: left,
+      const processes = Math.max(1, sc.processes);
+      const jobs: PgJob[] = Array.from({ length: processes }, (_, t) => ({
+        url, prefix, spec, choice, totalClients: sc.clients, keys: sc.keys, hot: sc.hot, eventsPerKey: sc.eventsPerKey,
+        clients: Array.from({ length: sc.clients }, (_, c) => c).filter((c) => c % processes === t),
+        operations: Math.ceil(sc.operations / processes), requestShare: sc.requestShare, budgetMs: left,
       }));
       let done: PgDone[];
-      io.phase(`measuring ${sc.clients} client(s)${sc.threads ? ` in ${sc.threads} threads` : ''}`);
+      io.phase(`measuring ${sc.clients} client(s)${sc.processes ? ` in ${sc.processes} processes` : ''}`);
       const t0 = now();
-      if (sc.threads) {
-        const run = inThreads(jobs);
+      if (sc.processes) {
+        const run = inProcesses(jobs);
         try {
           await run.ready;
           const go = now();
@@ -297,12 +322,12 @@ export async function runPostgres(sc: PostgresScenario, io: Reporter): Promise<S
           done = await run.done;
           wallMs = now() - go;
         } finally {
-          await run.stop();
+          run.stop();
         }
       } else {
         const clientPool = await openPool(url, sc.clients);
         try {
-          done = [await runClients(jobs[0]!, engineFor(spec, clientPool, prefix), () => Promise.resolve())];
+          done = [await runClients(jobs[0]!, engineFor(spec, clientPool, prefix, choice), () => Promise.resolve())];
           wallMs = now() - t0;
         } finally {
           await clientPool.end().catch(() => undefined);

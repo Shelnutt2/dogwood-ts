@@ -6,6 +6,12 @@
  *   node --expose-gc bench/run.ts --only history-mixed,probe   scenarios whose id contains one of these
  *   node --expose-gc bench/run.ts --list     print scenario ids and exit
  *   node --expose-gc bench/run.ts --out <file.json>
+ *   node --expose-gc bench/run.ts --quick --shape bench/shape-baseline.json
+ *       then check the run's scaling shape against the committed baseline
+ *       (lib/shape.ts) and exit with status 1 if it fails. Scenarios behind a
+ *       failed check are run again, up to twice, before it counts: a timing
+ *       ratio can be spoiled by one busy moment on a shared machine, and a
+ *       real regression fails every time.
  *
  * Environment: BENCH_BUDGET_SCALE (multiplies every budget), BENCH_RSS_CAP_MB
  * (memory cap while loading history, default 2600), and for the reference
@@ -22,7 +28,7 @@
  * beside it, and prints the summary.
  */
 import { fork } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REPO_ROOT, loadAverage, machine } from './lib/machine.ts';
@@ -31,12 +37,15 @@ import { runPostgres } from './lib/postgres.ts';
 import { runProbe } from './lib/probes.ts';
 import { runReference } from './lib/reference.ts';
 import { oneLine, renderMarkdown } from './lib/report.ts';
+import { checkShape, type ShapeBaseline } from './lib/shape.ts';
 import type { ChildMessage, Reporter, RunFile, Scenario, ScenarioResult } from './lib/types.ts';
 import { WORKLOAD_VERSION } from './lib/workload.ts';
 import { matrix } from './scenarios.ts';
 
 const SELF = fileURLToPath(import.meta.url);
 const GRACE_MS = 8000;
+/** How many times the scaling-shape check may be attempted before a failure counts. */
+const SHAPE_ATTEMPTS = 3;
 
 async function runScenario(sc: Scenario, io: Reporter): Promise<ScenarioResult> {
   switch (sc.kind) {
@@ -141,6 +150,25 @@ async function main(): Promise<void> {
   console.error(`\nwrote ${out}\n      ${out.replace(/\.json$/, '')}.md`);
   const bad = results.filter((r) => r.status === 'failed');
   if (bad.length) { console.error(`${bad.length} scenario(s) failed: ${bad.map((r) => r.id).join(', ')}`); process.exit(1); }
+
+  const baselinePath = value('--shape');
+  if (baselinePath !== undefined) {
+    const baseline = JSON.parse(readFileSync(baselinePath, 'utf8')) as ShapeBaseline;
+    let report = checkShape(baseline, run);
+    for (let attempt = 2; !report.ok && report.retry.length && attempt <= SHAPE_ATTEMPTS; attempt++) {
+      console.log(`\n${report.text}\n\nattempt ${attempt} of ${SHAPE_ATTEMPTS}: running again ${report.retry.join(', ')}`);
+      for (const id of report.retry) {
+        const sc = all.scenarios.find((s) => s.id === id);
+        if (!sc) continue;
+        const again = await inProcess(sc);
+        console.error(`  ${id} ... ${oneLine(again)}`);
+        run.results[run.results.findIndex((r) => r.id === id)] = again;
+      }
+      report = checkShape(baseline, run);
+    }
+    console.log(`\n${report.text}`);
+    if (!report.ok) process.exit(1);
+  }
 }
 
 if (process.argv.includes('--child')) child();

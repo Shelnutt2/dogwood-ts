@@ -42,14 +42,14 @@ const scratch = () => {
 
 // ---------------------------------------------------------------- reference CLI
 
-function cliPath(): string | undefined {
+export function cliPath(): string | undefined {
   const explicit = process.env['DOGWOOD_CLI'];
   if (explicit) return explicit;
   const repo = process.env['DOGWOOD_REPO'];
   return repo ? join(repo, 'target', 'release', 'dogwood') : undefined;
 }
 
-function spawnTimed(cmd: string, args: string[]): { ms: number; stdout: string; ok: boolean; stderr: string } {
+export function spawnTimed(cmd: string, args: string[]): { ms: number; stdout: string; ok: boolean; stderr: string } {
   const t = now();
   const r = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'pipe'] });
   return { ms: now() - t, stdout: r.stdout ?? '', ok: r.status === 0, stderr: (r.stderr ?? '').slice(0, 300) };

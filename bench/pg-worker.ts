@@ -1,13 +1,12 @@
-/** Entry point of one Postgres client thread (see `runPostgres` in `lib/postgres.ts`). */
-import { parentPort, workerData } from 'node:worker_threads';
+/** Entry point of one Postgres client process (see `runPostgres` in `lib/postgres.ts`). */
 import { pgWorkerMain, type PgJob } from './lib/postgres.ts';
 
-const port = parentPort;
-if (!port) throw new Error('bench/pg-worker.ts runs only as a worker thread');
+if (!process.send) throw new Error('bench/pg-worker.ts runs only as a child process of a Postgres scenario');
+const send = (m: unknown) => new Promise<void>((sent) => { process.send!(m, () => sent()); });
+const next = <T>() => new Promise<T>((got) => { process.once('message', (m) => got(m as T)); });
 
-const ready = () => new Promise<void>((go) => {
-  port.once('message', () => go());
-  port.postMessage({ type: 'ready' });
-});
-const done = await pgWorkerMain(workerData as PgJob, ready);
-port.postMessage({ type: 'done', done }, [done.decisionMs.buffer as ArrayBuffer, done.appendMs.buffer as ArrayBuffer]);
+const job = await next<PgJob>();
+const ready = async () => { const go = next<string>(); await send({ type: 'ready' }); await go; };
+const done = await pgWorkerMain(job, ready);
+await send({ type: 'done', done });
+process.exit(0);

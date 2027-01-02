@@ -385,12 +385,15 @@ jobs:
         if: always()
         run: scripts/pg-test-cluster.sh stop
 
-  # A tripwire for large performance regressions, not a benchmark. It compares
-  # deterministic step counts with recorded values, measures how decision time
-  # grows with history inside this one run, and times the engine in units of a
-  # calibration loop run in the same process. No threshold is in milliseconds,
-  # so a slow or busy runner does not fail it. docs/performance.md says what
-  # each line of its output means and how to re-record the baselines.
+  # A tripwire for performance regressions that change how cost scales, not a
+  # benchmark. It runs the quick benchmark suite and compares ratios measured
+  # inside that one run (a decision on a large key against a small one, on a
+  # large rule set against a small one, among many keys against alone) with
+  # the ratios recorded in bench/shape-baseline.json. No threshold is in
+  # milliseconds, so a slow or busy runner does not fail it. The Postgres
+  # scenarios report themselves as skipped here: the postgres job has the
+  # server. docs/performance.md says what each line of the output means and
+  # how to record the baseline again.
   bench:
     name: Performance regression check
     runs-on: ubuntu-24.04
@@ -412,7 +415,7 @@ jobs:
       - name: Install dev dependencies from the lockfile, without lifecycle scripts
         run: npm ci --ignore-scripts
 
-      - name: Check step counts, scaling and calibrated time against the recorded baselines
+      - name: Run the quick benchmark suite and check its scaling shape against the recorded baseline
         run: npm run bench:ci
 
   passed:

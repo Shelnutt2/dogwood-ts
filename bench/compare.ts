@@ -9,17 +9,35 @@
  * input: a change there is a change in behaviour, not in speed, and makes
  * this command exit with status 1 unless one side was failing with errors
  * (for example an exhausted step budget) or `--allow-verdict-changes` is given.
+ *
+ *   node bench/compare.ts --shape bench/shape-baseline.json <run.json>
+ *
+ * The scaling-shape check that CI runs (lib/shape.ts): ratios inside one run
+ * against the committed baseline. Exits with status 1 when a ratio is more
+ * than the baseline's tolerance times the recorded one, when the two
+ * evaluators disagree on a verdict, or when a scenario it needs is missing.
+ *
+ *   node bench/compare.ts --record-shape bench/shape-baseline.json <run.json> [<run.json> ...] [--tolerance 4]
+ *
+ * Writes the baseline from runs on one commit: the median of each ratio.
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { STATUS_TEXT, fmt, table } from './lib/report.ts';
+import { checkShape, recordShape, type ShapeBaseline } from './lib/shape.ts';
 import type { RunFile, ScenarioResult } from './lib/types.ts';
 
 const args = process.argv.slice(2);
-const files = args.filter((a) => !a.startsWith('--'));
-if (files.length !== 2) {
-  console.error('usage: node bench/compare.ts <before.json> <after.json> [--allow-verdict-changes]');
+const toleranceAt = args.indexOf('--tolerance');
+const toleranceGiven = toleranceAt >= 0 ? Number(args[toleranceAt + 1]) : undefined;
+const files = args.filter((a, i) => !a.startsWith('--') && (toleranceAt < 0 || i !== toleranceAt + 1));
+const shape = args.includes('--shape'), record = args.includes('--record-shape');
+const usage = (): never => {
+  console.error('usage: node bench/compare.ts <before.json> <after.json> [--allow-verdict-changes]\n'
+    + '       node bench/compare.ts --shape <baseline.json> <run.json>\n'
+    + '       node bench/compare.ts --record-shape <baseline.json> <run.json> [<run.json> ...] [--tolerance <factor>]');
   process.exit(2);
-}
+};
+if (shape || record ? files.length < 2 || (shape && files.length !== 2) : files.length !== 2) usage();
 const load = (path: string): RunFile => {
   try {
     const run = JSON.parse(readFileSync(path, 'utf8')) as RunFile;
@@ -30,6 +48,28 @@ const load = (path: string): RunFile => {
     process.exit(2);
   }
 };
+if (shape) {
+  let baseline: ShapeBaseline;
+  try {
+    baseline = JSON.parse(readFileSync(files[0]!, 'utf8')) as ShapeBaseline;
+    if (baseline.format !== 'dogwood-ts-bench-shape/1') throw new Error('not a scaling-shape baseline');
+  } catch (err) {
+    console.error(`cannot read ${files[0]}: ${(err as Error).message}`);
+    process.exit(2);
+  }
+  const report = checkShape(baseline, load(files[1]!));
+  console.log(report.text);
+  process.exit(report.ok ? 0 : 1);
+}
+if (record) {
+  // The default tolerance is argued in docs/performance.md, from the spread of each ratio over repeated runs.
+  const baseline = recordShape(files.slice(1).map(load), toleranceGiven !== undefined && toleranceGiven > 1 ? toleranceGiven : 4);
+  writeFileSync(files[0]!, JSON.stringify(baseline, null, 1) + '\n');
+  console.log(`wrote ${files[0]} from ${files.length - 1} run(s):`);
+  for (const [name, r] of Object.entries(baseline.ratios)) console.log(`  ${name}: ${r.ratio}x (${r.low} to ${r.high}), limit ${fmt(r.ratio * baseline.tolerance, 3)}x`);
+  process.exit(0);
+}
+
 /** A per-event figure of zero or less means "not measured" (too few events retained to divide by). */
 const perEvent = (n: number | undefined): number | undefined => (n !== undefined && n > 0 ? n : undefined);
 const [before, after] = [load(files[0]!), load(files[1]!)];
