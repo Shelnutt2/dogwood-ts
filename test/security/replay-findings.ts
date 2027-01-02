@@ -391,6 +391,28 @@ const secondPass: Finding[] = [
     },
   },
   {
+    id: 'G-32 (a store without openGap)',
+    observed: 'over a caller\'s store that has `record` and no gap methods, a response refused for its timestamp was reported with `gapError` and the Write after it was `recorded=true ALLOW`, under the default `onHistoryGap: \'deny\'`',
+    async replay() {
+      const bare = () => { const inner = new MemoryStore(); return { record: (r: Parameters<MemoryStore['record']>[0]) => inner.record(r) }; };
+      const e = new Engine({ ...guarded, store: bare() });
+      e.process(pay(10, 'a', 1));
+      const lost = e.process(approved(9, 'a'));
+      const sync = e.process(pay(11, 'a', 1));
+      const later = await e.processAsync(pay(12, 'a', 1));
+      const other = e.process(pay(12, 'b', 1));
+      const held = e.gap(keyOf('a'));
+      const cleared = e.process(pay(11 + 7200 + 1, 'a', 1));
+      const report = new Engine({ ...guarded, store: bare(), onHistoryGap: 'report' });
+      report.process(pay(10, 'a', 1));
+      report.process(approved(9, 'a'));
+      const reported = report.process(pay(11, 'a', 1));
+      const ok = !lost.recorded && lost.gapError?.held === true && sync.recorded && sync.decision?.code === 'history-gap' && later.decision?.code === 'history-gap'
+        && ALLOWED(other) && held?.at === 11 && held.clearsAt === 7212 && ALLOWED(cleared) && e.gaps().length === 0 && ALLOWED(reported) && report.gaps().length === 0;
+      return { ok, now: `the response is refused (${lost.reason}) with gapError.held=${lost.gapError?.held}: the engine keeps the gap itself; the Write after it is ${verdict(sync)} by process and ${verdict(later)} by processAsync, another key is ${verdict(other)}; the gap is dated by the next event on the key (at ${held?.at}, clears at ${held?.clearsAt}) and the Write at ${11 + 7200 + 1} is ${verdict(cleared)}; under onHistoryGap 'report' the Write is ${verdict(reported)}, as before` };
+    },
+  },
+  {
     id: 'G-34',
     observed: 'MemoryStore.events(key) returned the stored objects: after changing one, `incremental: true` answered ALLOW [0] and `incremental: false` DENY [1]',
     replay() {

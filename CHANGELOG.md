@@ -151,7 +151,8 @@ Nothing has been published to npm yet.
   `parseTrace` and `parseTraceLine` read.
 - Postgres: `PostgresOptions.gapLockTimeoutMs` (default ten times
   `lockTimeoutMs`) and `maxPendingGaps` (default 10,000);
-  `engine.pendingGaps()` and `engine.close()`; `Outcome.gapError.pending`;
+  `engine.pendingGaps()` and `engine.close()`; `Outcome.gapError.pending`
+  (and `Outcome.gapError.held`, for a store without `openGap`);
   the `PendingGap` type, `GapNotRecordedError`, `DEFAULT_MAX_PENDING_GAPS`
   and `MAX_PENDING_GAP_CHARS`; a `size` column on the events table.
 - `engine.prune(now, { dropEmptyKeys? })` for the in-memory store.
@@ -235,6 +236,15 @@ own behaviour (`onHistoryGap: 'report'`).
   instead of being dropped, and with no pins every refused event that is not
   a request opens the gap. Requests that were allowed in those three
   situations are now denied.
+- **A store that tracks no gaps no longer fails open.** Over a caller's
+  store with no `openGap` (or one whose `openGap` threw), a refused history
+  event was reported with `gapError` and the next decision on its key was
+  allowed, under `onHistoryGap: 'deny'`. The engine now keeps such a gap
+  itself and denies on its account (`gapError.held`; `engine.gaps()`,
+  `engine.gap(key)`, `engine.acknowledgeGap(key)` and `engine.prune(now)`
+  include it). It is that engine's alone and does not outlive the process:
+  docs/stores.md has the store author's contract. `engine.acknowledgeGap`
+  no longer throws over such a store. `onHistoryGap: 'report'` is unchanged.
 - **`MemoryStore.events()` returns copies** (G-34), and so does `plan()`.
   Changing a returned event used to change history, and differently for the
   indexed and the rescanning evaluator.

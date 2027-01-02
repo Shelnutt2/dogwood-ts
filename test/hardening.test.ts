@@ -7,7 +7,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { isIn, MAX_HIERARCHY_STEPS } from '../src/cedar.ts';
 import { authorize } from '../src/engine.ts';
-import { CedarEvaluationError, DogwoodError, Engine, EngineLimitError, MemoryStore, estimateBytes, long, parseTraceLine, type Event, type HistoryGap, type Options, type Outcome, type Value } from '../src/index.ts';
+import { CedarEvaluationError, DogwoodError, Engine, EngineLimitError, MemoryStore, estimateBytes, long, parseTraceLine, type Event, type HistoryGap, type HistoryStore, type Options, type Outcome, type Value } from '../src/index.ts';
+import { MAX_HELD_GAPS } from '../src/held-gaps.ts';
 import { decodeEvent, encodeEvent } from '../src/codec.ts';
 import { KeyedQueue } from '../src/keyed-queue.ts';
 import { MAX_EXPANSION_NODES } from '../src/macros.ts';
@@ -482,7 +483,8 @@ test('G-04: acknowledgeGap clears a gap, which never clears by itself without ma
   assert.equal(e.acknowledgeGap(keyOf('never seen')), null);
   assert.equal(e.process(pay(2 ** 40, 'a', 1)).decision!.allowed, true);
   assert.equal(asked, 1);
-  assert.throws(() => new Engine({ ...options, store: { record: () => ({ recorded: false, reason: 'no' }) } }).acknowledgeGap('k'), /does not track gaps/);
+  // Over a store that tracks no gaps the engine keeps them itself, so there is always something to ask.
+  assert.equal(new Engine({ ...options, store: { record: () => ({ recorded: false, reason: 'no' }) } }).acknowledgeGap('k'), null);
 
   // 'report': exactly what the engine did before there were gaps, and what the reference does.
   const reporting = new Engine({ ...options, onHistoryGap: 'report' });
@@ -789,6 +791,126 @@ test('G-32: a gap is dated by the lost event when its timestamp can be trusted, 
   pruned.process(approved(0, 'a'));
   pruned.prune(9000);
   assert.deepEqual(pruned.gap(keyOf('a')), { key: keyOf('a'), cause: 'timestamp went backwards', count: 1, at: 9000, clearsAt: 12_601 });
+});
+
+test('a store that tracks no gaps: the engine keeps the gap of a lost history event itself and denies, by process and by processAsync', async () => {
+  /** A store with `record` and nothing else: what a caller's own store is before it takes part in gap tracking. */
+  const bare = (): HistoryStore => { const inner = new MemoryStore(); return { record: (r) => inner.record(r) }; };
+  const a = keyOf('a');
+  const refusals: string[] = [];
+  const e = new Engine({ ...guarded, store: bare(), onRefused: (_, why) => refusals.push(why) });
+  assert.equal(e.process(pay(10, 'a', 1)).decision!.allowed, true);
+  // The approval arrives stamped behind the key's clock, and the store refuses it: the fact the forbid needs is lost.
+  const lost = e.process(approved(9, 'a'));
+  assert.deepEqual(lost, { recorded: false, reason: 'timestamp went backwards', gapError: { key: a, cause: 'timestamp went backwards', error: 'the history store does not track gaps', held: true } });
+  assert.match(refusals[0]!, /^timestamp went backwards; the history store could not record the gap this leaves on partition key .* \(the history store does not track gaps\): this engine is keeping it in memory and denies decisions on its account; no other engine on the store does, and it is gone when the process ends$/);
+  // Held, with no date: the engine does not know the key's clock in someone else's store.
+  assert.deepEqual(e.gaps(), [{ key: a, cause: 'timestamp went backwards', count: 1 }]);
+  assert.deepEqual(e.gap(a), { key: a, cause: 'timestamp went backwards', count: 1 });
+  assert.equal(e.gap(keyOf('b')), null);
+
+  // The payment the approval should have stopped: denied for the gap, and recorded.
+  const sync = e.process(pay(11, 'a', 1));
+  assert.deepEqual([sync.recorded, sync.decision!.allowed, sync.decision!.rules, sync.decision!.code], [true, false, [], 'history-gap']);
+  assert.match(sync.decision!.errors[0]!, /^the history of this partition key has a gap: a history event was refused at 11 \(timestamp went backwards\); decisions on the key are denied until the key's clock reaches 7212 or the gap is acknowledged/);
+  const later = await e.processAsync(pay(12, 'a', 1));
+  assert.deepEqual([later.recorded, later.decision!.allowed, later.decision!.code], [true, false, 'history-gap']);
+  // The first event recorded on the key after the loss dated the gap: it clears max_horizon (2h) and a second after that.
+  assert.deepEqual(e.gap(a), { key: a, cause: 'timestamp went backwards', at: 11, clearsAt: 11 + 7200 + 1, count: 1 });
+  // Another key is not under it.
+  assert.equal(e.process(pay(12, 'b', 1)).decision!.allowed, true);
+  assert.equal((await e.processAsync(pay(12, 'b', 1))).decision!.allowed, true);
+  // The edge is a store's: still a gap one second before, none at `clearsAt`.
+  assert.equal(e.process(pay(7211, 'a', 1)).decision!.code, 'history-gap');
+  assert.equal(e.process(pay(7212, 'a', 1)).decision!.allowed, true);
+  assert.deepEqual(e.gaps(), []);
+
+  // A second loss takes the date away again, and a recorded history-only event dates it as a request does.
+  const again = new Engine({ ...guarded, store: bare() });
+  again.process(malformed(5, 'a'));
+  again.process(pay(20, 'a', 1));
+  assert.equal(again.gap(a)!.at, 20);
+  again.process(malformed(21, 'a'));
+  assert.deepEqual(again.gap(a), { key: a, cause: 'field requestId has the wrong type', count: 2 });
+  assert.equal(again.process(approved(30, 'a', 'other')).recorded, true);
+  assert.deepEqual(again.gap(a), { key: a, cause: 'field requestId has the wrong type', at: 30, clearsAt: 30 + 7200 + 1, count: 2 });
+  assert.equal((await again.processAsync(pay(7230, 'a', 1))).decision!.code, 'history-gap');
+  // The operator's way out, and `prune` for a key nothing is written to.
+  assert.equal(again.acknowledgeGap(a)!.count, 2);
+  assert.equal(again.acknowledgeGap(a), null);
+  assert.equal(again.process(pay(7231, 'a', 1)).decision!.allowed, true);
+  again.process(malformed(7232, 'c'));
+  again.prune(8000);
+  assert.deepEqual(again.gap(keyOf('c')), { key: keyOf('c'), cause: 'field requestId has the wrong type', at: 8000, clearsAt: 8000 + 7200 + 1, count: 1 });
+  again.prune(8000 + 7200);
+  assert.equal(again.gaps().length, 1);
+  again.prune(8000 + 7201);
+  assert.deepEqual(again.gaps(), []);
+  // With no max_horizon nothing clears by itself.
+  const forever = new Engine({ ...guarded, eventSchema: pinned(''), store: bare() });
+  forever.process(malformed(5, 'a'));
+  assert.equal(forever.process(pay(2 ** 40, 'a', 1)).decision!.code, 'history-gap');
+  assert.deepEqual(forever.gap(a), { key: a, cause: 'field requestId has the wrong type', at: 2 ** 40, count: 1 });
+
+  // A store that asks for the decision and then refuses the event has recorded nothing: the gap is as it was.
+  // (One that did move would be cleared by an event stamped far ahead that never entered history.)
+  let commits = true;
+  const kept = new MemoryStore();
+  const flaky: HistoryStore = {
+    record: (r) => {
+      if (commits) return kept.record(r);
+      r.decide?.({ events: [r.event], start: 0 }, r.event);
+      return { recorded: false, reason: 'the commit failed' };
+    },
+  };
+  const k = new Engine({ ...guarded, store: flaky });
+  k.process(malformed(5, 'a'));
+  commits = false;
+  const unrecorded = { recorded: false, reason: 'the commit failed', decision: { allowed: false, rules: [], errors: ['the commit failed'] } };
+  assert.deepEqual(k.process(pay(2 ** 40, 'a', 1)), unrecorded);
+  assert.deepEqual(await k.processAsync(pay(2 ** 40, 'a', 1)), unrecorded);
+  assert.deepEqual(k.gap(a), { key: a, cause: 'field requestId has the wrong type', count: 1 }, 'not dated by an event that was not recorded');
+  commits = true;
+  assert.equal(k.process(pay(11, 'a', 1)).decision!.code, 'history-gap');
+  commits = false;
+  assert.equal(k.process(pay(2 ** 40, 'a', 1)).recorded, false);
+  commits = true;
+  assert.deepEqual(k.gap(a), { key: a, cause: 'field requestId has the wrong type', at: 11, clearsAt: 11 + 7200 + 1, count: 1 }, 'not cleared by one either');
+  assert.equal(k.process(pay(12, 'a', 1)).decision!.code, 'history-gap');
+
+  // A store whose own `openGap` fails is the same case: the engine keeps what the store could not.
+  const inner = new MemoryStore();
+  const failing: HistoryStore = { record: (r) => inner.record(r), openGap: () => { throw new Error('the gap table is down'); }, gaps: () => inner.gaps(), gap: (k) => inner.gap(k), acknowledgeGap: (k) => inner.acknowledgeGap(k) };
+  const f = new Engine({ ...guarded, store: failing });
+  assert.deepEqual(f.process(malformed(5, 'a')).gapError, { key: a, cause: 'field requestId has the wrong type', error: 'the gap table is down', held: true });
+  assert.equal(f.process(pay(6, 'a', 1)).decision!.code, 'history-gap');
+  assert.deepEqual(f.gaps().map((g) => g.key), [a]);
+  assert.equal(f.acknowledgeGap(a)!.count, 1);
+  assert.equal(f.process(pay(7, 'a', 1)).decision!.allowed, true);
+
+  // No room to remember another key: the loss is every key's, not dropped.
+  const many = new Engine({ ...guarded, store: bare() });
+  for (let i = 0; i < MAX_HELD_GAPS; i++) assert.equal(many.process(malformed(5, `p${i}`)).gapError!.key, keyOf(`p${i}`));
+  const over = many.process(malformed(5, 'one-more'));
+  assert.deepEqual(over.gapError, { key: STORE_WIDE, cause: 'field requestId has the wrong type', error: 'the history store does not track gaps', held: true });
+  assert.equal(many.gaps().length, MAX_HELD_GAPS + 1);
+  assert.deepEqual(many.gap('never seen'), { key: STORE_WIDE, cause: 'field requestId has the wrong type', count: 1, storeWide: true });
+  const covered = many.process(pay(6, 'someone-else', 1));
+  assert.equal(covered.decision!.code, 'history-gap');
+  assert.match(covered.decision!.errors[0]!, /^the history store has a store-wide gap, which covers this partition key/);
+  assert.equal((await many.processAsync(pay(6, 'one-more', 1))).decision!.code, 'history-gap');
+  assert.equal(many.process(pay(6, 'p0', 1)).decision!.code, 'history-gap');
+  assert.equal(many.acknowledgeGap(STORE_WIDE)!.storeWide, true);
+  assert.equal(many.process(pay(7, 'someone-else', 1)).decision!.allowed, true);
+  assert.equal(many.process(pay(7, 'p0', 1)).decision!.code, 'history-gap', 'its own gap is still there');
+
+  // 'report' is what it was: the refusal is reported, nothing is kept, and later decisions go ahead.
+  const r = new Engine({ ...guarded, store: bare(), onHistoryGap: 'report' });
+  r.process(pay(10, 'a', 1));
+  assert.deepEqual(r.process(approved(9, 'a')), { recorded: false, reason: 'timestamp went backwards' });
+  assert.deepEqual([r.gaps(), r.gap(a), r.acknowledgeGap(a)], [[], null, null]);
+  assert.equal(r.process(pay(11, 'a', 1)).decision!.allowed, true);
+  assert.equal((await r.processAsync(pay(12, 'a', 1))).decision!.allowed, true);
 });
 
 test('G-32: with no partition pins every refused event that is not known to be a decision event opens the gap on the one key', () => {

@@ -129,6 +129,13 @@ The engine fails closed on what it is given. Three things are the caller's:
   event that is not a request opens the gap on it.) When there is no room to
   record which key lost an event, the gap is store-wide (`key: '*'`) and
   denies more than one key until it is acknowledged or ages out.
+- **With a history store of your own, have it track gaps** (`openGap`,
+  `acknowledgeGap`, `gaps`, `gap`; docs/stores.md, "The interface"). For a
+  store that does not, the engine keeps each gap itself and denies on its
+  account (`outcome.gapError` with `held: true`), but only that engine does,
+  and only while its process lives: another engine on the same store, or the
+  same one after a restart, decides over history that lacks the event and is
+  not denied for it.
 - **With the Postgres store, watch for a gap that could not be written**
   (`outcome.gapError` with `pending: true`; `engine.pendingGaps()`). The
   engine that lost the event keeps the gap in memory, denies that key itself

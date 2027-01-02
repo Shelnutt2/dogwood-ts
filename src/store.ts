@@ -187,8 +187,11 @@ export interface PruneResult { /** Events deleted. */ events: number; /** Key ro
  * store must then be unchanged.
  *
  * The optional methods are how a store takes part in gap tracking
- * (`onHistoryGap`). A store without them tracks no gaps: the engine then
- * reports a refused history event and says it could not record the gap.
+ * (`onHistoryGap`). A store that has `openGap` has all four, and hands
+ * `decide` the gap of the key it is deciding on. For a store without
+ * `openGap` the engine keeps the gaps itself, in memory (held-gaps.ts): they
+ * deny on that engine only and do not outlive it, so a store that is shared
+ * between engines, or that outlives a process, should track its own.
  */
 export interface HistoryStore {
   record(request: RecordRequest): RecordResult;
@@ -837,7 +840,7 @@ function indexBytes(index: HistoryIndex): number {
 }
 
 /** When a gap at `at` stops mattering, under `retention`. */
-function clearsAt(at: number, retention: Retention): number | undefined {
+export function clearsAt(at: number, retention: Retention): number | undefined {
   const maxHorizon = own(retention, 'maxHorizon');
   if (!maxHorizon || !retention.monotonicTime) return undefined;
   const t = at + maxHorizon + 1;

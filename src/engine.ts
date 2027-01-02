@@ -4,6 +4,7 @@ import { BUDGET_MESSAGE, Budget } from './budget.ts';
 import { evaluate, isIn, type Ctx } from './cedar.ts';
 import { DEFAULT_MACROS } from './default-macros.ts';
 import { CedarEvaluationError, EngineLimitError, messageOf, type LimitCode } from './errors.ts';
+import { HeldGaps } from './held-gaps.ts';
 import { DogwoodError } from './lexer.ts';
 import { expandPolicies } from './macros.ts';
 import { parse } from './parser.ts';
@@ -155,14 +156,17 @@ export interface Outcome {
   gap?: HistoryGap;
   /**
    * A gap should have been opened for the refused event and could not be
-   * recorded: treat this as an incident. Without `pending`, nothing is
-   * denying decisions on `key` on account of it. With `pending` (the Postgres
-   * engine), the engine that returned this keeps the gap in memory, denies
-   * decisions on `key` itself (on every key, if `key` is `'*'`: it had no
-   * room to keep another key), and writes it as soon as the database lets
-   * it; until then no other engine on the store knows of it.
+   * recorded by the store: treat this as an incident. The engine that
+   * returned it keeps the gap in memory and denies decisions on `key` itself
+   * (on every key, if `key` is `'*'`: it had no room to keep another key);
+   * no other engine on the store knows of it. With `pending` (the Postgres
+   * engine) it writes the gap as soon as the database lets it. With `held`
+   * (a store that has no `openGap`, or whose `openGap` threw) it stays in
+   * this engine: `gaps()` lists it, `acknowledgeGap` clears it, and it is
+   * gone when the process ends. Without either (an engine that has been
+   * closed), nothing is denying decisions on `key` on account of it.
    */
-  gapError?: { key: string; cause: string; error: string; pending?: true };
+  gapError?: { key: string; cause: string; error: string; pending?: true; held?: true };
 }
 
 const OPTION_KEYS = ['policies', 'schema', 'eventSchema', 'macros', 'onPolicyError', 'monotonicTime', 'historyLimit', 'maxEventBytes', 'maxWindowBytes', 'store', 'stepBudget', 'providers',
@@ -209,6 +213,8 @@ export class Engine {
   // Every option is read once, here in the constructor, as an own property. Nothing below reads the caller's object again.
   private skipErrors: boolean;
   private gapMode: 'deny' | 'report';
+  /** Gaps this engine keeps itself, under `onHistoryGap: 'deny'`, for a store that could not keep them. */
+  private held = new HeldGaps();
   private stepBudget: number | undefined;
   private onRefused: Options['onRefused'];
   private providers: ProviderSet;
@@ -528,7 +534,8 @@ export class Engine {
         if (typeof this.store.openGap !== 'function') throw new DogwoodError('the history store does not track gaps');
         outcome.gap = this.store.openGap(gap.key, gap.cause, gap.at, this.retention);
       } catch (e) {
-        outcome.gapError = { key: gap.key, cause: gap.cause, error: messageOf(e) };
+        // The store cannot keep the gap, so this engine does: the loss denies here all the same.
+        outcome.gapError = { key: this.held.open(gap.key, gap.cause).key, cause: gap.cause, error: messageOf(e), held: true };
       }
     }
     notifyRefused(this.onRefused, given, outcome);
@@ -561,10 +568,11 @@ export class Engine {
     try {
       const r = answered(this.store.record({
         key: a.key, event: a.event, bytes: a.bytes, owned: true, retention: this.retention,
-        decide: a.decision ? (window, e, open) => this.decide(window, e, open) : null,
+        decide: a.decision ? (window, e, open) => this.decide(window, e, open ?? this.heldOver(a.key, e)) : null,
         ...this.indexing(),
       }));
       if (!r.recorded) return this.refused(ev, a.reject(r.reason, r.nonconforming), gap(r.reason));
+      if (this.held.size > 0) this.held.recorded(a.key, a.event.ts, this.retention);
       return r.decision ? { recorded: true, decision: r.decision } : { recorded: true };
     } catch (e) {
       const reason = messageOf(e);
@@ -604,7 +612,8 @@ export class Engine {
       // Set by `decide` when the verdict has to wait: what reaching it later needs.
       let waiting: { view: View; run?: ProviderRun; pending?: Promise<void> } | undefined;
       const busy = this.queue.busy(a.key);
-      const decide = (window: HistoryWindow, event: Event, open?: HistoryGap): Decision => {
+      const decide = (window: HistoryWindow, event: Event, given?: HistoryGap): Decision => {
+        const open = given ?? this.heldOver(a.key, event);
         if (open && this.gapMode === 'deny') return gapDenial(open);
         const full = (): Decision | undefined => {
           const why = this.queue.full(a.key);
@@ -631,6 +640,7 @@ export class Engine {
       };
       const r = answered(this.store.record({ key: a.key, event: a.event, bytes: a.bytes, owned: true, retention: this.retention, decide: a.decision ? decide : null, ...this.indexing() }));
       if (!r.recorded) return Promise.resolve(this.refused(ev, a.reject(r.reason, r.nonconforming), gap(r.reason)));
+      if (this.held.size > 0) this.held.recorded(a.key, a.event.ts, this.retention);
       if (!waiting) return Promise.resolve(r.decision ? { recorded: true, decision: r.decision } : { recorded: true });
       const { view, run, pending } = waiting;
       // The store's index lives on after the store's arrays are gone, and says itself (`indexOf`) whether
@@ -819,25 +829,42 @@ export class Engine {
     return a.key;
   }
 
-  /** Every partition key with an open gap in its history (see `onHistoryGap`). */
+  /**
+   * The gap this engine holds itself (held-gaps.ts, for a store that could
+   * not keep it) that a decision on `ev`, an event of `key`, is under.
+   * Undefined when it holds none, which is always so over a store that
+   * tracks its own.
+   */
+  private heldOver(key: string, ev: Event): HistoryGap | undefined {
+    return this.held.size > 0 ? this.held.over(key, ev.ts, this.retention) : undefined;
+  }
+
+  /**
+   * Every partition key with an open gap in its history (see
+   * `onHistoryGap`): the store's, then the ones this engine holds itself
+   * because the store could not.
+   */
   gaps(): HistoryGap[] {
-    return typeof this.store.gaps === 'function' ? this.store.gaps() : [];
+    const stored = typeof this.store.gaps === 'function' ? this.store.gaps() : [];
+    return this.held.size > 0 ? [...stored, ...this.held.list()] : stored;
   }
 
   /** The open gap of one partition key (`keyOf`), or null. */
   gap(key: string): HistoryGap | null {
-    return typeof this.store.gap === 'function' ? this.store.gap(key) : this.gaps().find((g) => g.key === key) ?? null;
+    const stored = typeof this.store.gap === 'function' ? this.store.gap(key) : typeof this.store.gaps === 'function' ? this.store.gaps().find((g) => g.key === key) ?? null : null;
+    return stored ?? this.held.get(key);
   }
 
   /**
    * Clear the gap of one partition key (`keyOf`): the operator's statement
-   * that the missing facts do not matter, or have been dealt with. Returns
-   * the gap that was cleared, or null when the key had none. Throws if the
-   * store does not track gaps.
+   * that the missing facts do not matter, or have been dealt with. Clears
+   * the store's gap and the one this engine holds, if either is there.
+   * Returns the gap that was cleared (the store's, when both were), or null
+   * when the key had none.
    */
   acknowledgeGap(key: string): HistoryGap | null {
-    if (typeof this.store.acknowledgeGap !== 'function') throw new DogwoodError('the history store does not track gaps');
-    return this.store.acknowledgeGap(key);
+    const held = this.held.acknowledge(key);
+    return (typeof this.store.acknowledgeGap === 'function' ? this.store.acknowledgeGap(key) : null) ?? held;
   }
 
   /**
@@ -849,7 +876,10 @@ export class Engine {
    * no `prune`.
    */
   prune(now: number, options?: { dropEmptyKeys?: boolean }): PruneResult {
-    return typeof this.store.prune === 'function' ? this.store.prune(now, this.retention, options) : { events: 0, keys: 0 };
+    const result = typeof this.store.prune === 'function' ? this.store.prune(now, this.retention, options) : { events: 0, keys: 0 };
+    // After the store, which refuses a `now` that is not a time: the gaps this engine holds itself age as a store's do.
+    this.held.prune(now, this.retention);
+    return result;
   }
 }
 
@@ -902,6 +932,7 @@ export function notifyRefused(onRefused: Options['onRefused'], given: unknown, o
   const lost = outcome.gapError;
   const where = lost?.key === STORE_WIDE ? 'the history store (as a store-wide gap: there was no room to keep another key pending)' : `partition key ${lost?.key}`;
   const reason = (outcome.reason ?? 'refused') + (!lost ? ''
+    : lost.held === true ? `; the history store could not record the gap this leaves on ${lost.key === STORE_WIDE ? 'the history store (as a store-wide gap: this engine had no room to keep another key)' : `partition key ${lost.key}`} (${lost.error}): this engine is keeping it in memory and denies decisions on its account; no other engine on the store does, and it is gone when the process ends`
     : lost.pending === true ? `; the gap this leaves on ${where} could NOT be recorded yet (${lost.error}): it is pending in this engine, which denies decisions on its account and keeps trying to record it; no other engine on the store is denying on its account until it is recorded`
     : `; the gap this leaves on partition key ${lost.key} could NOT be recorded (${lost.error}): decisions on that key are not being denied`);
   try { onRefused(given as Event, reason, outcome); } catch { /* ignored */ }

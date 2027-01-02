@@ -148,11 +148,37 @@ order, and passes it as `window.index`. The index must be over exactly the
 window's live events; the engine refuses (denies) when it can tell that it is
 not. `MemoryStore` and the Postgres store both do this.
 
-To use your own synchronous store, pass it as `new Engine({ ..., store })`. A
-store without the optional methods tracks no gaps: under the default
-`onHistoryGap: 'deny'` the engine then reports each refused history event
-with `gapError` (the gap could not be recorded), and `engine.gaps()` and
-`engine.acknowledgeGap()` throw.
+To use your own synchronous store, pass it as `new Engine({ ..., store })`.
+
+**The store author's contract for gaps.** Under the default
+`onHistoryGap: 'deny'` a refused history event must deny later decisions on
+its key, whatever the store is.
+
+- A store that tracks gaps implements all four of `openGap`,
+  `acknowledgeGap`, `gaps` and `gap`, keeps a gap where it keeps the key's
+  history (as durable, and seen by every engine on the store), and passes
+  the key's open gap as the third argument of `decide` on every decision. It
+  dates and clears a gap as [History gaps](#history-gaps) says. `MemoryStore`
+  and the Postgres store do this.
+- A store with no `openGap` need do nothing: the engine keeps the gaps
+  itself, in memory, and denies on their account. So does it when a store's
+  `openGap` throws. The outcome of the refused event carries
+  `gapError: { key, cause, error, held: true }` in place of `gap`;
+  `engine.gaps()`, `engine.gap(key)` and `engine.acknowledgeGap(key)` list
+  and clear what the engine holds, after what the store holds. Such a gap
+  differs from a stored one in three ways. It has no date until the next
+  event is recorded on its key (the engine does not know the key's clock in
+  your store, so it does not trust the lost event's own timestamp), and is
+  dated by that event, or by `engine.prune(now)`; from its date it clears as
+  any gap does. It is that engine's alone: another engine on the same store
+  is not denying on its account, and it is gone when the process ends. And
+  the engine remembers at most 10,000 keys (8 Mi characters of key text)
+  this way: a loss beyond that becomes a store-wide gap, which denies every
+  key until `engine.prune(now)` has dated it and it has aged out, or
+  `acknowledgeGap('*')`.
+
+  If more than one engine uses your store, or its history outlives a
+  process, implement the four methods: a gap the engine holds does neither.
 
 ## What the engine does before a store sees an event
 
@@ -288,13 +314,16 @@ clears the ones `now` is past, and with `dropEmptyKeys` forgets the keys that
 held nothing else, giving their bytes back. The store-wide gap clears the
 same two ways: `prune` once it has aged out, or `acknowledgeGap('*')`.
 
-**When the gap itself cannot be recorded.** The outcome carries
+**When the store cannot record the gap.** The outcome carries
 `gapError: { key, cause, error }` instead of `gap`, and `onRefused` is told
-so in words. There are two cases, and they are not alike.
+so in words. In both cases below the engine that lost the event keeps the gap
+in memory and denies on its account, and no other engine on the store does.
 
-- A store that has no `openGap` (a custom store that tracks no gaps): the
-  gap is nowhere, nothing is denying on its account, and `onRefused` says
-  that decisions on the key are not being denied. Report-only. Alert on it.
+- A store that has no `openGap`, or whose `openGap` throws (a caller's own
+  store): `gapError.held` is `true`. The gap stays in that engine, listed by
+  `engine.gaps()` and cleared by `engine.acknowledgeGap(key)`, and is gone
+  when the process ends ([the store author's contract](#the-interface)).
+  Alert on it.
 - The Postgres store, when the gap's transaction fails (no connection, the
   key's lock not had in time): `gapError.pending` is `true`. The engine keeps
   the gap and denies the key itself until it has written it

@@ -197,6 +197,7 @@ none of them drops history to make room.
 | `stepBudget` | 500,000 | All the work of evaluating one decision, in steps ([docs/incremental.md](docs/incremental.md#the-step-budget)). Exhausted: a deny with `code: 'step-budget'`. |
 | `cache: { maxEvents, maxBytes, maxKeys }` (Postgres engine) | 200,000 events, 128 MiB, 5,000 keys | The decoded events each process caches, over all keys, by their size (the indexes over them are not counted); the least recently used go first, and the key used last always stays. |
 | `maxPendingGaps` (Postgres engine) | 10,000 keys | Gaps an engine holds that it could not write to the database yet. One more becomes the store-wide gap. |
+| Gaps held for a store without `openGap` (not an option) | 10,000 keys, 8 Mi characters of key text | Gaps an engine keeps itself because its store tracks none. One more becomes a store-wide gap. |
 | `MAX_TRACE_LINE_LENGTH` (`parseTrace`, `parseTraceLine`) | 16 Mi characters, fixed | One line of a trace. A longer one is refused before it is read. |
 | `maxPendingPerKey`, `maxPending` | 1,000 and 10,000 | `processAsync` decisions waiting for a provider, per key and in all. Over: recorded and denied at once, `code: 'queue-full'`. |
 
@@ -441,6 +442,10 @@ of these in full, under the same numbers.
   is written to, and (`dropEmptyKeys`) the keys that held only a gap.
 - `MemoryStore.events(key)`, `engine.plan()` and `engine.gaps()` return
   copies: changing what they return changes nothing the engine decides from.
+- With a store of your own that does not track gaps (no `openGap`), the
+  engine keeps them itself: they deny on that engine only and do not outlive
+  the process (`outcome.gapError.held`;
+  [docs/stores.md](docs/stores.md#the-interface)).
 - With the Postgres engine, a gap that could not be written is known to the
   engine that lost the event and to no other until it is written
   ([History gaps](#history-gaps)). Watch `outcome.gapError`, call

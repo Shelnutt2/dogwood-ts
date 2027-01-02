@@ -46,7 +46,7 @@ const guarded: Engine = new Engine(bounded);
 const code: LimitCode | undefined = decision?.code;
 const gapDenied: boolean = code === 'history-gap';
 const opened: HistoryGap | undefined = outcome.gap;
-const unrecorded: { key: string; cause: string; error: string; pending?: true } | undefined = outcome.gapError;
+const unrecorded: { key: string; cause: string; error: string; pending?: true; held?: true } | undefined = outcome.gapError;
 const everyKey: boolean = opened?.storeWide === true && opened.key === STORE_WIDE && (opened.at === undefined || opened.cause.length <= MAX_GAP_CAUSE_LENGTH + 3);
 const longestLine: number = MAX_TRACE_LINE_LENGTH;
 const key: string | undefined = guarded.keyOf(event);

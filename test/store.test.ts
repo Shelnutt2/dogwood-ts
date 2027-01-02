@@ -314,7 +314,7 @@ test('a store that throws or refuses is a deny, never an allow', () => {
   const e = new Engine({ ...base, store: broken });
   assert.deepEqual(e.process(pay(0, 'a', 1)), { recorded: false, reason: 'disk on fire', decision: { allowed: false, rules: [], errors: ['disk on fire'] } });
   // A refused history event leaves a gap, and a store that cannot record one makes the outcome say so.
-  const lost: Outcome = { recorded: false, reason: 'disk on fire', gapError: { key: '[{"entity":["Ops::Agent","a"]}]', cause: 'disk on fire', error: 'the history store does not track gaps' } };
+  const lost: Outcome = { recorded: false, reason: 'disk on fire', gapError: { key: '[{"entity":["Ops::Agent","a"]}]', cause: 'disk on fire', error: 'the history store does not track gaps', held: true } };
   assert.deepEqual(e.process(approved(0, 'a')), lost);
   assert.deepEqual(new Engine({ ...base, store: broken, onHistoryGap: 'report' }).process(approved(0, 'a')), { recorded: false, reason: 'disk on fire' });
   const refusing: HistoryStore = { record: () => ({ recorded: false, reason: 'no' }) };
