@@ -19,12 +19,18 @@
  *   of it is safe. Stored events and their entities are such objects
  *   (snapshot.ts); a class is used, not an object with no prototype, because
  *   the latter is a hash table to V8 and these are read on every step;
+ * - what the engine hands back to a caller (an `Outcome`, a `HistoryGap`)
+ *   keeps the optional members callers know it by (`decision`, `gap`,
+ *   `gapError.pending`, `gapError.held`): an outcome without a decision has
+ *   no `decision`. From then on it is a caller's object, and where the
+ *   engine reads one back it does so with `own`;
  * - membership is asked with `hasOwn`, never with `in`.
  *
- * `test/own-reads.test.ts` checks the first two statically (no read of an
- * optional member, and no `in`, outside this file); `test/pollution.test.ts`
- * sets every property name the source mentions on the prototypes and requires
- * the same outcomes.
+ * `test/own-reads.test.ts` checks the reads statically (no read of an
+ * optional member, and no `in`, outside this file, whoever built the
+ * object); `test/pollution.test.ts` sets every property name the source
+ * mentions on the prototypes and requires the same outcomes, and checks that
+ * a stored event reads what it lacks as absent.
  */
 
 /** The value of own property `key` of `o`, or undefined. Never reads an inherited property. */

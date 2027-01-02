@@ -33,7 +33,13 @@ import { approved, base, declarations, policiesWithProvider, randomTrace, rng, u
 
 // ---------------------------------------------------------------- the cases
 
-interface Case { name: string; options: Options; lenient?: boolean; trace: readonly Event[]; /** Through `processAsync`, every event at once. */ concurrent?: boolean }
+interface Case {
+  name: string; options: Options; lenient?: boolean; trace: readonly Event[];
+  /** Through `processAsync`, every event at once. */
+  concurrent?: boolean;
+  /** The store has `record` and nothing else, so the engine keeps the gaps itself (src/held-gaps.ts). */
+  gapless?: boolean;
+}
 
 /** A history event that does not conform: it is refused and leaves a gap on its key. */
 const malformed = (at: number): Event => {
@@ -101,6 +107,9 @@ function cases(): Case[] {
     { name: 'the store fixtures with a provider', options: { ...base, policies: policiesWithProvider, providers: risk }, trace: fixtures.slice(0, 16) },
     { name: 'the store fixtures with an asynchronous provider, through processAsync', options: { ...base, policies: policiesWithProvider, providers: slow }, trace: fixtures.slice(0, 16), concurrent: true },
     // The limits of the hardening tests: a full key, an oversized event, a spent budget, a reported gap, time that runs backwards.
+    // A store of the caller's that tracks no gaps: the refused history event's gap is held by the engine, dated by the next event, and denies.
+    { name: 'the store fixtures over a store with `record` alone: the engine holds the gap', options: base, trace: fixtures, gapless: true },
+    { name: 'the same without a pin (one key), rescanning', options: { ...base, eventSchema: unpinned('2h'), incremental: false }, trace: fixtures, gapless: true },
     { name: 'the store fixtures under tight limits', options: { ...base, historyLimit: 6, maxEventBytes: 700, stepBudget: 150, onHistoryGap: 'report', onPolicyError: 'skip' }, trace: fixtures },
     { name: 'the store fixtures without a pin, out of order, rescanning', options: { ...base, eventSchema: unpinned('2h'), monotonicTime: false, incremental: false }, trace: [...fixtures.slice(0, 12), ...fixtures.slice(0, 6)] },
     { name: 'Cedar: hierarchy, is, like, has, tags, sets, ip, and two temporal rules', options: { schema: CEDAR_SCHEMA, policies: CEDAR_POLICIES }, trace: cedarTrace() },
@@ -135,8 +144,9 @@ function show(o: unknown): string {
 }
 
 /** A store an engine can keep while the history behind it is replaced: every run starts from nothing. */
-function resettable(): { store: HistoryStore; reset: () => void } {
+function resettable(gapless = false): { store: HistoryStore; reset: () => void } {
   let inner = new MemoryStore();
+  if (gapless) return { store: { record: (request) => inner.record(request) }, reset: () => { inner = new MemoryStore(); } };
   const store: HistoryStore = {
     record: (request) => inner.record(request),
     openGap: (key, cause, at, retention) => inner.openGap(key, cause, at, retention),
@@ -150,10 +160,14 @@ function resettable(): { store: HistoryStore; reset: () => void } {
 
 interface Loaded { engine: Engine; reset: () => void }
 function load(c: Case): Loaded {
-  const { store, reset } = resettable();
+  const { store, reset: empty } = resettable(c.gapless);
   const options = { ...c.options, store };
-  if (!c.lenient) return { engine: new Engine(options), reset };
-  try { return { engine: new Engine(options), reset }; } catch { return { engine: unvalidated(() => new Engine(options)), reset }; }
+  let engine: Engine;
+  if (!c.lenient) engine = new Engine(options);
+  else { try { engine = new Engine(options); } catch { engine = unvalidated(() => new Engine(options)); } }
+  // The gaps an engine holds itself are the engine's, not the store's: a new run starts without them too.
+  const reset = (): void => { empty(); if (c.gapless) for (const g of engine.gaps()) engine.acknowledgeGap(g.key); };
+  return { engine, reset };
 }
 /** One recorded case, loaded, parsed and decided here: every outcome, or why it does not load. */
 function recorded(c: (typeof CASES)[number]): string {
