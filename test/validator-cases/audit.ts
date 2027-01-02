@@ -64,7 +64,17 @@ export function auditProblems(recording: Recording): string[] {
   return out;
 }
 
-const cell = (s: string) => s.replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim();
+/**
+ * One table cell of GitHub-flavoured Markdown. The only character a cell
+ * cannot hold as written is `|`, which the table parser reads back from `\|`.
+ * A backslash stays as it is: the text is mostly code spans, where a backslash
+ * is literal and doubling it would change what the reader sees.
+ */
+const cell = (s: string) => {
+  let out = '';
+  for (const ch of s.replace(/\s+/g, ' ').trim()) out += ch === '|' ? '\\|' : ch;
+  return out;
+};
 const code = (s: string) => (s ? `\`${cell(s).replace(/`/g, "'")}\`` : '');
 const clip = (s: string, n = 260) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
 
