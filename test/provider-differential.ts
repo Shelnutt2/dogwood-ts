@@ -287,10 +287,7 @@ export const CASES: Case[] = [
     trace: documents('low', 'mid', 'high', 'stage_is_string', 'stage_has_extra', 'label_wrong', 'grade_bad'),
   },
   {
-    // docs/providers.md, difference 4. Both implementations accept this policy set; the verdicts differ.
-    // The reference reads the top-level `note` when `input.note` is missing (rule 1); its specification,
-    // and this implementation, read nothing (rule 0). `REFERENCE_CONTEXT_FALLBACK` in src/providers.ts
-    // switches this side: with it on, this case matches the reference and `differsByDesign` goes.
+    // A path that does not resolve reads the top-level attribute of the same name (rule 1 at the first time point).
     name: 'absent_context_path_with_same_named_top_level_attribute',
     schema: `namespace App { entity User; entity Doc;
       action "Read" appliesTo { principal: [User], resource: [Doc], context: { input: { document: String, note?: String }, note: String } }; }`,
@@ -302,7 +299,6 @@ export const CASES: Case[] = [
       '@10 scope(principal: App::User::"alice", resource: App::Doc::"d1") request_context(input: { document: "d", note: "inner" }, note: "top") ' +
         'App::Action::"Read"::request(input: { document: "d", note: "inner" }, note: "top", callerPrincipal: App::User::"alice", callerResource: App::Doc::"d1", requestId: "r10")',
     ],
-    differsByDesign: '@0 (time point 0): ALLOW  [rules: 0]\n@10 (time point 1): ALLOW  [rules: 1]',
   },
 ];
 

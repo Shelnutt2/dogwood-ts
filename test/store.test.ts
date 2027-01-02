@@ -527,7 +527,7 @@ test('the main entry point never reaches pg, the Postgres code, or any dependenc
 
 test('package.json: a separate postgres entry, pg optional, no runtime dependencies', () => {
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as Record<string, Record<string, unknown> | undefined>;
-  assert.ok(pkg['exports']?.['./postgres'], 'the `dogwood-ts/postgres` export exists');
+  assert.ok(pkg['exports']?.['./postgres'], 'the `/postgres` export exists');
   assert.equal(pkg['dependencies'], undefined, 'zero runtime dependencies');
   assert.deepEqual(Object.keys(pkg['peerDependencies'] ?? {}), ['pg']);
   assert.deepEqual(pkg['peerDependenciesMeta'], { pg: { optional: true } });

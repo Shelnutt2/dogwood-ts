@@ -243,6 +243,8 @@ export class Engine {
   private events: EventSchema;
   /** Pins shared by every event kind; history is partitioned by them. */
   private partition: Pin[];
+  /** Can a key's timestamps go backwards? Then `previous` and `since` are refused where they do: the reference's own two modes disagree on them. */
+  private mayRunBackwards: boolean;
   private store: HistoryStore;
   private retention: Retention;
   // Every option is read once, here in the constructor, as an own property. Nothing below reads the caller's object again.
@@ -320,6 +322,7 @@ export class Engine {
     // A pin is the key's when every kind declares the same one: compared by their text, each written once (not pin by pin, which is quadratic).
     const written = decls.map((d) => new Set(d.pins.map((q) => JSON.stringify(q))));
     this.partition = (decls[0]?.pins ?? []).filter((p) => { if (!symmetric(p)) return false; const text = JSON.stringify(p); return written.every((w) => w.has(text)); });
+    this.mayRunBackwards = this.partition.length > 0 && !this.retention.monotonicTime;
     // Conjoin each kind's pins onto every predicate over that kind.
     this.policies = this.policies.map((p) => ({ ...p, conditions: p.conditions.map((c) => ({ ...c, expr: this.pin(c.expr) })) }));
     this.incremental = o.incremental === false ? null : new Incremental(this.policies);
@@ -930,6 +933,9 @@ export class Engine {
     const cx: Ctx = {
       event: ev, entities, parents, budget, hierarchy: new Hierarchy(parents, budget, entities),
       temporal: (e: Extract<Expr, { t: 'temporal' }>) => {
+        if (this.mayRunBackwards && readsOrder(e.cond) && !monitor.ordered()) {
+          throw new EngineLimitError('unordered-history', 'the timestamps of this partition key go backwards, and `previous` and `since` have no defined meaning over such a history');
+        }
         const plan = indexed && plans!.planOf(e);
         return plan ? indexed.holds(plan) : monitor.holds(at, env, e.cond);
       },
@@ -1070,6 +1076,33 @@ function denied(e: unknown): Decision {
   const d: Decision = { allowed: false, rules: [], errors: [messageOf(e)] };
   if (e instanceof EngineLimitError) d.code = e.code;
   return d;
+}
+/** Conditions `readsOrder` has answered for: they are the policies' own, and stay as they were loaded. */
+const ORDER_READ = new WeakMap<Cond, boolean>();
+/** Does a condition ask in what order events came (`previous`, `since`), anywhere in it? */
+function readsOrder(cond: Cond): boolean {
+  let found = ORDER_READ.get(cond);
+  if (found !== undefined) return found;
+  found = false;
+  const todo: (Cond | Term)[] = [cond];
+  for (let x = todo.pop(); x && !found; x = todo.pop()) {
+    if (hasOwn(x, 't')) {
+      if (x.t === 'arith') todo.push(x.l, x.r);
+      else if (x.t === 'count' || x.t === 'sum') todo.push(x.body);
+      continue;
+    }
+    switch (x.c) {
+      case 'previous': case 'since': found = true; break;
+      case 'and': todo.push(x.l, x.r); break;
+      case 'not': todo.push(x.e); break;
+      case 'formerly': case 'exists': todo.push(x.body); break;
+      case 'refine': todo.push(x.base); break;
+      case 'cmp': todo.push(x.l, x.r); break;
+      default: break;
+    }
+  }
+  ORDER_READ.set(cond, found);
+  return found;
 }
 /**
  * What a synchronous store is handed for a decision that `processAsync` has

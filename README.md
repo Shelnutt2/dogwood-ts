@@ -389,21 +389,14 @@ reference keeps is not in history here, and what follows from that.
   missing, and a `forbid` that depends on it does not fire: that combination
   allows where the reference's `replay` denies. `monotonicTime: false` turns
   the check off (and eviction with it) for replaying recorded traces.
-- **With `monotonicTime: false`, a pinned history is read in the order its
-  events arrived.** When a partition key's own timestamps go backwards
-  (which only that option admits), `previous` is the key's event before this
-  one and `since` looks at every event of the key after its anchor, as the
-  reference's specification and its partitioned mode read them. The
-  reference's `replay` evaluates a formula rewritten over one history for all
-  keys, in which an event of the key stamped outside the window is not there:
-  on `Read @36, Pay @41, Write @40` with `forbid ... previous within 5s Read`
-  it denies the Write and this engine allows it. The reference's documents
-  put such a trace outside its contract and its own two modes disagree on it;
-  the two readings are the same whenever a key's timestamps never decrease,
-  and `formerly`, an unpinned event schema, and a pin that is not on every
-  kind never differ. `test/reference-differential.ts` holds 180 recorded
-  cases (`unordered:`), 40 of which differ, all this way (security review
-  G-33). Do not decide live traffic with `monotonicTime: false`.
+- **With `monotonicTime: false`, `previous` and `since` need a key's events in
+  time order.** Where event schema pins give each key its own history and a
+  key's timestamps have gone backwards (which only that option admits), a
+  decision that reaches `previous` or `since` is denied with the code
+  `unordered-history`. The reference's `replay` and its partitioned mode
+  disagree about such a history, and its live authorizer refuses it.
+  `formerly`, and an event schema without a pin on every kind, are decided as
+  `replay` decides them.
 - **A refused request is denied, and is not in history.** The reference
   records some requests that are refused here: one stamped behind its key's
   clock (in `replay`), and one with a timestamp beyond 2^53. A later policy
@@ -469,29 +462,23 @@ of these in full, under the same numbers.
 3. `providers.evaluation: 'reached'` runs a provider call only when evaluation
    reaches it. The default runs every call for every decision, as the
    reference does.
-4. **Verdict-affecting, awaiting the owner's decision.** An argument path that
-   is absent is absent. The reference instead reads a top-level context
-   attribute with the same last name (`context.input.note` missing reads
-   `context.note`); its Lean specification does not, and this follows the
-   specification. Both accept such a policy set and can decide it differently.
-   `REFERENCE_CONTEXT_FALLBACK` in `src/providers.ts` switches it.
-5. A `decimal("…")` provider argument whose text Cedar does not accept is
+4. A `decimal("…")` provider argument whose text Cedar does not accept is
    rejected at load. The reference passes the text on; its specification says
    the argument is absent.
-6. Equal provider calls within one decision share one invocation. The
+5. Equal provider calls within one decision share one invocation. The
    reference evaluates each call site.
-7. A provider decimal has at most four fractional digits, as in Cedar. A Rhai
+6. A provider decimal has at most four fractional digits, as in Cedar. A Rhai
    script can return a wider one, which the reference then rejects.
-8. A key written twice anywhere in `providers.json` is an error. The reference
+7. A key written twice anywhere in `providers.json` is an error. The reference
    rejects only some repeats.
-9. Diagnostics are worded like the reference's, without line and column, and
+8. Diagnostics are worded like the reference's, without line and column, and
    with the provider named where the reference names the policy.
-10. Output size limits count UTF-16 code units and entries, not Rhai's bytes
+9. Output size limits count UTF-16 code units and entries, not Rhai's bytes
     and elements, and arguments are not size-limited.
-11. Each structure of `providers.json` must be written as an object. The
+10. Each structure of `providers.json` must be written as an object. The
     reference also reads one written as an array of its members in the order
     of its Rust source, which nothing documents.
-12. Declarations passed as a JavaScript object may nest 127 levels, read or
+11. Declarations passed as a JavaScript object may nest 127 levels, read or
     not; as text, only what is read is limited (to 127, as in the reference).
 
 ## Before relying on it

@@ -4,7 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { DogwoodError, Engine, decimal, parseTraceLine, type Options, type ProviderData, type ProviderImplementation, type ProviderOptions } from '../src/index.ts';
 import type { ProviderArgExpr } from '../src/ast.ts';
 import { unvalidated } from '../src/internal/unvalidated.ts';
-import { REFERENCE_CONTEXT_FALLBACK, resolveArg } from '../src/providers.ts';
+import { resolveArg } from '../src/providers.ts';
 import { CASES, compare, recorded } from './provider-differential.ts';
 
 const schema = `
@@ -79,7 +79,7 @@ test('arguments arrive as typed plain data, and an absent one as null', () => {
   assert.deepEqual(seen, [null, null, ['doc', 'lit'], decimal('0.25'), true, null]);
 });
 
-test('an argument is read at the path the policy names and nowhere else', () => {
+test('a context argument that is absent reads the top-level attribute of the same name', () => {
   // The reference falls back to a top-level context attribute with the path's last name when the
   // path itself is absent (its specification does not). Here an absent path is absent.
   const twoNotes = `namespace App { entity User; entity Doc;
@@ -92,23 +92,20 @@ test('an argument is read at the path the policy names and nowhere else', () => 
   const line = (input: string) => parseTraceLine(`@0 scope(principal: App::User::"a", resource: App::Doc::"d") request_context(input: ${input}, note: "top") ` +
     `App::Action::"Read"::request(input: ${input}, note: "top", callerPrincipal: App::User::"a", callerResource: App::Doc::"d", requestId: "r")`);
   assert.equal(e.process(line('{ document: "d" }')).decision?.allowed, true);
-  assert.equal(seen, null);
+  assert.equal(seen, 'top', 'the top-level attribute of the same name');
   assert.equal(e.process(line('{ document: "d", note: "inner" }')).decision?.allowed, true);
   assert.equal(seen, 'inner');
 
-  // Which of the two is in force is one internal switch. Both positions, on the same requests:
-  assert.equal(REFERENCE_CONTEXT_FALLBACK, false);
   const note: ProviderArgExpr = { a: 'path', root: 'context', path: ['input', 'note'] };
   const missing = line('{ document: "d" }'), present = line('{ document: "d", note: "inner" }');
-  assert.equal(resolveArg(note, missing, false), null);
-  assert.equal(resolveArg(note, missing, true), 'top', 'the reference reads the top-level attribute of the same name');
-  assert.equal(resolveArg(note, present, false), 'inner');
-  assert.equal(resolveArg(note, present, true), 'inner');
-  // The reference also drops leading `context` segments of the path.
-  const doubled: ProviderArgExpr = { a: 'path', root: 'context', path: ['context', 'note'] };
-  assert.equal(resolveArg(doubled, missing, false), null);
-  assert.equal(resolveArg(doubled, missing, true), 'top');
-  assert.deepEqual(resolveArg({ a: 'set', items: [note] }, missing, true), ['top']);
+  assert.equal(resolveArg(note, missing), 'top');
+  assert.equal(resolveArg(note, present), 'inner');
+  assert.deepEqual(resolveArg({ a: 'set', items: [note] }, missing), ['top']);
+  // Leading `context` segments of the path are dropped.
+  assert.equal(resolveArg({ a: 'path', root: 'context', path: ['context', 'note'] }, missing), 'top');
+  // With no top-level attribute of that name either, there is no value; and the whole context is never one.
+  assert.equal(resolveArg({ a: 'path', root: 'context', path: ['input', 'other'] }, missing), null);
+  assert.equal(resolveArg({ a: 'path', root: 'context', path: [] }, missing), null);
 });
 
 test('output methods get the stage before them, and an enum output is an entity of that enum', async () => {
@@ -381,5 +378,5 @@ test('the reference and this implementation print the same for the recorded prov
       byDesign.push(c.name);
     }
   }
-  assert.deepEqual(byDesign, ['absent_context_path_with_same_named_top_level_attribute']);
+  assert.deepEqual(byDesign, []);
 });

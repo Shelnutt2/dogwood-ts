@@ -44,15 +44,14 @@ export interface CompareOptions {
 }
 
 /**
- * The one documented verdict difference. All three conditions must hold: the trace's timestamps
- * go backwards, the event schema pins a field on every kind (so history is per key), and a
- * policy uses `previous` or `since`. The reference CLI then evaluates a rewritten formula over
- * one global history, in which an earlier event with a LATER timestamp is invisible, while this
- * engine (like the reference's own partitioned engine) takes the key's previous event by
- * position. Both the reference's live authorizer and this engine's default refuse backwards
- * timestamps, so the case needs `monotonicTime: false` to arise at all. See docs/testing.md.
+ * The one documented verdict difference: a decision this engine denies with the code
+ * `unordered-history`, whatever the reference decides. It takes a trace whose timestamps go
+ * backwards, an event schema that pins a field on every kind (so history is per key) and a
+ * policy using `previous` or `since`; such a denial anywhere else is a disagreement. Every
+ * other decision of the trace must still agree. See docs/testing.md.
  */
-export const NON_MONOTONE_POSITIONAL = 'non-monotone-positional: backwards timestamps + a pin on every kind + previous/since (reference CLI reads by time window, this engine by position)';
+export const UNORDERED_HISTORY = 'unordered-history: backwards timestamps + a pin on every kind + previous/since (this engine denies)';
+const unordered = (v: Verdict): boolean => v.code === 'unordered-history' && !v.allow && v.rules.length === 0;
 
 const base = (ref: Outcome): Pick<Comparison, 'bothAccept' | 'bothReject' | 'allows' | 'denies' | 'erroring' | 'gapDenials' | 'budgetDenials'> => ({
   gapDenials: 0,
@@ -67,12 +66,13 @@ const base = (ref: Outcome): Pick<Comparison, 'bothAccept' | 'bothReject' | 'all
 const show = (v: Verdict | undefined): string =>
   v ? `@${v.timestamp} ${v.allow ? 'ALLOW' : 'DENY'} rules=[${v.rules.join(',')}]${v.errors.length ? ` errors=${JSON.stringify(v.errors).slice(0, 200)}` : ''}` : '(no verdict)';
 
-/** The first difference between two verdict streams, or null. */
-export function firstDifference(ref: Verdict[], ours: Verdict[]): string | null {
+/** The first difference between two verdict streams, or null. Decisions of ours that `skip` picks are not compared. */
+export function firstDifference(ref: Verdict[], ours: Verdict[], skip: (v: Verdict) => boolean = () => false): string | null {
   const n = Math.max(ref.length, ours.length);
   for (let i = 0; i < n; i++) {
     const a = ref[i], b = ours[i];
     if (!a || !b) return `decision ${i}: reference ${show(a)}; ours ${show(b)} (reference has ${ref.length} decisions, ours ${ours.length})`;
+    if (skip(b)) continue;
     const same = String(a.timestamp) === String(b.timestamp) && a.allow === b.allow
       && a.rules.join(',') === b.rules.join(',') && (a.errors.length > 0) === (b.errors.length > 0);
     if (!same) return `decision ${i}: reference ${show(a)}; ours ${show(b)}`;
@@ -139,7 +139,9 @@ export function compare(ref: Outcome, ours: Outcome, oursDefault: Outcome | null
     return { ...b, class: 'accept-reject-disagree', detail: `reference parses the trace; ours does not: ${ours.message}` };
   }
 
-  let diff = firstDifference(ref.verdicts, ours.verdicts);
+  const notes = ours.notes;
+  const excused = !o.strict && notes?.nonMonotone && notes.partitioned && notes.positional ? unordered : undefined;
+  let diff = firstDifference(ref.verdicts, ours.verdicts, excused);
   if (!diff) {
     const a = ref.rejected.map((r) => r.position).join(','), c = ours.rejected.map((r) => r.position).join(',');
     if (a !== c) diff = `rejected history events: reference positions [${a}] (${ref.rejected[0]?.reason ?? ''}); ours [${c}] (${ours.rejected[0]?.reason ?? ''})`;
@@ -147,7 +149,7 @@ export function compare(ref: Outcome, ours: Outcome, oursDefault: Outcome | null
   if (!diff && oursDefault) {
     if (oursDefault.kind !== 'accept') diff = `default mode: ours ${oursDefault.kind}`;
     else {
-      const d = firstDifference(failClosed(ref.verdicts), oursDefault.verdicts);
+      const d = firstDifference(failClosed(ref.verdicts), oursDefault.verdicts, excused);
       if (d) diff = `default (fail-closed) mode: ${d}`;
     }
   }
@@ -161,10 +163,9 @@ export function compare(ref: Outcome, ours: Outcome, oursDefault: Outcome | null
       else { gapDenials = g.denials; budgetDenials = g.budget; }
     }
   }
-  if (diff && !o.strict && ours.notes?.nonMonotone && ours.notes.partitioned && ours.notes.positional) {
-    return { ...b, bothAccept: true, class: 'known-difference', known: NON_MONOTONE_POSITIONAL, detail: diff };
-  }
   if (diff) return { ...b, bothAccept: true, class: 'verdict-disagree', detail: diff };
+  const denials = excused ? ours.verdicts.filter(excused).length : 0;
+  if (denials) return { ...b, gapDenials, budgetDenials, bothAccept: true, class: 'known-difference', known: UNORDERED_HISTORY, detail: `${denials} of ${ours.verdicts.length} decisions denied here as unordered, the rest agree` };
   const defaults = `${gapDenials ? ` (${gapDenials} of them denied for a history gap under this engine's defaults)` : ''}${budgetDenials ? ` (${budgetDenials} of them denied by the default step budget)` : ''}`;
   return { ...b, gapDenials, budgetDenials, bothAccept: true, class: 'agree', detail: `${ref.verdicts.length} decisions agree${defaults}` };
 }

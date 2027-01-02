@@ -703,50 +703,35 @@ export function escapeDebug(s: string, singleQuote = true): string {
 export const joinPath = (segments: string[]) => segments.map((s) => s.replace(/[\\.]/g, '\\$&')).join('.');
 
 /**
- * How a `context.…` argument path that is not there is read. The one place
- * this is decided; not a public option.
+ * An argument's value on this request; `null` when it is absent.
  *
- * `false` (in force): it is absent, as the reference's specification says
- * (`Dogwood.Spec.Provider`, `Call.resolve`).
- *
- * `true`: the reference implementation's behaviour (`resolve_field_path` in
- * its `api.rs`). Leading path segments named `context` are dropped, and when
- * the rest does not resolve, the top-level context attribute named like the
- * path's last segment is used instead: `context.input.note` reads
- * `context.note` when `input.note` is missing.
- *
- * The two give different verdicts on policy sets both accept. Which one this
- * implementation follows is the owner's decision; see docs/providers.md.
+ * A `context.…` path is read as the reference implementation reads it
+ * (`resolve_field_path` in its `api.rs`): leading segments named `context` are
+ * dropped, and when the rest does not resolve, the top-level context
+ * attribute named like the path's last segment is used instead. So
+ * `context.input.note` reads `context.note` when `input.note` is missing.
  */
-export const REFERENCE_CONTEXT_FALLBACK: boolean = false;
-
-/** An argument's value on this request; `null` when it is absent. */
-export function resolveArg(arg: ProviderArgExpr, ev: Event, fallback: boolean = REFERENCE_CONTEXT_FALLBACK): Value | null | (Value | null)[] {
+export function resolveArg(arg: ProviderArgExpr, ev: Event): Value | null | (Value | null)[] {
   switch (arg.a) {
     case 'lit': return arg.v;
-    case 'set': return arg.items.map((x) => resolveArg(x, ev, fallback)) as (Value | null)[];
+    case 'set': return arg.items.map((x) => resolveArg(x, ev)) as (Value | null)[];
     case 'path': {
-      let v: Value | undefined;
       let path = arg.path;
       if (arg.root === 'context') {
-        if (fallback) {
-          // The reference's path starts with `context` itself, so at least that segment is dropped and named last.
-          while (path[0] === 'context') path = path.slice(1);
-          const leaf = arg.path.at(-1) ?? 'context';
-          // An empty rest resolves to nothing there, so the whole context is never the value.
-          let nested: Value | undefined = path.length ? { k: 'record', fields: ev.context } : undefined;
-          for (const name of path) nested = typeof nested === 'object' && nested.k === 'record' ? nested.fields.get(name) : undefined;
-          return nested ?? ev.context.get(leaf) ?? null;
-        }
-        v = { k: 'record', fields: ev.context };
-      } else {
-        const e = own(ev, arg.root);
-        if (!e) return null;
-        if (!path.length) return { k: 'entity', type: e.type, id: e.id };
-        // An attribute is read off the entities the request supplies; `id` is an attribute like any other.
-        v = ev.entities.get(uid(e))?.attrs.get(path[0]!);
-        path = path.slice(1);
+        // The reference's path starts with `context` itself, so at least that segment is dropped and named last.
+        while (path[0] === 'context') path = path.slice(1);
+        const leaf = arg.path.at(-1) ?? 'context';
+        // An empty rest resolves to nothing there, so the whole context is never the value.
+        let nested: Value | undefined = path.length ? { k: 'record', fields: ev.context } : undefined;
+        for (const name of path) nested = typeof nested === 'object' && nested.k === 'record' ? nested.fields.get(name) : undefined;
+        return nested ?? ev.context.get(leaf) ?? null;
       }
+      const e = own(ev, arg.root);
+      if (!e) return null;
+      if (!path.length) return { k: 'entity', type: e.type, id: e.id };
+      // An attribute is read off the entities the request supplies; `id` is an attribute like any other.
+      let v = ev.entities.get(uid(e))?.attrs.get(path[0]!);
+      path = path.slice(1);
       for (const name of path) v = typeof v === 'object' && v.k === 'record' ? v.fields.get(name) : undefined;
       return v ?? null;
     }
