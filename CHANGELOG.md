@@ -115,6 +115,17 @@ Nothing has been published to npm yet.
   is reached both ways and a difference is a deny
   (`node --import ./test/assert-incremental.ts ...`; a switch for this
   repository's tests, absent from the package).
+- Work on a value whose size an event chose is done once a decision or charged
+  to the step budget by that size. An entity's uid was built again at every
+  attribute read, `has`, tag read and `in`, and a provider call's arguments
+  were read through each time evaluation reached it, for a step each: with an
+  id of 300,000 characters, 20,000 policies that read the principal took 23
+  seconds (security review G-41) and take 0.04. Keys made of long texts
+  (members of large sets, rows of an aggregate) are charged a step for every
+  64 characters, where it was 256, so a decision that makes many of them runs
+  out of steps sooner. A provider's failure, and the text an extension
+  constructor refuses, are cut where they are very long (2,000 and 200
+  characters). No other verdict or message changes.
 - `ProviderOptions.version`: a string of the caller's that goes into the hash
   an idempotent replay is bound to, for a change in a provider's code or data
   (docs/providers.md, "Versions and replays").
