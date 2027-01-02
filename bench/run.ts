@@ -9,9 +9,9 @@
  *   node --expose-gc bench/run.ts --quick --shape bench/shape-baseline.json
  *       then check the run's scaling shape against the committed baseline
  *       (lib/shape.ts) and exit with status 1 if it fails. Scenarios behind a
- *       failed check are run again, up to twice, before it counts: a timing
- *       ratio can be spoiled by one busy moment on a shared machine, and a
- *       real regression fails every time.
+ *       check that failed by less than twice its limit are run again, up to
+ *       twice, before it counts: a timing ratio can be spoiled by one busy
+ *       moment on a shared machine. A larger failure counts at once.
  *
  * Environment: BENCH_BUDGET_SCALE (multiplies every budget), BENCH_RSS_CAP_MB
  * (memory cap while loading history, default 2600), and for the reference

@@ -397,7 +397,7 @@ jobs:
   bench:
     name: Performance regression check
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read # check out the repository
     steps:

@@ -17,7 +17,7 @@
  * than the baseline's tolerance times the recorded one, when the two
  * evaluators disagree on a verdict, or when a scenario it needs is missing.
  *
- *   node bench/compare.ts --record-shape bench/shape-baseline.json <run.json> [<run.json> ...] [--tolerance 4]
+ *   node bench/compare.ts --record-shape bench/shape-baseline.json <run.json> [<run.json> ...] [--tolerance 3]
  *
  * Writes the baseline from runs on one commit: the median of each ratio.
  */
@@ -63,7 +63,7 @@ if (shape) {
 }
 if (record) {
   // The default tolerance is argued in docs/performance.md, from the spread of each ratio over repeated runs.
-  const baseline = recordShape(files.slice(1).map(load), toleranceGiven !== undefined && toleranceGiven > 1 ? toleranceGiven : 4);
+  const baseline = recordShape(files.slice(1).map(load), toleranceGiven !== undefined && toleranceGiven > 1 ? toleranceGiven : 3);
   writeFileSync(files[0]!, JSON.stringify(baseline, null, 1) + '\n');
   console.log(`wrote ${files[0]} from ${files.length - 1} run(s):`);
   for (const [name, r] of Object.entries(baseline.ratios)) console.log(`  ${name}: ${r.ratio}x (${r.low} to ${r.high}), limit ${fmt(r.ratio * baseline.tolerance, 3)}x`);

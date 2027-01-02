@@ -114,16 +114,19 @@ Nothing has been published to npm yet.
   nothing but the two entry points can be imported, and that validation cannot
   be skipped through the Postgres entry point either.
 - A benchmark suite under `bench/` (not part of the package): deterministic
-  workloads, decision latency and throughput against history size, rule count,
-  key count and worker threads, live streams under `max_horizon`, the Postgres
-  store under concurrent writers, worst-case probes, and a comparison with the
-  reference CLI and wasm build. `npm run bench`, `npm run bench:quick`, and
-  `node bench/compare.ts` for a before/after table. The measured baseline
-  before incremental evaluation, the worst cases found and the proposed
-  latency targets are in `docs/performance.md`.
-- `npm run bench:ci` and a `bench` CI job: a regression tripwire built on step
-  counts, a scaling ratio measured within the run and time in units of a
-  calibration loop, with no absolute-time thresholds.
+  workloads; decision latency, throughput and memory against history size,
+  rule count, key count and worker threads; live streams under `max_horizon`;
+  the Postgres store with one caller and with concurrent writers from several
+  processes; policy load time; worst-case probes; and a comparison with the
+  reference CLI and wasm build. Every scenario runs by the default evaluator
+  and by the rescanning one (`incremental: false`, `cache: false`), side by
+  side. `npm run bench`, `npm run bench:quick`, and `node bench/compare.ts`
+  for a before/after table of two runs. Results, open worst cases and the
+  proposed targets against what was measured are in `docs/performance.md`.
+- `npm run bench:ci` and a `bench` CI job: the quick suite followed by a
+  scaling-shape check (`node bench/compare.ts --shape`), which compares ratios
+  measured inside one run with a committed baseline and has no threshold in
+  milliseconds. `test/incremental/measure.ts` is folded into the suite.
 
 - History gaps. `Options.onHistoryGap: 'deny' | 'report'` (default `'deny'`),
   `Outcome.gap` and `Outcome.gapError`, `engine.gaps()`, `engine.gap(key)`,

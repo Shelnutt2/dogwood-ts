@@ -1,0 +1,54 @@
+{
+ "format": "dogwood-ts-bench-shape/1",
+ "tolerance": 3,
+ "recorded": {
+  "commit": "5ea5ee7a6c01",
+  "date": "2027-01-02T02:35:10.679Z",
+  "node": "v22.19.0",
+  "cpu": "AMD Ryzen 5 3600X 6-Core Processor",
+  "runs": 12,
+  "workload": 2
+ },
+ "ratios": {
+  "mixed-100k-over-100": {
+   "ratio": 1.162,
+   "low": 1.029,
+   "high": 1.31
+  },
+  "mixed-10k-over-100": {
+   "ratio": 1.107,
+   "low": 0.9649,
+   "high": 1.366
+  },
+  "short-10k-over-100": {
+   "ratio": 1.094,
+   "low": 0.9735,
+   "high": 1.341
+  },
+  "long-10k-over-100": {
+   "ratio": 1.06,
+   "low": 0.875,
+   "high": 1.371
+  },
+  "aggregate-10k-over-100": {
+   "ratio": 11.69,
+   "low": 8.154,
+   "high": 13.39
+  },
+  "rules-1k-over-100": {
+   "ratio": 0.9941,
+   "low": 0.905,
+   "high": 1.072
+  },
+  "keys-100-over-1": {
+   "ratio": 1.349,
+   "low": 1.105,
+   "high": 1.77
+  },
+  "load-1k-over-100": {
+   "ratio": 10.34,
+   "low": 8.733,
+   "high": 13.03
+  }
+ }
+}

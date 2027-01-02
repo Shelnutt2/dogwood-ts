@@ -37,7 +37,7 @@ export function engineOptions(src: Sources, limits: Limits, overrides: Partial<O
   const options: Options = { ...src };
   if (limits.historyLimit === 'raised') Object.assign(options, UNLIMITED_PER_KEY);
   if (limits.stepBudget === 'raised') options.stepBudget = RAISED;
-  if (limits.evaluation === 'rescan') options.incremental = false;
+  if (limits.evaluation === 'rescan' || forceRescan) options.incremental = false;
   return { ...options, ...overrides };
 }
 
@@ -50,11 +50,14 @@ export function engineOptions(src: Sources, limits: Limits, overrides: Partial<O
  * - `BENCH_INJECT_QUADRATIC=1`: every decision also spins for 0.1 ns times
  *   the square of the number of events already seen (a complexity regression:
  *   nothing at a few hundred events, 10 ms at 10,000, a second at 100,000).
+ * - `BENCH_INJECT_RESCAN=1`: every engine is built with `incremental: false`,
+ *   as if the indexes had stopped being used.
  */
 const slowdown = Number(process.env['BENCH_INJECT_SLOWDOWN'] ?? '1');
 const quadratic = process.env['BENCH_INJECT_QUADRATIC'] === '1';
+const forceRescan = process.env['BENCH_INJECT_RESCAN'] === '1';
 export const injection: string | null =
-  slowdown > 1 ? `BENCH_INJECT_SLOWDOWN=${slowdown}` : quadratic ? 'BENCH_INJECT_QUADRATIC=1' : null;
+  slowdown > 1 ? `BENCH_INJECT_SLOWDOWN=${slowdown}` : quadratic ? 'BENCH_INJECT_QUADRATIC=1' : forceRescan ? 'BENCH_INJECT_RESCAN=1' : null;
 
 function spinUntil(deadline: number): void { while (performance.now() < deadline); }
 
@@ -78,5 +81,5 @@ class Slowed implements Driver {
 export function buildEngine(options: Options): Driver {
   // A store holds history and options are reused from round to round, so every engine gets a store of its own.
   const engine = new Engine(options.historyLimit === RAISED && options.store === undefined ? { ...options, store: unlimitedStore() } : options);
-  return injection ? new Slowed(engine) : engine;
+  return slowdown > 1 || quadratic ? new Slowed(engine) : engine;
 }

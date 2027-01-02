@@ -291,8 +291,10 @@ comes within a factor of 10 of the default).
 
 The proposed target "budget exhausted: a deny within 50 ms" is **not met**:
 decisions built to exhaust the default budget were denied after 78 to 214 ms
-in the measurements below. The default stays at 500,000; lowering it would
-meet the target at the price of the windows in the next section.
+when this was written, and the benchmark suite measures it again on every run
+(`probe-step-budget`; [docs/performance.md](performance.md) has the current
+figures). The default stays at 500,000; lowering it would meet the target at
+the price of the windows in the next section.
 
 ### How large a window the default budget allows
 
@@ -382,7 +384,7 @@ limits. Memory is therefore bounded by the larger of the cache's bounds and
 one key at its limits (plus the windows of decisions in flight, which exist
 with or without the cache). A cached event and its share of the index took
 about 1,800 bytes of heap where its stored form is 387 bytes (measured on
-20,000 events of the shape the measurements below use): a cache full to the
+20,000 events of four fields each): a cache full to the
 default `maxEvents` with such events is about 360 MB of heap. Size
 `maxEvents` and `maxBytes` for the keys that are busy at the same time and
 for the memory the process has, with that ratio in mind.
@@ -562,160 +564,20 @@ pass with it on.
 
 ## Measurements
 
-`node --expose-gc test/incremental/measure.ts [--quick]` prints all of this,
-with the machine and its load. The numbers below are from one shared 12-thread
-machine (AMD Ryzen 5 3600X, 31 GB, Node 22.19) with a load average between 8
-and 18 from other work while they were taken, so they are pessimistic and
-noisy; the script repeats each measurement three times and prints the spread.
-They are what one run gave, not a guarantee.
+The measurements are in [docs/performance.md](performance.md). They come from
+the benchmark suite under `bench/` (`npm run bench:quick`, `npm run bench`),
+which runs every scenario twice on the same input: as the engine evaluates by
+default, and with `incremental: false` (through Postgres, `cache: false`), and
+checks that the two gave the same verdicts. The script that used to print this
+section's tables, `test/incremental/measure.ts`, was folded into that suite:
 
-What the runs change from the defaults: `historyLimit` is raised above
-100,000 for the large keys; the rescanning engine is given a step budget large
-enough to finish (under the default it is denied on the large keys, which is
-the budget doing its job); the incremental engine always runs under the
-default budget.
-
-### In memory, one key
-
-Four rules on one partition key (separation of duty with `formerly`, a rate
-cap with `count_within`, a spend cap with `sum_within`, "not revoked since
-granted" with `since`), all over 24 hours or 1 hour, `max_horizon = 24h`, the
-key held at a steady size (every append evicts about one event). Latency of a
-decision in milliseconds, all four rules loaded:
-
-| Live events on the key | Indexed p50 | Indexed p99 | Rescanning p50 | Rescanning p99 |
-|---:|---:|---:|---:|---:|
-| 100 | 0.023 | 0.046 | 0.155 | 0.695 |
-| 10,000 | 0.022 | 0.040 | 22.4 | 32.0 |
-| 100,000 | 0.036 | 0.068 | 374 | 392 |
-| 1,000,000 | 0.033 | 0.23 | 5,880 | 5,889 |
-
-At 1,000,000 events the three runs' p99 were 0.084, 0.23 and 3.2 ms, and the
-slowest single decision of 6,000 took 7.4 ms (garbage collection of a 1.6 GB
-heap; the process peaked at 2.6 GB resident). Each rule alone at 1,000,000
-events: p50 0.020 to 0.029 ms and p99 0.049 to 0.097 ms indexed, against 81
-ms (`count_within`) to 4.2 s (`sum_within`) rescanning. Indexed throughput on
-one thread, all four rules loaded, was 17,000 decisions a second at 1,000,000
-events and 25,000 to 42,000 at the smaller sizes.
-
-Memory: about 1,600 bytes of heap per retained event, and for the indexes of
-these four rules 101 bytes per event at 10,000 events on the key, 26 at
-100,000 and 18 at 1,000,000. Building a key's index on first use took 19 ms,
-207 ms and 2.8 s at those sizes.
-
-### Rule sets
-
-Five rule shapes over 50 actions; 2,000 events on the key. "Rescanning" is
-`incremental: false`: every policy considered, every window rescanned.
-
-| Rules | Load | Indexed p50 | Indexed p99 | Rescanning p50 | Rescanning p99 |
-|---:|---:|---:|---:|---:|---:|
-| 10 | 11 ms | 0.013 | 0.041 | 0.018 | 2.1 |
-| 100 | 29 ms | 0.021 | 0.047 | 1.27 | 4.9 |
-| 1,000 | 245 ms | 0.061 | 0.15 | 11.8 | 44 |
-| 10,000 | 1.8 s (1.6 to 2.4) | 0.71 | 2.2 | 100 | 318 |
-
-About 200 of the 10,000 rules name a given request's action, and those are
-the ones a decision considers.
-
-**Since the validator audit that 10,000-rule set no longer loads under the
-default event schema, and the reference refuses it too.** The reference
-rewrites every temporal condition to a key-local form when the event schema
-has a universal pin (the default one pins `callerPrincipal`), and charges the
-nodes that rewrite creates to one budget of 1,000,000 for the whole policy
-text; the validator now counts the same charges (`src/relativize-budget.ts`).
-These rules cost about 200 nodes each (250 for each temporal condition), so
-about 5,000 of them fit: the reference's `dogwood validate` accepts the first
-5,000 and refuses the 10,000 with `lowering exceeds the node budget of
-1000000`, at rule 5,012. Under an event schema with no pin nothing is
-rewritten and both accept all 10,000. Measured again on that footing (one
-quick run, load average 7):
-
-| Rules | Event schema | Load | Indexed p50 | Indexed p99 | Rescanning p50 | Rescanning p99 |
-|---:|---|---:|---:|---:|---:|---:|
-| 1,000 | default | 191 ms | 0.053 | 0.17 | 10.5 | 45 |
-| 5,000 | default | 695 ms (618 to 815) | 0.21 | 0.61 | 66 | 103 |
-| 10,000 | default | refused at load, as by the reference | | | | |
-| 10,000 | default without its pin | 1.15 s (1.15 to 1.23) | 0.40 | 1.1 | 99 | 268 |
-
-So the number of temporal rules one policy set can hold under a pinned event
-schema is bounded by the reference's lowering budget, not by this engine:
-how many depends on the size of the conditions.
-
-### Many keys
-
-20,000 partition keys with 10 events each: p50 0.033 ms, p99 0.14 ms indexed;
-p50 0.058 ms, p99 0.14 ms rescanning. On keys this small the index buys
-little and costs about 200 bytes per retained event (each key has its own
-small index).
-
-### Out of steps
-
-Policies built to exhaust the budget (three nested windows over 3,000 events)
-are denied after 78 to 214 ms under the default budget across the runs, by either evaluator.
-The three reproducers of the budget finding, which ran for 447 s, 14 s and 43
-s before, now end in 0.1 s (a budget deny), 0.03 s (the right answer, in
-linear time) and 0.1 s (a budget deny).
-
-### Postgres
-
-A local PostgreSQL 16 test cluster as `scripts/pg-test-cluster.sh` sets it up,
-**with `fsync` off**: these are not the numbers of a durable server, and a
-real one adds its commit latency to every figure. One key, four rules,
-decisions one at a time; the database stamps events with its own clock, so
-nothing expires during the run and each measured decision adds an event.
-(When these rows were measured the cache's default held 50,000 events and a
-larger key was not cached, so `cache.maxEvents` was raised; now the key used
-last always stays and the rows need nothing raised but `historyLimit`.)
-
-| Live events on the key | Cache on p50 | Cache on p99 | Cache off p50 | Cache off p99 | First decision after another engine wrote to the key |
-|---:|---:|---:|---:|---:|---:|
-| 100 | 0.90 | 1.7 | 4.7 | 6.3 | 5.6 |
-| 1,000 | 0.78 | 1.2 | 16 | 27 | 22 |
-| 10,000 | 0.64 | 0.82 | 132 | 155 | 146 |
-| 100,000 | 0.63 | 1.6 | 1,554 | 1,760 | 1,313 |
-
-With the cache off the 100,000-event decisions only finish because the run
-raises the step budget; under the default they are denied.
-
-Sixteen writers in one process, always busy, over 2,000 keys (a pool of 16
-connections). This is a closed loop at saturation: one Node thread does the
-encoding, decoding and deciding for all sixteen, so the latencies are mostly
-time spent waiting for that thread, and throughput is the figure to read.
-
-| Keys hold | Cache | p50 | p99 | Decisions a second |
-|---|---|---:|---:|---:|
-| 10 to 13 events | on (default bounds) | 3.4 | 8.2 | 4,100 |
-| 10 to 13 events | off | 6.8 | 17 | 2,200 |
-| 50 to 66 events | on (default bounds; all 132,000 events held, none evicted) | 3.7 | 8.8 | 3,900 |
-| 50 to 66 events | off | 14 | 24 | 1,100 |
-
-The last two rows are from one run at a load average of 7 to 9, after the
-cache's default bounds became 200,000 events and 128 MiB. Under the earlier
-default of 50,000 events the same working set did not fit and the cache
-evicted constantly (p50 8.8 to 12 ms, 1,200 to 1,700 decisions a second);
-the same run with the cache off gave p50 15 to 18 ms on a busier machine.
-
-### After the engine hardening
-
-The tables above were measured before this work was rebased onto the engine
-hardening (per-event snapshots and bounds, per-key limits, history gaps).
-Two rows were measured again on the rebased code, alternating with the
-earlier build on the same machine at a load average of 10 to 12:
-
-| Row | Before | After |
-|---|---|---|
-| In memory, 100,000 events, four rules, indexed | p50 0.025 to 0.026 ms, p99 0.046 ms | p50 0.031 to 0.037 ms, p99 0.051 to 0.123 ms |
-| Postgres, 10,000 events, cache on | p50 0.70 to 0.71 ms, p99 1.9 to 2.0 ms | p50 0.70 to 0.80 ms, p99 1.4 to 2.2 ms |
-
-The in-memory difference is the work the hardening does on every call before
-the decision (the event is copied and measured once at entry): a `process`
-call with one unconditional permit and no temporal condition took 9.1
-microseconds before either change, 12.0 with the hardening alone, 10.5 with
-incremental evaluation alone and 13.2 with both (best of 24 runs of 100,000
-calls each). Through Postgres it disappears in the round trips. A retained
-event now takes about 1,930 bytes of heap in the in-memory store (1,600
-before).
+| What this section had | Where it is now |
+|---|---|
+| In memory, one key, 100 to 1,000,000 events | `history-*`, with the heap per retained event before and after the indexes are built |
+| Rule sets, and the 10,000-rule set the validator refuses under a pinned event schema | `probe-rule-limit` (the same five rule shapes over 50 actions, with the reference validator's answer beside this one's) and `rules-*` |
+| Many keys | `keys-*` |
+| Out of steps | `probe-step-budget` |
+| Postgres, one key and concurrent writers, cache on and off | `postgres-*` |
 
 ## Limits
 

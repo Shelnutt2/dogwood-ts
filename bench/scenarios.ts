@@ -112,7 +112,7 @@ function keyScenarios(quick: boolean): Scenario[] {
       over, perKey, keys, { decisions, rounds, budgetS });
   if (quick) return both(many(100, 100, 200, 30));
   return [
-    ...both(many(100, 1000, 500, 240), { decisions: 200 }), ...both(many(1000, 100, 500, 240)), ...both(many(10_000, 10, 500, 240)), ...both(many(20_000, 10, 500, 300)),
+    ...both(many(100, 100, 500, 120)), ...both(many(100, 1000, 500, 240), { decisions: 200 }), ...both(many(1000, 100, 500, 240)), ...both(many(10_000, 10, 500, 240)), ...both(many(20_000, 10, 500, 300)),
     // A million events in one engine, a hundred per key: what a small key pays for everyone else's history.
     ...both(many(10_000, 100, 500, 420, {}, '', 1), { decisions: 100 }),
     ...both(many(100, 1000, 200, 300, { pin: 'none' }, '-unpinned'), { decisions: 50 }),

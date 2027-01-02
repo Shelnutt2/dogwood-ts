@@ -67,21 +67,25 @@ export function ratioOf(check: ShapeCheck, byId: Map<string, ScenarioResult>): {
 
 const x = (n: number) => `${Number(n.toPrecision(3))}x`;
 
-export interface ShapeReport { ok: boolean; text: string; /** Scenarios behind the checks that failed, for a second attempt. */ retry: string[] }
+export interface ShapeReport { ok: boolean; text: string; /** Scenarios behind the checks that failed narrowly, for a second attempt; empty when a failure is too large, or of a kind, that another attempt cannot change. */ retry: string[] }
 
 export function checkShape(baseline: ShapeBaseline, run: RunFile): ShapeReport {
   const byId = new Map(run.results.map((r) => [r.id, r]));
   const rows: string[][] = [];
   const retry = new Set<string>();
-  let failed = 0;
+  let failed = 0, gross = false;
   for (const check of CHECKS) {
     const base = baseline.ratios[check.name];
     const got = ratioOf(check, byId);
     const limit = base ? base.ratio * baseline.tolerance : undefined;
     let verdict: string;
     if (!base) { verdict = 'FAIL: not in the baseline (record it again)'; failed++; }
-    else if (got.ratio === undefined) { verdict = `FAIL: ${got.problem}`; failed++; retry.add(check.top); retry.add(check.bottom); }
-    else if (got.ratio > limit!) { verdict = 'FAIL'; failed++; retry.add(check.top); retry.add(check.bottom); }
+    else if (got.ratio === undefined) { verdict = `FAIL: ${got.problem}`; failed++; gross = true; }
+    else if (got.ratio > limit!) {
+      verdict = 'FAIL'; failed++; retry.add(check.top); retry.add(check.bottom);
+      // Noise does not double a ratio that repeated runs held within a third of its median.
+      if (got.ratio > limit! * 2) gross = true;
+    }
     else verdict = 'ok';
     rows.push([check.name, check.what, got.ratio === undefined ? '' : x(got.ratio), base ? `${x(base.ratio)} (${x(base.low)} to ${x(base.high)})` : '', limit === undefined ? '' : x(limit), verdict]);
   }
@@ -106,7 +110,7 @@ export function checkShape(baseline: ShapeBaseline, run: RunFile): ShapeReport {
   if (pairs === 0) { out.push('FAIL: no scenario ran by both evaluators'); failed++; }
   failed += disagree.length;
   out.push('', failed ? `FAILED: ${failed} check(s)` : `passed: ${CHECKS.length} ratio checks`);
-  return { ok: failed === 0, text: out.join('\n'), retry: [...retry] };
+  return { ok: failed === 0, text: out.join('\n'), retry: gross || disagree.length ? [] : [...retry] };
 }
 
 const median = (xs: number[]): number => { const s = [...xs].sort((a, b) => a - b); return s.length % 2 ? s[s.length >> 1]! : (s[s.length / 2 - 1]! + s[s.length / 2]!) / 2; };
