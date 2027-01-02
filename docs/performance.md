@@ -12,7 +12,7 @@ Every figure on this page comes from the committed result file named in
 written beside it. The targets at the end are proposals for Seth to accept or
 change; the column beside each says what was measured.
 
-    npm run bench:quick     # about 80 seconds: a cut-down pass over the same code paths
+    npm run bench:quick     # about 80 to 90 seconds: a cut-down pass over the same code paths
     npm run bench           # the full matrix, 40 minutes on the machine below
     npm run bench:ci        # the quick pass, then the scaling-shape check CI runs
     node bench/compare.ts <before.json> <after.json>                  # two runs side by side
