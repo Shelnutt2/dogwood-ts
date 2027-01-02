@@ -1082,19 +1082,23 @@ export class PostgresStore implements AsyncHistoryStore {
   /** The gaps this process has not been able to write to the database yet. It is denying those keys; other processes are not. */
   pendingGaps(): PendingGap[] {
     const out: PendingGap[] = [];
-    for (const [key, entry] of this.pending) {
-      if (entry.total <= entry.written) continue;
-      const gap: PendingGap = { key, cause: entry.cause, count: entry.total - entry.written, error: entry.error };
-      if (key === STORE_WIDE) gap.storeWide = true;
-      out.push(gap);
+    for (const key of this.pending.keys()) {
+      const gap = this.pendingOn(key);
+      if (gap) out.push(gap);
     }
     return out;
   }
-  /** The pending gap that bears on `key`: its own, or the pending store-wide one. */
+  private pendingOn(key: string): PendingGap | undefined {
+    const entry = this.pending.get(key);
+    if (!entry || entry.total <= entry.written) return undefined;
+    const gap: PendingGap = { key, cause: entry.cause, count: entry.total - entry.written, error: entry.error };
+    if (key === STORE_WIDE) gap.storeWide = true;
+    return gap;
+  }
+  /** The pending gap that bears on `key`: its own, or the pending store-wide one. Two lookups, however many are pending. */
   pendingGap(key: string): PendingGap | undefined {
     if (this.pending.size === 0) return undefined;
-    const all = this.pendingGaps();
-    return all.find((g) => g.key === key) ?? all.find((g) => g.key === STORE_WIDE);
+    return this.pendingOn(key) ?? this.pendingOn(STORE_WIDE);
   }
 
   /**
