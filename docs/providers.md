@@ -279,7 +279,9 @@ the decision asks (all of them by default):
 | An id that is not a value of the declared enum | ``provider `X`.path: `ID` is not a member of `Ns::Enum` `` (the reference's wording) |
 | An argument has a type a provider cannot receive | ``provider `X`: an argument is a datetime, which a provider cannot receive`` |
 
-For a method the reason names it: ``provider `X`: method `m` failed: …``.
+For a method the reason names it: ``provider `X`: method `m` failed: …``. A
+reason over 2,000 characters is cut there, and its length given: an
+implementation may quote an argument, which can be as long as an event.
 
 These deny whatever `onPolicyError` is set to, under both `evaluation`
 settings: `'skip'` applies to ordinary Cedar evaluation errors, never to a

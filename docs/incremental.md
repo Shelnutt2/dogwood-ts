@@ -270,28 +270,73 @@ other limits bound something else, and stay separate for that reason:
   not charged in steps.
 
 A step is a unit of work that takes a small, bounded time whatever the events
-hold. What is charged (`src/budget.ts`):
+hold. That rests on one rule. Whoever sends an event chooses how long its
+strings are, how large its sets, how many its parents and tags; so **work in
+proportion to a size the event chose is either done once a decision for each
+distinct value, or charged by that size**. An operation that reads such a value
+each time it is asked and charges a step for it is a way around the budget,
+however cheap it looks on an ordinary event: reading an entity built its uid
+from its id each time (security review G-41), and 20,000 policies that read a
+principal with an id of 300,000 characters took 23 seconds, within the budget.
 
-| Work | Steps |
-|---|---|
-| A condition node evaluated at a timepoint, in either temporal evaluator | 1 |
-| An event a loop looks at and finds outside its window (windows with timestamps out of order only; an ordered window is bounded by binary search and the loop stops at its edge) | 1 |
-| Finding out whether a window's timestamps are in order, when the store's index does not already know (rescanning only) | 1 per event, once per decision |
-| Copying the variable bindings, beyond 8 of them (rescanning only) | 1 per 8 bindings |
-| A Cedar expression node | 1 |
-| A policy considered for the request | 1 |
-| A row a predicate yields where rows are collected: under a quantifier, at the anchor of a `since`, in a count or a sum that is not read off the index (built, merged, projected and keyed to drop duplicates: 1.5 to 3 microseconds). Either evaluator | 4, on top of the node |
-| A policy whose evaluation ends in an error (raised, caught and reported: 5 to 15 microseconds whatever the policy) | 32 |
-| Working out what an entity is a descendant of, the first time a decision asks `in` of it | 1 per edge followed, and 1 per 256 characters of a long parent uid; once per entity per decision |
-| An `in` test, in a scope or a condition, after that | 1 per candidate (a lookup) |
-| Comparing, keying or searching values: `==`, `contains`, `containsAll`, `containsAny`, removing duplicate rows | 1 per set member and record field on both sides, 1 per 256 characters of a string |
-| Putting the keys of a set's members or a record's fields in one order, when a set or record is itself a member of a set that is compared through keys | 1 per 256 characters of key, times log2 of the number of keys |
-| `like` | 1 per 256 characters of the pattern and the text (its two ends are compared outright), and 1 per 32 characters a search between two wildcards reads |
-| An extension constructor (`decimal`, `ip`, `datetime`, `duration`) | 1 per 256 characters of its argument |
+What is charged (`src/budget.ts`):
+
+| Work | Cost in the size of what it reads | Steps |
+|---|---|---|
+| A condition node evaluated at a timepoint, in either temporal evaluator | constant | 1 |
+| An event a loop looks at and finds outside its window (windows with timestamps out of order only; an ordered window is bounded by binary search and the loop stops at its edge) | constant | 1 |
+| Finding out whether a window's timestamps are in order, when the store's index does not already know (rescanning only) | events | 1 per event, once per decision |
+| Copying the variable bindings, beyond 8 of them (rescanning only) | bindings; the values are not copied | 1 per 8 bindings |
+| A Cedar expression node | constant | 1 |
+| A policy considered for the request | constant | 1 |
+| A row a predicate yields where rows are collected: under a quantifier, at the anchor of a `since`, in a count or a sum that is not read off the index (built, merged, projected and keyed to drop duplicates: 1.5 to 3 microseconds). Either evaluator | constant, and its key as below | 4, on top of the node |
+| A policy whose evaluation ends in an error (raised, caught and reported: 5 to 15 microseconds whatever the policy) | constant | 32 |
+| Knowing which entity a value names: building its uid, `Type::"id"`, and finding it among the request's entities | characters of type and id | 1 per 64 characters of a text over 256; once per decision for each object that names an entity (the principal, a value of the context, a literal of a policy) |
+| An attribute, `has` or a tag of an entity, after that; `is` | constant | part of the node |
+| Finding a field, an attribute or a tag by a name or key over 256 characters | characters of the name | 1 per 256 characters; a tag's key over 16,383, 1 per 64, and the entity's own such keys once per decision |
+| Working out what an entity is a descendant of, the first time a decision asks `in` of it | edges; characters of the parents' uids | 1 per edge followed; 1 per 64 characters of a parent uid over 256, once per decision for each entity walked through |
+| An `in` test, in a scope or a condition, after that | candidates | 1 per candidate (a lookup); 1 per 256 characters of a scope's target over 256 |
+| `==` in a scope or a condition, `contains`, an argument of a predicate, a pinned field | members, fields and characters, as far as the two agree in length | 1 per set member and record field on both sides; 1 per 256 characters of a string or id over 256 |
+| Making a key of a value: `==`, `containsAll` and `containsAny` of sets of more than 8, removing duplicate rows | members, fields and characters | 1 per set member and record field; 1 per 64 characters of a text over 256 |
+| Putting the keys of a set's members or a record's fields in one order, when a set or record is itself a member of a set that is compared through keys | characters of key | 1 per 256 characters of key, times log2 of the number of keys |
+| `like` | characters of the pattern and the text | 1 per 256 characters of both (its two ends are compared outright), and 1 per 32 characters a search between two wildcards reads |
+| An extension constructor (`decimal`, `ip`, `datetime`, `duration`) | characters of its argument, which the validator requires to be a literal | 1 per 32 characters of an argument over 256 |
+| A provider call that evaluation reaches | constant | part of the node |
+
+What is in proportion to an event and not charged is done a fixed number of
+times for each event or decision, and is bounded by the limits on one event:
+
+| Work | Cost in the size of what it reads | Done |
+|---|---|---|
+| Copying the event, checking it against the schemas, comparing its pinned fields with the request | the event | once an event; the checks of the request and its entities, once an evaluation |
+| The partition key | the pinned fields; a key is at most 4,096 characters (`MAX_KEY_LENGTH`), and an event whose key would be longer is refused | once an event |
+| The policy index: which policies' scopes can match | characters of the principal's and the resource's type and id | one key for each, once an evaluation |
+| The values a temporal condition reads off the request (`requestEnv`) | fields of the context and of the principal and resource; the values are not copied | once an evaluation |
+| A bucket key of a history index | at most 256 characters of each value; an event with a longer one is not in the bucket, and the loop compares it, charged as `==` | once an event for each index; once for each lookup, part of its node |
+| The arguments of provider calls | the distinct arguments the policies write, each read through once | once a decision for each, however many calls and policies hold it (`ProviderRun` in `src/providers.ts`) |
+
+(An evaluation is a whole decision, except that one which waits for providers
+is evaluated again as their results arrive.) What a provider does when it is
+called is its own, bounded by its time budget and not by steps: it is called
+once for each distinct list of arguments.
 
 Set equality, `containsAll` and `containsAny` are linear in the sizes of the
 sets (members are hashed by a canonical key; sets of 8 or fewer are compared
-directly), and are charged per member either way.
+directly), and are charged per member either way. That a lookup does not
+depend on the other keys of its table needs care with long ones: V8 in Node
+22 and 24 hashes a string of more than 16,383 characters by its length alone,
+so looking one up in a `Set` of 200 that differ only at their ends compares it
+with each of them (117 microseconds at 16,384 characters, where it is 1.2 at
+16,383; Node 26 does not do this). Tables an event can fill with such keys cut
+them into pieces that are hashed by their content (`src/text-map.ts`, with the
+measurements).
+
+test/long-values.test.ts holds every one of these to it: a long value in each
+place an event can have one, under each operator that reads one, hundreds of
+reads to a decision, against a bound on processor time made of a constant and
+the steps charged. `bench/lib/long-values.ts` makes the cases, and the
+`probe-budget-worst` benchmark reports the same ones. A new operator, or a new
+place for a value, is a line there.
 
 **The entity hierarchy.** Cedar works out, for every entity of a request,
 everything it is a descendant of before it evaluates a policy, and `in` is
@@ -300,7 +345,9 @@ then a lookup. The engine does the same on demand (`Hierarchy` in
 hierarchy above it once (iteratively, each entity visited once, so a cycle
 ends the walk and no number of parents overflows the stack), keeps the set
 for the rest of the decision, and answers every later `in` on that entity
-from it. The scope checks in front of the policies and the `in` of a
+from it. Everything else that is known of an entity is found the same way: by
+the object that names it, whose uid is built once (the rule above), so an
+attribute read costs the same whatever the length of the id. The scope checks in front of the policies and the `in` of a
 condition share the one memo, and so do action groups (an action's parents
 come from the schema, an entity's from the request). An entity the request
 did not supply is in itself and in nothing else, as before. So 10,000
@@ -354,50 +401,73 @@ and times it. The long-key cases fill one key as far as the default limits
 let it grow: with these events that is 30,283, where `maxWindowBytes` (64
 MiB) stops it well before `historyLimit` (100,000). Median of 15 decisions in
 each of three runs, and the slowest single decision of the 45, on the
-development machine (12 threads, load average 2 to 4):
+development machine (12 threads, and not quiet: load average 8 to 14):
 
 | What the budget is spent on | Time to the deny | Slowest | Per step |
 |---|---:|---:|---:|
-| Rows collected by rescanning: four `count_within` over 24h on a key of 30,219 events, `incremental: false` | 161 to 171 ms | 196 ms | 320 to 340 ns |
-| Rows collected by rescanning: four counts of distinct values over 24h on that key, `incremental: false` | 148 to 162 ms | 208 ms | 295 to 325 ns |
-| A policy that ends in an error: 20,000 policies, each an integer overflow | 131 to 142 ms | 168 ms | 260 to 285 ns |
-| `like`, a search between two wildcards: 40 policies `like "*x…xy*"` (1,000 x) against 500 runs of 999 x and a z | 109 to 113 ms | 154 ms | 220 ns |
-| Cedar expression nodes: 1,000 policies, each 24 clauses summing 25 terms | 89 to 99 ms | 122 ms | 180 to 200 ns |
-| Rows collected from the index: eight counts of distinct values over 24h on that key | 85 to 86 ms | 98 ms | 170 ns |
-| Hierarchy and scopes: 70,000 policies `principal in Group::"g0"` with a condition, a principal with 15,000 parents | 74 to 80 ms | 149 ms | 150 to 160 ns |
-| Hierarchy, many entities: 400 policies, each asking `in` of another group of a chain of 5,000 | 69 to 75 ms | 155 ms | 140 to 150 ns |
-| Policies considered: 600,000 policies with no condition | 68 to 71 ms | 81 ms | 140 ns |
-| Set equality: 40 policies, each `==` of two sets of 10,000 strings | 56 to 57 ms | 66 ms | 110 ns |
-| Sets of sets, whose keys are ordered: 150 policies, each `==` of two sets of 10 sets of 180 strings sharing 120 characters | 52 to 54 ms | 76 ms | 105 ns |
-| Set members: 40 policies, each `containsAll` over two sets of 10,000 strings | 45 to 46 ms | 80 ms | 90 ns |
-| Events read across a long key: three nested 24h windows over logins from seven devices, from the index, on that key | 41 to 45 ms | 93 ms | 85 to 90 ns |
-| The same, rescanning | 42 to 46 ms | 63 ms | 85 to 95 ns |
-| Values in a temporal condition: a set of 600 strings compared with the set of each of 1,000 events | 39 to 44 ms | 54 ms | 80 to 90 ns |
-| Long strings: 1,000 policies, each `==` of two equal strings of 240,000 characters | 3 ms | 5 ms | 7 ns |
-| `like`, the two ends only: 400 policies `like "*a…ab"` against 500,000 a | 1 ms | 2 ms | 2 ns |
+| Rows collected by rescanning: four `count_within` over 24h on a key of 30,219 events, `incremental: false` | 177 to 253 ms | 369 ms | 355 to 505 ns |
+| Rows collected by rescanning: four counts of distinct values over 24h on that key, `incremental: false` | 163 to 202 ms | 251 ms | 325 to 405 ns |
+| A policy that ends in an error: 20,000 policies, each an integer overflow | 162 to 192 ms | 276 ms | 325 to 385 ns |
+| `like`, a search between two wildcards: 40 policies `like "*x…xy*"` (1,000 x) against 500 runs of 999 x and a z | 120 to 150 ms | 187 ms | 240 to 300 ns |
+| Events read across a long key: three nested 24h windows over logins from seven devices, from the index, on that key | 56 to 174 ms | 217 ms | 115 to 345 ns |
+| Rows collected from the index: eight counts of distinct values over 24h on that key | 91 to 140 ms | 200 ms | 180 to 280 ns |
+| Hierarchy and scopes: 70,000 policies `principal in Group::"g0"` with a condition, a principal with 15,000 parents | 99 to 130 ms | 231 ms | 195 to 260 ns |
+| Cedar expression nodes: 1,000 policies, each 24 clauses summing 25 terms | 100 to 121 ms | 136 ms | 200 to 240 ns |
+| Policies considered: 600,000 policies with no condition | 95 to 105 ms | 132 ms | 190 to 210 ns |
+| Set equality: 40 policies, each `==` of two sets of 10,000 strings | 79 to 91 ms | 116 ms | 160 to 180 ns |
+| Events read across a long key: the same three nested windows, rescanning | 49 to 80 ms | 103 ms | 100 to 160 ns |
+| Set members: 40 policies, each `containsAll` over two sets of 10,000 strings | 58 to 79 ms | 104 ms | 115 to 155 ns |
+| Hierarchy, many entities: 400 policies, each asking `in` of another group of a chain of 5,000 | 67 to 76 ms | 105 ms | 135 to 150 ns |
+| Values in a temporal condition: a set of 600 strings compared with the set of each of 1,000 events | 53 to 70 ms | 74 ms | 105 to 140 ns |
+| Sets of sets, whose keys are ordered: 150 policies, each `==` of two sets of 10 sets of 180 strings sharing 120 characters | 54 to 58 ms | 68 ms | 110 to 115 ns |
+| Long strings: 1,000 policies, each `==` of two equal strings of 240,000 characters | 4 to 5 ms | 9 ms | 8 to 10 ns |
+| `like`, the two ends only: 400 policies `like "*a…ab"` against 500,000 a | 1 to 2 ms | 5 ms | 3 to 4 ns |
 
-**Under the default options the worst decision measured takes 0.13 to 0.14
-seconds at the median and 0.17 for the slowest single one** (policies that
+**Under the default options the worst decision measured takes 0.16 to 0.19
+seconds at the median and 0.28 for the slowest single one** (policies that
 end in errors); with `incremental: false`, or through the Postgres store
-with `cache: false`, 0.16 to 0.17 seconds and 0.21 (aggregates that collect a
-row from every event of a full key). A step costs between 2 and 340 ns; no
+with `cache: false`, 0.18 to 0.25 seconds and 0.37 (aggregates that collect a
+row from every event of a full key). A step costs between 1 and 510 ns; no
 row is far above the rest, which is the property the budget needs (before
 the second security pass an `in` against 15,000 parents cost a step for
 7,500 edges, and the same budget let one decision run for 35 seconds; before
 rows were charged, a `count_within` over a day took a step for 1.1
 microseconds of rescanning).
 
-These figures are lower than the ones this section had before (0.12 to 0.29
-seconds at the median, 0.42 for the slowest), for three reasons that were
-not separated: the machine was quieter (a load average of 2 to 4 against 6
-to 15, under which every row took up to 1.5 times as long); a key now stops
-at about 30,000 of these events where the table had keys of 90,000, since an
-event is counted at the heap it holds (docs/stores.md); and a stored event
-is an object with a fixed layout where it was a hash table (next paragraph).
-A deployment that raises `maxWindowBytes` and `historyLimit` gets the longer
-keys back, and with them longer decisions: the per-event rows above grow
-with the key until the budget ends them, which for the rescanned counts is
-at about 62,000 events for one rule.
+**Long values.** The same probe, in the same three runs, decides requests
+that carry a value of 300,000 characters, or up to a hundred of 16,384,
+against policies that read it, a thousand of them in most cases. "Before" is
+processor time on the tree before G-41 was fixed, with 400 policies where
+this has 1,000:
+
+| What reads the long value | Median time | Per step | Before |
+|---|---:|---:|---:|
+| An entity with a long id: an attribute, `has`, `hasTag`, `in`, `is ... in` | 3 to 8 ms, decided | | 515 to 1,086 ms, decided |
+| `==` of two long strings or ids, `contains`, the two ends of a `like` | 1 to 7 ms, denied for budget | 1 to 14 ns | 2 to 10 ms |
+| Keys of long strings: `==` of nine records that hold one, `containsAll` of nine, sets of 60 to 100 | 46 to 92 ms, denied for budget | 92 to 184 ns | 117 to 655 ms |
+| The same where JSON would escape every character | 101 to 115 ms, denied for budget | 201 to 230 ns | 12.0 s |
+| 1,000 long values in history, counted apart: from the index, and rescanning | 50 to 53 ms, and 90 to 99 ms, denied for budget | 99 to 107 ns, and 179 to 197 ns | 4.8 and 4.6 s, allowed |
+| A provider's argument: one call, or a call a policy | 2 to 11 ms, decided | | 0.55 to 23.6 s |
+
+None of them is slower than the worst decisions of the table above. What an
+entity's row takes is mostly what is done once: copying and checking an event
+with such an id. The most such work measured is 23 to 26 ms, for an id of
+150,000 characters each of which JSON has to escape.
+
+The first table had lower figures before (0.13 to 0.14 seconds at the median
+under the default options, and 0.16 to 0.17 rescanning). They were taken on a
+quieter machine, at a load average of 2 to 4. The tree from before G-41 was
+fixed, run in turn with this one, took 152 to 174 ms for policies that end in
+errors and 190 to 279 ms for the rescanned counts, so the difference there is
+the machine. Two rows are slower than on that tree by more than the runs
+vary among themselves: values in a temporal condition (44 to 56 ms there) and,
+less clearly, set equality (62 to 87 ms there).
+
+A key stops at about 30,000 of these events because an event is counted at
+the heap it holds (docs/stores.md). A deployment that raises `maxWindowBytes`
+and `historyLimit` gets longer keys, and with them longer decisions: the
+per-event rows above grow with the key until the budget ends them, which for
+the rescanned counts is at about 62,000 events for one rule.
 
 **A long key makes a step slower, by less than it did.** The steps are the
 same, and nothing is done before the first charge (the same decision under
@@ -761,6 +831,9 @@ several times as provider results arrive. The decision is a pure function of
   bucket keys against `equals`, index maintenance, stores without an index,
   wrong indexes, engines sharing a store, decisions that wait for providers,
   the policy index against a full scan on random policy sets.
+- `test/long-values.test.ts`: a long value in every place an event can hold
+  one, read many times by every operator, each decided within a bound; and
+  that an entity known by the object that names it is still its type and id.
 - `test/budget.test.ts`: the budget accounting, and the three reproducers of
   the finding that the budget did not bound a decision's work.
 - `test/postgres/cache.pgtest.ts`: the window cache, including every row of

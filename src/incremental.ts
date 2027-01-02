@@ -29,6 +29,7 @@ import { DogwoodError } from './lexer.ts';
 import { hasOwn, own } from './own.ts';
 import { Indexer, KeyIndex, bucketKey, difference, keyable, logged, lowerBound, specText, type Bucket, type IndexSpec } from './history-index.ts';
 import { contextKey, scopeKey, valueKey, type Env } from './temporal.ts';
+import { TextSet } from './text-map.ts';
 import type { Event } from './trace.ts';
 import { equals, long, type Value } from './values.ts';
 
@@ -668,13 +669,13 @@ export class IndexedMonitor {
       }
       case 'count': {
         const fast = t.fast && this.aggregate(i, vars, t.for, t.fast, false);
-        return long(fast !== undefined ? fast : BigInt(this.domain(i, vars, t.for, t.body).size));
+        return long(fast !== undefined ? fast : BigInt(this.domain(i, vars, t.for, t.body).length));
       }
       case 'sum': {
         const fast = t.fast && this.aggregate(i, vars, t.for, t.fast, true);
         if (fast !== undefined) return long(clamp(fast));
         let total = 0n;
-        for (const row of this.domain(i, vars, t.for, t.body).values()) {
+        for (const row of this.domain(i, vars, t.for, t.body)) {
           const v = row.get(t.v);
           if (typeof v === 'object' && v.k === 'long') total += v.v;
         }
@@ -690,15 +691,15 @@ export class IndexedMonitor {
   }
 
   /** Rows of `body`, projected onto the `for` variables and deduplicated, keyed as `Monitor` keys them. */
-  private domain(i: number, vars: Row, binders: readonly string[], body: PNode): Map<string, Row> {
-    const seen = new Map<string, Row>();
+  private domain(i: number, vars: Row, binders: readonly string[], body: PNode): Row[] {
+    const seen = new TextSet(), rows: Row[] = [];
     this.each(i, this.without(vars, binders), body, (r) => {
       const out: Row = new Map();
       for (const b of binders) { const v = r.get(b); if (v !== undefined) out.set(b, v); }
-      seen.set(rowKey(out, this.budget), out);
+      if (seen.add(rowKey(out, this.budget))) rows.push(out);
       return false;
     });
-    return seen;
+    return rows;
   }
 
   /**
@@ -915,13 +916,11 @@ export class IndexedMonitor {
       case 'since': {
         // Newest anchor first: a later anchor has fewer steps to get through, so for one set of
         // bindings only the newest anchor can matter.
-        const seen = new Set<string>();
+        const seen = new TextSet();
         let stop = false, settled = false;
         const anchor = (j: number): boolean => {
           stop = this.each(j, vars, c.right, (a) => {
-            const key = rowKey(a, this.budget);
-            if (seen.has(key)) return false;
-            seen.add(key);
+            if (!seen.add(rowKey(a, this.budget))) return false;
             // With nothing bound by any anchor, every older anchor is the same question over more steps.
             if (c.ground && a.size === 0) settled = true;
             return this.through(j, i, merged(vars, a), c) && visit(a);
@@ -944,14 +943,11 @@ export class IndexedMonitor {
       case 'exists': {
         // Rows that differ only in the binder are one row outside it, and what comes after is asked once
         // for it: the rescanning evaluator removes such duplicates here too.
-        const seen = new Set<string>();
+        const seen = new TextSet();
         return this.each(i, this.without(vars, [c.v]), c.body, (r) => {
           let o = r;
           if (r.has(c.v)) { o = new Map(r); o.delete(c.v); }
-          const key = rowKey(o, this.budget);
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return visit(o);
+          return seen.add(rowKey(o, this.budget)) && visit(o);
         });
       }
       case 'cmp': {

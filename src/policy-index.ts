@@ -24,9 +24,11 @@ import { uid } from './values.ts';
 type Filed = Map<string, Map<string, number[]>>;
 
 const ANY = '*';
+/** The filing key of one entity. Not its uid: quoting the id of a request's principal reads it far more slowly than this does. */
+const exactly = (e: { type: string; id: string }): string => `=${e.type.length}:${e.type}${e.id}`;
 /** What a scope requires of an entity, as a filing key. */
 function requirement(c: EntityScope): string {
-  if (c.target && c.op === '==') return `=${uid(c.target)}`;
+  if (c.target && c.op === '==') return exactly(c.target);
   if (c.is) return `T${c.is}`;
   return ANY;
 }
@@ -107,7 +109,7 @@ export class PolicyIndex {
     const action = uid({ type: ev.ns, id: ev.action });
     const groups = this.closure(action);
     if (!groups) return null;
-    const pks = [`=${uid(p)}`, `T${p.type}`, ANY], rks = [`=${uid(r)}`, `T${r.type}`, ANY];
+    const pks = [exactly(p), `T${p.type}`, ANY], rks = [exactly(r), `T${r.type}`, ANY];
     const lists: number[][] = [];
     const take = (f: Filed | undefined): void => {
       if (!f) return;
