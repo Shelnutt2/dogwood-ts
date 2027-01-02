@@ -1,3 +1,4 @@
+import { TEXT_PER_STEP, type Budget } from './budget.ts';
 import { DogwoodError } from './lexer.ts';
 
 export type Value =
@@ -25,10 +26,24 @@ const bad = (what: string, s: string): never => { throw new DogwoodError(`invali
 const inRange = (v: bigint) => v >= -(2n ** 63n) && v < 2n ** 63n;
 const DAY = 86_400_000n;
 
+/**
+ * The number a run of digits spells, or undefined when it has more than 19
+ * significant digits. Such a number is outside every range checked here, and
+ * converting a very long run of digits takes time that grows faster than its
+ * length.
+ */
+function digits(text: string): bigint | undefined {
+  let from = 0;
+  while (from < text.length - 1 && text.charCodeAt(from) === 48) from++;
+  return text.length - from > 19 ? undefined : BigInt(from ? text.slice(from) : text);
+}
+
 export function extension(name: string, s: string): Value {
   if (name === 'decimal') {
     const m = /^(-?)(\d+)\.(\d{1,4})$/.exec(s) ?? bad('decimal', s);
-    const v = BigInt(m[2]! + m[3]!.padEnd(4, '0')) * (m[1] ? -1n : 1n);
+    const whole = digits(m[2]!);
+    if (whole === undefined) return bad('decimal', s);
+    const v = (whole * 10000n + BigInt(m[3]!.padEnd(4, '0'))) * (m[1] ? -1n : 1n);
     return inRange(v) ? { k: 'decimal', v } : bad('decimal', s);
   }
   if (name === 'datetime') {
@@ -51,7 +66,15 @@ export function extension(name: string, s: string): Value {
     const m = /^(-?)(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+)s)?(?:(\d+)ms)?$/.exec(s);
     if (!m || !m.slice(2).some((x) => x !== undefined)) return bad('duration', s);
     const mults = [DAY, 3_600_000n, 60_000n, 1000n, 1n];
-    const v = mults.reduce((a, k, i) => a + BigInt(m[i + 2] ?? 0) * k, 0n) * (m[1] ? -1n : 1n);
+    let total = 0n;
+    for (let i = 0; i < mults.length; i++) {
+      const part = m[i + 2];
+      if (part === undefined) continue;
+      const n = digits(part);
+      if (n === undefined) return bad('duration', s);
+      total += n * mults[i]!;
+    }
+    const v = total * (m[1] ? -1n : 1n);
     return inRange(v) ? { k: 'duration', v } : bad('duration', s);
   }
   if (name === 'ip') return parseIp(s);
@@ -93,15 +116,89 @@ export function ipInRange(a: Value, b: Value): boolean {
   return a.v >> shift === b.v >> shift;
 }
 
-export function equals(a: Value, b: Value): boolean {
-  if (typeof a !== 'object' || typeof b !== 'object') return a === b;
+/** Comparing two strings of the same length reads them; short ones are part of the step that compares them. */
+function sameText(a: string, b: string, budget: Budget | undefined): boolean {
+  if (a.length !== b.length) return false;
+  if (budget && a.length > TEXT_PER_STEP) budget.charge(Math.floor(a.length / TEXT_PER_STEP));
+  return a === b;
+}
+
+/**
+ * Cedar equality. With a `budget`, what the comparison costs beyond a
+ * constant is charged to it: one step for every set member and record field
+ * looked at, and for every 256 characters of long strings.
+ */
+export function equals(a: Value, b: Value, budget?: Budget): boolean {
+  if (typeof a !== 'object' || typeof b !== 'object') return typeof a === 'string' && typeof b === 'string' ? sameText(a, b, budget) : a === b;
   switch (a.k) {
-    case 'entity': return b.k === 'entity' && a.type === b.type && a.id === b.id;
-    case 'set': return b.k === 'set' && a.items.every((x) => b.items.some((y) => equals(x, y))) && b.items.every((y) => a.items.some((x) => equals(x, y)));
-    case 'record': return b.k === 'record' && a.fields.size === b.fields.size && [...a.fields].every(([k, v]) => b.fields.has(k) && equals(v, b.fields.get(k)!));
+    case 'entity': return b.k === 'entity' && a.type === b.type && sameText(a.id, b.id, budget);
+    case 'set': return b.k === 'set' && sameMembers(a.items, b.items, budget);
+    case 'record': {
+      if (b.k !== 'record' || a.fields.size !== b.fields.size) return false;
+      budget?.charge(a.fields.size);
+      for (const [k, v] of a.fields) {
+        const w = b.fields.get(k);
+        if (w === undefined || !equals(v, w, budget)) return false;
+      }
+      return true;
+    }
     case 'ip': return b.k === 'ip' && a.bits === b.bits && a.v === b.v && a.prefix === b.prefix;
     default: return a.k === b.k && a.v === (b as { v: bigint }).v;
   }
+}
+
+/** Sets up to this size are compared member against member; larger ones through their members' keys. */
+const SMALL_SET = 8;
+
+/** Whether two lists have the same members (either may repeat one). Linear in their sizes. */
+function sameMembers(xs: readonly Value[], ys: readonly Value[], budget: Budget | undefined): boolean {
+  budget?.charge(xs.length + ys.length);
+  if (xs.length <= SMALL_SET && ys.length <= SMALL_SET) {
+    return xs.every((x) => ys.some((y) => equals(x, y, budget))) && ys.every((y) => xs.some((x) => equals(x, y, budget)));
+  }
+  const a = memberKeys(xs, budget), b = memberKeys(ys, budget);
+  if (a.size !== b.size) return false;
+  for (const k of a) if (!b.has(k)) return false;
+  return true;
+}
+
+/**
+ * A text that two values share exactly when `equals` holds for them. Charges
+ * one step per set member and record field, and for long strings.
+ */
+export function valueKey(v: Value, budget?: Budget): string {
+  if (typeof v !== 'object') {
+    if (budget && typeof v === 'string' && v.length > TEXT_PER_STEP) budget.charge(Math.floor(v.length / TEXT_PER_STEP));
+    return JSON.stringify(v);
+  }
+  switch (v.k) {
+    case 'entity':
+      if (budget && v.id.length > TEXT_PER_STEP) budget.charge(Math.floor(v.id.length / TEXT_PER_STEP));
+      return `e${v.type}::${JSON.stringify(v.id)}`;
+    case 'set': {
+      budget?.charge(v.items.length);
+      return `[${[...new Set(v.items.map((x) => valueKey(x, budget)))].sort().join(',')}]`;
+    }
+    case 'record': {
+      budget?.charge(v.fields.size);
+      return `{${[...v.fields].map(([k, x]) => `${JSON.stringify(k)}:${valueKey(x, budget)}`).sort().join(',')}}`;
+    }
+    case 'ip': return `i${v.bits}:${v.v}/${v.prefix}`;
+    default: return `${v.k}${v.v}`;
+  }
+}
+
+/** The key of one member in `memberKeys`: as `valueKey`, without quoting the commonest member, a string. */
+export function memberKey(v: Value, budget?: Budget): string {
+  if (typeof v !== 'string') return `v${valueKey(v, budget)}`;
+  if (budget && v.length > TEXT_PER_STEP) budget.charge(Math.floor(v.length / TEXT_PER_STEP));
+  return `s${v}`;
+}
+/** The keys of a list's members. The caller charges for the members themselves. */
+export function memberKeys(items: readonly Value[], budget?: Budget): Set<string> {
+  const keys = new Set<string>();
+  for (const x of items) keys.add(memberKey(x, budget));
+  return keys;
 }
 
 /**
@@ -109,11 +206,13 @@ export function equals(a: Value, b: Value): boolean {
  * of `\*` escapes. Returns a matcher that runs in O(pattern x input) with no
  * regular expression, so hostile input cannot cause catastrophic backtracking.
  */
-export function likeMatcher(pattern: string, literalStars: number[]): (s: string) => boolean {
+export function likeMatcher(pattern: string, literalStars: number[]): (s: string, budget?: Budget) => boolean {
   const isStar = (i: number) => pattern[i] === '*' && !literalStars.includes(i);
-  return (s) => {
-    let p = 0, i = 0, star = -1, mark = 0;
+  return (s, budget) => {
+    let p = 0, i = 0, star = -1, mark = 0, turns = 0;
     while (i < s.length) {
+      // The loop can turn pattern x input times: it is charged as it goes.
+      if (budget && (++turns & (TEXT_PER_STEP - 1)) === 0) budget.charge(1);
       if (p < pattern.length && isStar(p)) { star = p++; mark = i; }
       else if (p < pattern.length && pattern[p] === s[i]) { p++; i++; }
       else if (star >= 0) { p = star + 1; i = ++mark; }

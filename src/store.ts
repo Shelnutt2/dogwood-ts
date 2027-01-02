@@ -14,6 +14,7 @@
  * running it in one transaction under a per-key lock. See docs/stores.md.
  */
 import type { Decision } from './engine.ts';
+import type { HistoryIndex, HistoryIndexer } from './history-index.ts';
 import { DogwoodError } from './lexer.ts';
 import { own } from './own.ts';
 import { asUnreadable } from './snapshot.ts';
@@ -29,6 +30,11 @@ export interface HistoryWindow {
   readonly events: readonly Event[];
   /** Index of the oldest live event. Entries before it have been evicted and must not be read. */
   readonly start: number;
+  /**
+   * The index the store keeps over exactly these live events, when the
+   * request came with an `indexer`. Without it the decision rescans.
+   */
+  readonly index?: HistoryIndex;
 }
 
 /**
@@ -121,6 +127,15 @@ export interface RecordRequest<D = DecideFn> {
    * snapshot); without it a store must copy the event before keeping it.
    */
   owned?: boolean;
+  /**
+   * Makes the index the engine evaluates temporal conditions from. A store
+   * that keeps one creates it once per key (`indexer.create()`), calls
+   * `append` with every event it appends to the key and `evict` with every
+   * event it drops from the key's old end, in order, and hands it to `decide`
+   * as `window.index`. A store may ignore this; decisions then rescan the
+   * window, with the same verdicts.
+   */
+  indexer?: HistoryIndexer;
 }
 
 export type RecordResult =
@@ -334,7 +349,18 @@ interface KeyLog {
   /** Timestamp of the last event recorded on this key: its clock. Kept when the key's events have all expired. */
   last: number | undefined;
   gap?: { cause: string; at: number | undefined; clearsAt: number | undefined; count: number };
+  /** Each over exactly the live events. */
+  indexes: Kept[];
+  /** Events ever appended to the key: the clock `Kept.used` is read on. */
+  appended: number;
 }
+/** An index kept beside a key's events, and when (by the key's append count) a request last asked for it. */
+interface Kept { index: HistoryIndex; used: number }
+
+/** Indexes kept per key: one per engine sharing the store, and seldom more than one. */
+const MAX_INDEXES = 2;
+/** An index nobody asked for during this many appends (or as many as the key holds, if more) is dropped. */
+const IDLE_APPENDS = 64;
 
 /** Drop a dead prefix once it is at least this long and at least half the array, so compaction is amortized O(1) per dropped entry. */
 const COMPACT_AT = 64;
@@ -383,6 +409,10 @@ const limit = (n: unknown, fallback: number, what: string): number => {
  *   a whole is capped too (`maxEvents`, `maxBytes`), as a guard on the
  *   process's memory. Nothing is ever forgotten to make room.
  * - Gaps are per key (`openGap`, `acknowledgeGap`, `gaps`).
+ * - The index an engine asks for (`RecordRequest.indexer`) lives with the
+ *   key's log: appended to and evicted from with it, gone when the key has no
+ *   events left. An engine with other policies sharing the store gets its
+ *   own, built from the log the first time it asks (docs/incremental.md).
  */
 export class MemoryStore implements HistoryStore {
   private logs = new Map<string, KeyLog>();
@@ -451,7 +481,7 @@ export class MemoryStore implements HistoryStore {
     const stored = own(request, 'owned') === true ? ev : cloneEvent(ev);
     // The timestamp that was checked is the one that is stored.
     if (stored.ts !== ts) stored.ts = ts;
-    if (!log) this.logs.set(key, (log = { events: [], sizes: [], head: 0, bytes: 0, last: undefined }));
+    if (!log) this.logs.set(key, (log = { events: [], sizes: [], head: 0, bytes: 0, last: undefined, indexes: [], appended: 0 }));
     if (log.events.length === log.head) this.nonEmpty++;
     log.events.push(stored);
     log.sizes.push(bytes);
@@ -460,9 +490,40 @@ export class MemoryStore implements HistoryStore {
     this.count++;
     this.bytes += bytes;
     this.last = ts;
+    const index = this.indexed(log, stored, own(request, 'indexer'));
     if (!decide) return { recorded: true };
     const gap = log.gap ? view(key, log.gap) : undefined;
-    return { recorded: true, decision: gap ? decide({ events: log.events, start: log.head }, stored, gap) : decide({ events: log.events, start: log.head }, stored) };
+    const window: HistoryWindow = index ? { events: log.events, start: log.head, index } : { events: log.events, start: log.head };
+    return { recorded: true, decision: gap ? decide(window, stored, gap) : decide(window, stored) };
+  }
+
+  /**
+   * Bring the log's indexes up to date with the event just appended, and
+   * return the one this request asked for (built from the log if the key
+   * does not have it yet).
+   */
+  private indexed(log: KeyLog, stored: Event, indexer: HistoryIndexer | undefined): HistoryIndex | undefined {
+    const at = ++log.appended;
+    let mine: Kept | undefined;
+    for (const k of log.indexes) {
+      k.index.append(stored);
+      if (indexer && k.index.signature === indexer.signature) mine = k;
+    }
+    if (indexer && !mine) {
+      const index = indexer.create();
+      for (let i = log.head; i < log.events.length; i++) index.append(log.events[i]!);
+      mine = { index, used: at };
+      log.indexes.push(mine);
+    }
+    if (mine) mine.used = at;
+    if (log.indexes.length > (mine ? 1 : 0)) {
+      // Drop what no engine asks for any more (a policy set that was replaced); beyond a few, the ones asked for longest ago.
+      const idle = Math.max(IDLE_APPENDS, log.events.length - log.head);
+      const kept = log.indexes.filter((k) => k === mine || at - k.used <= idle);
+      // `mine` was asked for just now, so it sorts first and stays.
+      log.indexes = kept.length > MAX_INDEXES ? kept.sort((x, y) => y.used - x.used).slice(0, MAX_INDEXES) : kept;
+    }
+    return mine?.index;
   }
 
   /** Drop one key's oldest events while they are older than `cutoff`. Stops at the first that is not. Returns how many went. */
@@ -471,6 +532,7 @@ export class MemoryStore implements HistoryStore {
     if (!Number.isSafeInteger(cutoff)) return 0;
     const from = log.head;
     while (log.head < log.events.length && log.events[log.head]!.ts < cutoff) {
+      for (const k of log.indexes) k.index.evict(log.events[log.head]!);
       // Release the reference now; the slot itself goes at the next compaction.
       log.events[log.head] = undefined as unknown as Event;
       const size = log.sizes[log.head]!;
@@ -488,6 +550,8 @@ export class MemoryStore implements HistoryStore {
       log.sizes = [];
       log.head = 0;
       log.bytes = 0;
+      // An index over no events is rebuilt for nothing when the key is next written to.
+      log.indexes = [];
     } else if (log.head >= COMPACT_AT && log.head * 2 >= log.events.length) {
       log.events.splice(0, log.head);
       log.sizes.splice(0, log.head);
@@ -510,7 +574,7 @@ export class MemoryStore implements HistoryStore {
 
   openGap(key: string, cause: string, at: number | undefined, retention: Retention): HistoryGap {
     let log = this.logs.get(key);
-    if (!log) this.logs.set(key, (log = { events: [], sizes: [], head: 0, bytes: 0, last: undefined }));
+    if (!log) this.logs.set(key, (log = { events: [], sizes: [], head: 0, bytes: 0, last: undefined, indexes: [], appended: 0 }));
     // No earlier than the lost event: the later of its own timestamp and the key's clock.
     const given = typeof at === 'number' && Number.isSafeInteger(at) ? at : undefined;
     let when = given === undefined ? log.last : log.last === undefined ? given : Math.max(given, log.last);

@@ -359,10 +359,28 @@ of these in full, under the same numbers.
   a key is given that request's stored verdict again. A stored allow is
   repeated only under the same policies, for `maxReplayAgeSeconds` (300 by
   default), and on a key with no open gap; otherwise the retry is denied.
-- A decision reads only its own partition key's events, but it still rescans
-  that key's window on every request. Fine for thousands of events per key;
-  not yet built for millions. Declare `max_horizon` in the event schema so old
-  events are dropped.
+- A decision reads only its own partition key's events, and temporal
+  conditions are evaluated from per-key indexes rather than by rescanning the
+  key's window, so the cost of a decision does not grow with the key
+  ([docs/incremental.md](docs/incremental.md) has the design, the measurements
+  and the limits; `engine.plan()` reports how each condition is evaluated).
+  History is still held in full: declare `max_horizon` in the event schema so
+  old events are dropped, and mind `historyLimit` (100,000 events per key by
+  default).
+- Every decision has a step budget (`stepBudget`, 500,000 by default) that
+  bounds all the work it does; a decision that runs out is denied
+  (`code: 'step-budget'`). Indexed decisions take a handful of steps. Without
+  an index (`incremental: false`, the Postgres store with `cache: false`, a
+  custom store that keeps none, a condition `engine.plan()` reports as
+  partial or rescanning) a decision takes a few steps per event in its
+  window, and the default budget denies it on keys of several tens of
+  thousands of events ([docs/incremental.md](docs/incremental.md) has the
+  exact figures).
+- With the Postgres store each process caches the decoded events of the keys
+  it uses, checked against the database inside every transaction; a key's
+  gap, clock and limits are never cached. Rows edited behind the store's back
+  (not through the store) are the one thing that check does not see: call
+  `engine.invalidateCaches()` after any such change.
 - It has been tested against the corpora above and has had no independent
   security review.
 
@@ -373,6 +391,8 @@ of these in full, under the same numbers.
     npm test                 # every test/**/*.test.ts, with node --test
     npm run build            # compiled ESM and .d.ts files in dist/
     DOGWOOD_REPO=/path/to/dogwood npm run conformance
+    DOGWOOD_REPO=/path/to/dogwood node test/incremental/equivalence.ts --corpora   # incremental against rescanning evaluation
+    node test/incremental/equivalence.ts --seed 1 --decisions 50000                # the same on generated policies and traces
     npm run pack:check       # inspects, installs and exercises the npm tarball
     npm run lint:workflows   # CI security invariants, with their own tests
 

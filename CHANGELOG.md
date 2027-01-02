@@ -63,6 +63,35 @@ Nothing has been published to npm yet.
   (every reference corpus through the Postgres store),
   `scripts/pg-test-cluster.sh`, and a `postgres` CI job that runs them on the
   runner's own PostgreSQL.
+- Incremental evaluation of temporal conditions (`docs/incremental.md`):
+  conditions are compiled at load into plans that read per-partition-key
+  indexes, maintained by the store on append and eviction, instead of
+  rescanning the key's window. The rescanning evaluator remains as the
+  fallback and as the oracle the incremental one is tested against; no verdict
+  changes. `Options.incremental: false` turns it off.
+- `engine.plan()` and `PostgresEngine.plan()`: a machine-readable report of
+  how each temporal condition is evaluated (indexed, partly indexed or
+  rescanned, and why), the indexes kept per key, and how policies are filed.
+  The types `PlanReport`, `ConditionPlan`, `OperatorPlan` and `IndexSpec` are
+  exported, and so are `HistoryIndex` and `HistoryIndexer`, which a custom
+  `HistoryStore` sees in `RecordRequest.indexer` and returns in
+  `HistoryWindow.index` if it keeps an index (it need not).
+- A policy index: a decision considers only the policies whose scope can
+  match the request's action, principal and resource. `Decision.rules` and
+  errors are unchanged.
+- A window cache in the Postgres store (on by default, `cache: false` to turn
+  it off, bounded by `cache.maxEvents` and `cache.maxKeys`): each process
+  keeps the decoded windows and indexes of recently used keys and validates
+  them inside every transaction, under the key lock, against a per-key
+  generation and a store epoch that every writer maintains.
+  `store.cacheStats()` and `engine.invalidateCaches()`.
+- `BudgetExceeded` (exported; `code: 'budget-exceeded'`): the error class of a
+  decision that ran out of steps, distinct from an error in a policy.
+- `test/incremental/`: a differential harness that decides every corpus trace
+  and generated policy sets and traces incrementally and by rescanning, side
+  by side; a measurement script; and the debug switch
+  `DOGWOOD_ASSERT_INCREMENTAL=1`, under which every decision is reached both
+  ways and a difference is a deny.
 - `npm run pack:check` now also proves that no shipped file imports a package,
   that `dogwood-ts/postgres` loads and works without `pg` installed, that
   nothing but the two entry points can be imported, and that validation cannot
@@ -230,6 +259,25 @@ own behaviour (`onHistoryGap: 'report'`).
   call order (before, it was recorded ahead of calls still queued). No
   verdict changes for calls that were already made in order through
   `processAsync` alone.
+- **The step budget bounds all of a decision's work, and its default is
+  500,000 steps (was 5,000,000).** Before, only temporal condition nodes were
+  counted: events skipped outside a window, members compared in set equality
+  and `contains*`, Cedar expression nodes and hierarchy walks were free, so a
+  decision could run for minutes without reaching the budget. Now every one
+  of those is charged to one budget per decision, in both evaluators.
+  Decisions that did more than 500,000 steps of work are denied where they
+  were answered before; none in the reference corpora comes within a factor
+  of 3,000 of that. Without an index a decision takes a few steps per event
+  in its window: see `docs/incremental.md` before turning the index off on
+  large keys.
+- Set `==`, `containsAll` and `containsAny` take time linear in the sizes of
+  the sets (they were quadratic). Results are unchanged.
+- A window whose timestamps are in order is bounded by binary search and a
+  loop over it stops at the window's edge, instead of visiting every event
+  the key holds.
+- The Postgres store's schema version is 2 (`keys.gen`, `meta.epoch`). Run
+  `migrate()`; code at the older version refuses a migrated store and this
+  code refuses a store that has not been migrated.
 - "timestamp went backwards" is now checked by the store, after the event's
   fields. An event with a backwards timestamp and another fault is refused for
   the other fault; it is refused either way.

@@ -3,6 +3,8 @@ export { CedarEvaluationError, EngineLimitError, type LimitCode } from './errors
 export { DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, MemoryStore, estimateBytes, type AsyncDecideFn, type AsyncHistoryStore, type DecideFn, type HistoryGap, type HistoryStore, type HistoryWindow, type MemoryPruneOptions, type MemoryStoreOptions, type PruneResult, type RecordRequest, type RecordResult, type Retention } from './store.ts';
 export { parseTrace, parseTraceLine, type Event, type EntityUid } from './trace.ts';
 export { DogwoodError } from './lexer.ts';
+export type { ConditionPlan, OperatorPlan, PlanReport } from './incremental.ts';
+export type { HistoryIndex, HistoryIndexer, IndexSpec } from './history-index.ts';
 export { DEFAULT_EVENT_SCHEMA } from './schema.ts';
 export { entity, long, extension, type Value } from './values.ts';
 export { decimal } from './values.ts';

@@ -19,6 +19,13 @@
  *   what READ COMMITTED means), so it sees everything earlier holders of the
  *   lock committed. That is the whole correctness argument, and it is why the
  *   isolation level is set explicitly and never inherited.
+ * - The window a decision reads may come from this process's cache
+ *   (window-cache.ts) instead of from the table, but only when the key's
+ *   generation, read under the lock, is the one the cached window was
+ *   committed with. Every committed write to a key's events sets a new
+ *   random generation, so a window anyone else has written to since is never
+ *   used. Nothing else is cached: the key's counters, clock and gap are read
+ *   from its row, under the lock, by every call.
  *
  * This module does not import `pg`. It talks to whatever pool the caller
  * supplies, through the structural types below. It does import `node:crypto`
@@ -32,8 +39,9 @@ import { LIMIT_CODES, messageOf, type LimitCode } from './errors.ts';
 import { testHooks } from './internal/test-hooks.ts';
 import { DogwoodError } from './lexer.ts';
 import { own, ownCopy } from './own.ts';
-import { DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, type AsyncDecideFn, type AsyncHistoryStore, type HistoryGap, type PruneResult, type RecordRequest, type RecordResult, type Retention } from './store.ts';
+import { DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, type AsyncDecideFn, type AsyncHistoryStore, type HistoryGap, type HistoryWindow, type PruneResult, type RecordRequest, type RecordResult, type Retention } from './store.ts';
 import type { Event } from './trace.ts';
+import { CachedWindow, WindowCache, type WindowCacheOptions, type WindowCacheStats } from './window-cache.ts';
 
 export type { PruneResult } from './store.ts';
 
@@ -78,6 +86,14 @@ export interface PostgresStoreOptions {
    * connection already has, which for Postgres itself is "wait forever".
    */
   lockTimeoutMs?: number;
+  /**
+   * The per-process cache of decoded windows (docs/incremental.md). Default:
+   * on, holding at most 200000 events and 128 MiB of stored events over at
+   * most 5000 keys, least recently used dropped first; the key used last
+   * always stays, so no key is too large to cache. `false` reads the key's
+   * window from the database for every decision.
+   */
+  cache?: false | WindowCacheOptions;
 }
 
 export interface MigrateOptions {
@@ -276,10 +292,11 @@ export class PostgresStore implements AsyncHistoryStore {
   private t: { meta: string; keys: string; events: string; keysHashIdx: string; keysGapIdx: string; eventsIdemIdx: string };
   /** What the store is bound to, as two columns of whatever statement reads it. */
   private bound: string;
+  private cache: WindowCache | undefined;
 
   constructor(options: PostgresStoreOptions) {
     // Own properties only, read once: nothing inherited can pass for an option.
-    const o = ownCopy(options, ['pool', 'definition', 'schema', 'prefix', 'lockTimeoutMs']);
+    const o = ownCopy(options, ['pool', 'definition', 'schema', 'prefix', 'lockTimeoutMs', 'cache']);
     if (typeof o.pool?.connect !== 'function') throw new DogwoodError('a pg Pool is required');
     if (typeof o.definition !== 'string' || !o.definition) throw new DogwoodError('a store definition is required');
     const schemaName = o.schema === undefined ? 'public' : o.schema;
@@ -293,6 +310,9 @@ export class PostgresStore implements AsyncHistoryStore {
     if (o.lockTimeoutMs !== undefined) {
       if (!Number.isSafeInteger(o.lockTimeoutMs) || o.lockTimeoutMs <= 0) throw new DogwoodError('lockTimeoutMs must be a positive integer');
       this.lockTimeout = `${o.lockTimeoutMs}ms`;
+    }
+    if (o.cache !== false) {
+      try { this.cache = new WindowCache(o.cache); } catch (e) { throw new DogwoodError(messageOf(e)); }
     }
     this.pool = o.pool;
     this.id = `${schemaName}.${prefix}`;
@@ -420,6 +440,7 @@ export class PostgresStore implements AsyncHistoryStore {
         schema_version integer NOT NULL,
         fingerprint text NOT NULL,
         definition text NOT NULL,
+        epoch uuid NOT NULL DEFAULT gen_random_uuid(),
         created_at timestamptz NOT NULL DEFAULT now(),
         updated_at timestamptz NOT NULL DEFAULT now()
       )`);
@@ -431,11 +452,13 @@ export class PostgresStore implements AsyncHistoryStore {
         if (!allowDefinitionChange) {
           throw new DogwoodError(`history store ${this.id} was written under a different event schema or partition definition; use another schema or prefix, or pass allowDefinitionChange after checking the stored history still means the same`);
         }
-        await client.query(`UPDATE ${meta} SET fingerprint = $1::text, definition = $2::text, updated_at = now()`, [this.fingerprint, this.definition]);
+        // History that now means something else is not what any cached window was decoded from: a new epoch.
+        await client.query(`UPDATE ${meta} SET fingerprint = $1::text, definition = $2::text, epoch = gen_random_uuid(), updated_at = now()`, [this.fingerprint, this.definition]);
       }
       const steps: (() => Promise<void>)[] = [
         async () => {
-          // One row per partition key ever seen: its identity, its clock, its counters and its gap.
+          // One row per partition key ever seen: its identity, its clock, its counters, its gap, and the
+          // generation of its events (set anew by every committed write to them; what a cached window is checked against).
           await client.query(`CREATE TABLE ${keys} (
             key_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
             key_hash bigint NOT NULL,
@@ -446,7 +469,8 @@ export class PostgresStore implements AsyncHistoryStore {
             bytes bigint NOT NULL DEFAULT 0 CHECK (bytes >= 0),
             gap_at bigint,
             gap_count bigint NOT NULL DEFAULT 0,
-            gap_cause text
+            gap_cause text,
+            gen uuid NOT NULL DEFAULT gen_random_uuid()
           )`);
           // Not unique on purpose: two keys may share a hash. They are told apart by the key text.
           await client.query(`CREATE INDEX ${keysHashIdx} ON ${keys} (key_hash)`);
@@ -500,7 +524,13 @@ export class PostgresStore implements AsyncHistoryStore {
     const { keys, events } = this.t;
 
     const refuse = (reason: string): never => { throw new Refusal(reason); };
+    // With the key lock off (a test's negative control) nothing is serialized, so nothing may be cached.
+    const cache = hooks.skipKeyLock ? undefined : this.cache;
+    const indexer = own(request, 'indexer');
+    // The window this call worked on, to go (back) into the cache once its transaction is known to have committed.
+    let kept: CachedWindow | undefined;
     const work = this.transaction(async (client): Promise<PostgresRecordResult> => {
+      kept = undefined;
       await this.lock(client, lockId);
       await hooks.at?.('locked', client);
 
@@ -542,18 +572,22 @@ export class PostgresStore implements AsyncHistoryStore {
       }
 
       // Stamp: the key's clock never runs backwards, and seq orders equal stamps. The same statement reads,
-      // with the lock held, what the store is bound to.
+      // with the lock held, what the store is bound to and everything the key's row says (counters, clock,
+      // gap): none of that is ever taken from the cache. It also gives the key's events a new generation
+      // and returns the one they had (`o` is the row as the statement found it), which is what a cached
+      // window is checked against, with the store's epoch as of now.
       const clock = this.clock(4);
-      const returning = `RETURNING key_id::text AS key_id, last_ts::text AS last_ts, last_seq::text AS last_seq, live::text AS live, bytes::text AS bytes,
-        gap_at::text AS gap_at, gap_count::text AS gap_count, gap_cause, ${clock.sql}::text AS clock, ${this.bound}`;
+      const returning = (prev: string) => `RETURNING k.key_id::text AS key_id, k.last_ts::text AS last_ts, k.last_seq::text AS last_seq, k.live::text AS live, k.bytes::text AS bytes,
+        k.gap_at::text AS gap_at, k.gap_count::text AS gap_count, k.gap_cause AS gap_cause, ${clock.sql}::text AS clock, ${this.bound},
+        k.gen::text AS gen, ${prev} AS prev_gen, (SELECT epoch::text FROM ${this.t.meta}) AS epoch`;
       let stamped = await client.query(
-        `UPDATE ${keys} SET last_ts = GREATEST(last_ts, ${clock.sql}), last_seq = last_seq + 1, live = live + 1, bytes = bytes + $3::bigint
-          WHERE key_hash = $1::bigint AND key = $2::text ${returning}`,
+        `UPDATE ${keys} k SET last_ts = GREATEST(k.last_ts, ${clock.sql}), last_seq = k.last_seq + 1, live = k.live + 1, bytes = k.bytes + $3::bigint, gen = gen_random_uuid()
+           FROM ${keys} o WHERE k.key_hash = $1::bigint AND k.key = $2::text AND o.key_id = k.key_id ${returning('o.gen::text')}`,
         [keyHash, key, String(size), ...clock.values],
       );
       if (stamped.rows.length === 0) {
         stamped = await client.query(
-          `INSERT INTO ${keys} (key_hash, key, last_ts, last_seq, live, bytes) VALUES ($1::bigint, $2::text, ${clock.sql}, 1, 1, $3::bigint) ${returning}`,
+          `INSERT INTO ${keys} AS k (key_hash, key, last_ts, last_seq, live, bytes) VALUES ($1::bigint, $2::text, ${clock.sql}, 1, 1, $3::bigint) ${returning('NULL::text')}`,
           [keyHash, key, String(size), ...clock.values],
         );
       }
@@ -568,8 +602,10 @@ export class PostgresStore implements AsyncHistoryStore {
 
       // Retention: nothing older than the horizon survives this write, or is visible to it.
       const cutoff = maxHorizon ? ts - maxHorizon : undefined;
+      let dropped = { events: 0, bytes: 0 };
       if (cutoff !== undefined) {
-        const dropped = await this.expire(client, keyId, cutoff, seq);
+        // The stamp has already given the key a new generation in this transaction.
+        dropped = await this.expire(client, keyId, cutoff, seq, false);
         held -= dropped.events;
         heldBytes -= dropped.bytes;
       }
@@ -586,27 +622,73 @@ export class PostgresStore implements AsyncHistoryStore {
       if (held >= retention.historyLimit) refuse('history is full');
       if (!(heldBytes + size <= maxWindowBytes)) refuse(`history is full: the key's events would take more than maxWindowBytes (${maxWindowBytes} bytes)`);
 
+      // The cached window is the key's history exactly when nothing was committed to the key's events
+      // since the write it was kept after: same epoch, same key row, the generation that write set, the
+      // next sequence number. Then what this call's horizon drops from it must be what it dropped from
+      // the table, in events and in bytes, and what is left must be what the key's counters say, in
+      // events and in bytes. Anything else: not trusted. The limits above were checked against the
+      // counters in the row, so a cached window is within them exactly when a loaded one would be.
+      let window = cache?.take(key);
+      if (cache) {
+        const m = window?.marks;
+        let current = m !== undefined && m.epoch === row['epoch'] && m.keyId === keyId && m.gen === row['prev_gen'] && m.seq === seq - 1;
+        if (current) {
+          const gone = cutoff === undefined ? { events: 0, bytes: 0 } : window!.expire(cutoff);
+          current = gone.events === dropped.events && gone.bytes === dropped.bytes && window!.live === held && window!.bytes === heldBytes;
+        }
+        if (window && !current) { window = undefined; cache.count('stale'); }
+        else cache.count(window ? 'hits' : 'misses');
+      }
+      const marks = { epoch: text(row['epoch'], 'store epoch'), keyId, gen: text(row['gen'], 'key generation'), seq };
+
       const current = decodeEvent(encoded, ts);
       let decision: Decision | undefined;
       if (request.decide) {
-        const window = await this.load(client, keyId, cutoff, retention.historyLimit, maxWindowBytes - size, refuse);
-        window.push(current);
-        decision = await (gap ? request.decide({ events: window, start: 0 }, current, gap) : request.decide({ events: window, start: 0 }, current));
-      }
+        if (!window) {
+          const loaded = await this.load(client, keyId, cutoff, retention.historyLimit, maxWindowBytes - size, refuse);
+          window = new CachedWindow(marks, loaded.events, loaded.sizes);
+        }
+        // Only a window that will be kept is worth indexing: without the cache, every decision rescans what it just read.
+        const index = cache ? window.indexFor(indexer) : undefined;
+        window.append(current, size);
+        const view: HistoryWindow = index ? { events: window.events, start: window.head, index } : { events: window.events, start: window.head };
+        decision = await (gap ? request.decide(view, current, gap) : request.decide(view, current));
+      } else window?.append(current, size);
       await client.query(
         `INSERT INTO ${events} (key_id, seq, ts, event, decision, idem, policy) VALUES ($1::bigint, $2::bigint, $3::bigint, $4::text, $5::text, $6::text, $7::text)`,
         [keyId, String(seq), String(ts), encoded, decision ? decisionOut(decision) : null, idem, decision ? policy : null],
       );
       await hooks.at?.('inserted', client);
+      if (cache && window) { window.marks = marks; kept = window; }
       const result: PostgresRecordResult = decision ? { recorded: true, decision, ts, seq } : { recorded: true, ts, seq };
       if (ahead > 0) result.clockAheadSeconds = ahead;
       return result;
     });
     // A refusal is a rollback: the key was stamped and pruned inside the transaction, and refused means nothing changed.
-    return work.catch((e: unknown): PostgresRecordResult => {
+    // Whatever window the call took out of the cache is not put back unless the commit was confirmed.
+    return work.then((result) => {
+      if (kept) this.cache?.put(key, kept);
+      return result;
+    }, (e: unknown): PostgresRecordResult => {
       if (e instanceof Refusal) return { recorded: false, reason: e.message };
       throw e;
     });
+  }
+
+  /** What the window cache holds and how it has fared. Undefined when the cache is off. */
+  cacheStats(): WindowCacheStats | undefined {
+    return this.cache?.stats();
+  }
+
+  /**
+   * Make every engine, in every process, forget the windows it has cached for
+   * this store, by giving the store a new epoch. For an operator who changed
+   * the tables by hand or restored them: do it in the transaction that makes
+   * the change, or with every engine stopped. See docs/incremental.md.
+   */
+  async invalidateCaches(): Promise<void> {
+    affected(await this.query(`UPDATE ${this.t.meta} SET epoch = gen_random_uuid(), updated_at = now()`, []), 'invalidate caches');
+    this.cache?.clear();
   }
 
   /**
@@ -615,7 +697,7 @@ export class PostgresStore implements AsyncHistoryStore {
    * no event past the point where the running total of their sizes exceeds
    * `mostBytes`. A key over either bound is full, and the decision is not made.
    */
-  private async load(client: PgClient, keyId: string, cutoff: number | undefined, mostEvents: number, mostBytes: number, refuse: (reason: string) => never): Promise<Event[]> {
+  private async load(client: PgClient, keyId: string, cutoff: number | undefined, mostEvents: number, mostBytes: number, refuse: (reason: string) => never): Promise<{ events: Event[]; sizes: number[] }> {
     const { events } = this.t;
     // LIMIT NULL is no limit.
     const most = Number.isSafeInteger(mostEvents) ? String(Math.max(mostEvents, 0)) : null;
@@ -637,20 +719,25 @@ export class PostgresStore implements AsyncHistoryStore {
       rows = (await client.query(`SELECT ts::text AS ts, event FROM ${events} WHERE key_id = $1::bigint ${live} ORDER BY seq LIMIT $2::bigint`, params)).rows;
     }
     if (rows.length >= mostEvents) refuse('history is full');
-    const window: Event[] = [];
+    const window: Event[] = [], sizes: number[] = [];
     for (const r of rows) {
       if (r['event'] === null || r['event'] === undefined) refuse('history is full: the key\'s events take more than maxWindowBytes');
-      window.push(decodeEvent(text(r['event'], 'event'), int(r['ts'], 'timestamp')));
+      const encoded = text(r['event'], 'event');
+      window.push(decodeEvent(encoded, int(r['ts'], 'timestamp')));
+      // The encoding is ASCII: its length is what `octet_length` counts in the key's `bytes`.
+      sizes.push(encoded.length);
     }
-    return window;
+    return { events: window, sizes };
   }
 
   /**
    * Delete one key's events older than `cutoff` and fix its counters. Walks
    * the key's primary key from the oldest event and stops at the first live
    * one, so it costs O(deleted), and it can only ever delete expired events.
+   * `newGeneration`: the caller has not already given the key's events a new
+   * generation in this transaction (`record` has, `prune` has not).
    */
-  private async expire(client: PgClient, keyId: string, cutoff: number, nextSeq: number): Promise<{ events: number; bytes: number }> {
+  private async expire(client: PgClient, keyId: string, cutoff: number, nextSeq: number, newGeneration: boolean): Promise<{ events: number; bytes: number }> {
     const { keys, events } = this.t;
     const r = await client.query(
       `WITH gone AS (
@@ -658,7 +745,7 @@ export class PostgresStore implements AsyncHistoryStore {
            (SELECT seq FROM ${events} WHERE key_id = $1::bigint AND ts >= $2::bigint ORDER BY seq LIMIT 1), $3::bigint)
          RETURNING octet_length(event) AS size),
        total AS (SELECT count(*) AS n, COALESCE(sum(size), 0) AS size FROM gone)
-       UPDATE ${keys} k SET live = k.live - total.n, bytes = k.bytes - total.size FROM total
+       UPDATE ${keys} k SET live = k.live - total.n, bytes = k.bytes - total.size${newGeneration ? ', gen = gen_random_uuid()' : ''} FROM total
         WHERE k.key_id = $1::bigint AND total.n > 0 RETURNING total.n::text AS events, total.size::text AS bytes`,
       [keyId, String(cutoff), String(nextSeq)],
     );
@@ -808,7 +895,7 @@ export class PostgresStore implements AsyncHistoryStore {
           this.checkBinding(row);
           if (row['last_ts'] === null || row['last_ts'] === undefined) return { events: 0, keys: 0 }; // dropped by someone else since we looked
           const ts = int(row['last_ts'], 'timestamp');
-          const dropped = await this.expire(client, keyId, ts - maxHorizon, int(row['last_seq'], 'sequence') + 1);
+          const dropped = await this.expire(client, keyId, ts - maxHorizon, int(row['last_seq'], 'sequence') + 1, true);
           let gapAt = intOrNull(row['gap_at'], 'gap time');
           if (gapAt !== null && ts >= gapAt + maxHorizon + 1) {
             await client.query(`UPDATE ${keys} SET gap_at = NULL, gap_count = 0, gap_cause = NULL WHERE key_id = $1::bigint`, [keyId]);

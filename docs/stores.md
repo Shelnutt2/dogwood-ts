@@ -70,9 +70,10 @@ interface RecordRequest<D = DecideFn> {
   retention: Retention;    // { maxHorizon?, historyLimit, monotonicTime, maxEventBytes?, maxWindowBytes? }
   bytes?: number;          // the event's estimated size, when the caller measured it
   owned?: boolean;         // the event is the store's to keep without copying
+  indexer?: HistoryIndexer; // makes the index the engine's policies can be evaluated from
 }
 type DecideFn = (window: HistoryWindow, event: Event, gap?: HistoryGap) => Decision;
-interface HistoryWindow { events: readonly Event[]; start: number }
+interface HistoryWindow { events: readonly Event[]; start: number; index?: HistoryIndex }
 interface HistoryGap { key: string; cause: string; at?: number; clearsAt?: number; count: number }
 
 type RecordResult =
@@ -133,6 +134,19 @@ a `decide` that returns a promise of the final verdict.
 `HistoryWindow.start` exists so that a store can evict from the front of an
 array without moving it: entries before `start` are dead and are not read.
 The window is valid only until the store is next written to.
+
+**Indexes are optional.** A store may ignore `indexer` and hand `decide` a
+window without an `index`: the decision is then reached by rescanning the
+window, which is always correct, costs time in proportion to the window, and
+is bounded by the step budget (see
+[docs/incremental.md](incremental.md#the-step-budget) before doing that on
+large keys). A store that wants decisions to be independent of the size of a
+key keeps, per key and per `indexer.signature`, one index from
+`indexer.create()`, calls `index.append(event)` for every event it appends to
+the key and `index.evict(event)` for every event it drops from the front, in
+order, and passes it as `window.index`. The index must be over exactly the
+window's live events; the engine refuses (denies) when it can tell that it is
+not. `MemoryStore` and the Postgres store both do this.
 
 To use your own synchronous store, pass it as `new Engine({ ..., store })`. A
 store without the optional methods tracks no gaps: under the default
@@ -457,16 +471,17 @@ Each of these has a test in `test/postgres/` that fails if it is broken
 | 2 | `SELECT set_config('lock_timeout', $1, true)` | Only with `lockTimeoutMs`. |
 | 3 | `SELECT pg_advisory_xact_lock($1)` | The key lock, held to the end of the transaction. It reads nothing else: a statement sees the database as it was when the statement started, which is before it waited. |
 | 3a | `SELECT <binding>, <db clock>, k.last_ts, k.gap_at, e.seq, e.ts, e.event, e.decision, e.policy FROM keys k LEFT JOIN events e ... WHERE k.key_hash = $1 AND k.key = $2 AND e.idem = $3` | Only with an idempotency key. If the row exists the transaction ends here: its contents are the answer, or a refusal if the stored event is another one, or a deny if it is an allow that may not be repeated. |
-| 4 | `UPDATE keys SET last_ts = GREATEST(last_ts, <db clock>), last_seq = last_seq + 1, live = live + 1, bytes = bytes + $3 WHERE key_hash = $1 AND key = $2 RETURNING ..., gap_at, gap_count, gap_cause, <db clock>, <binding>` and, for a key seen for the first time, `INSERT INTO keys ... RETURNING ...` | The stamp. `<db clock>` is `floor(extract(epoch FROM clock_timestamp()))::bigint`. `<binding>` is the store's fingerprint and schema version, read here, under the lock, and checked before anything else happens. |
+| 4 | `UPDATE keys SET last_ts = GREATEST(last_ts, <db clock>), last_seq = last_seq + 1, live = live + 1, bytes = bytes + $3, gen = gen_random_uuid() WHERE key_hash = $1 AND key = $2 RETURNING ..., gap_at, gap_count, gap_cause, <db clock>, <binding>, gen, <the gen it had>, <epoch>` and, for a key seen for the first time, `INSERT INTO keys ... RETURNING ...` | The stamp. `<db clock>` is `floor(extract(epoch FROM clock_timestamp()))::bigint`. `<binding>` is the store's fingerprint and schema version, read here, under the lock, and checked before anything else happens. The key's counters, clock and gap are read here by every call and never taken from the cache; the key's events get a new generation, and the one they had is what a cached copy of them is checked against. |
 | 5 | `WITH gone AS (DELETE FROM events WHERE key_id = $1 AND seq < (first seq with ts >= cutoff) RETURNING octet_length(event)) UPDATE keys SET live = live - count, bytes = bytes - sum ...` | Only with `max_horizon`. Walks the key's primary key from its oldest event and stops at the first live one: O(deleted). |
 | 5a | `UPDATE keys SET gap_at = NULL, gap_count = 0, gap_cause = NULL WHERE key_id = $1` | Only when the key has a gap and the stamp is at or past its `clearsAt`. |
-| 6 | `SELECT ts, CASE WHEN run <= $b THEN event END FROM (SELECT ..., sum(octet_length(event)) OVER (ORDER BY seq) AS run FROM events WHERE key_id = $1 [AND ts >= cutoff] ORDER BY seq LIMIT historyLimit) w WHERE run - size <= $b ORDER BY seq` | Decision kinds only. The window, bounded in rows and in bytes by the query: the first row that takes the running total past the bound comes back without its event, as the sign that there is more, and nothing after it comes back at all. |
+| 6 | `SELECT ts, CASE WHEN run <= $b THEN event END FROM (SELECT ..., sum(octet_length(event)) OVER (ORDER BY seq) AS run FROM events WHERE key_id = $1 [AND ts >= cutoff] ORDER BY seq LIMIT historyLimit) w WHERE run - size <= $b ORDER BY seq` | Decision kinds only. The window, bounded in rows and in bytes by the query: the first row that takes the running total past the bound comes back without its event, as the sign that there is more, and nothing after it comes back at all. Not sent when this process holds a copy of the key's events that step 4 showed to be current ([docs/incremental.md](incremental.md#the-postgres-window-cache)): such a copy has exactly the number and bytes of events the key's counters say, which step 4 has already checked against the limits. |
 | 7 | none | `decide(window + this event, gap)`: the engine's decision step, in this process. With an open gap it is the gap denial, and no provider is asked. Otherwise information providers are asked and awaited here, with the key locked and the transaction open. |
 | 8 | `INSERT INTO events (key_id, seq, ts, event, decision, idem, policy) VALUES (...)` | The event and the decision made about it, together, with the idempotency key if there is one and, for a decision, the fingerprint of what decided it. |
 | 9 | `COMMIT` | The result is returned only if the server answers with the `COMMIT` tag. |
 
 Six or seven round trips for a decision, five or six for a history-only event;
-one more with an idempotency key.
+one more with an idempotency key; one fewer when the window comes from the
+cache.
 If the key is full (`historyLimit` events, or `maxWindowBytes` bytes) the
 transaction is rolled back after step 5 and the event refused.
 
@@ -783,10 +798,10 @@ every engine on the store sees it.
 `dogwood_`):
 
 ```sql
-dogwood_meta   (singleton, schema_version, fingerprint, definition, created_at, updated_at)
+dogwood_meta   (singleton, schema_version, fingerprint, definition, created_at, updated_at, epoch uuid)
 dogwood_keys   (key_id identity primary key, key_hash bigint, key text collate "C",
                 last_ts bigint, last_seq bigint, live bigint, bytes bigint,
-                gap_at bigint, gap_count bigint, gap_cause text)
+                gap_at bigint, gap_count bigint, gap_cause text, gen uuid)
                 index dogwood_keys_hash_idx (key_hash)
                 index dogwood_keys_gap_idx (key_id) where gap_at is not null
 dogwood_events (key_id references dogwood_keys, seq bigint, ts bigint, event text, decision text,
@@ -807,6 +822,12 @@ under, which is what a replay compares.
 `live` and `bytes` are the number and encoded size of the events the key
 currently holds, kept under the key lock so that the limit checks do not
 count rows. `gap_at`, `gap_count` and `gap_cause` are the key's open gap.
+`gen` is a random value replaced by every committed write to the key's events
+(an event recorded, events pruned), and `meta.epoch` one for the whole store,
+replaced by `invalidateCaches()` and by a change of definition: together they
+are how an engine knows whether the copy of a key's events it holds in memory
+is still what the database holds
+([docs/incremental.md](incremental.md#the-postgres-window-cache)).
 
 Nothing has been released, so these columns are part of schema version 1.
 `migrate()` creates them; it does not alter a version 1 store created by an
@@ -815,9 +836,14 @@ with the database's "column does not exist"). Start such a store again under
 another `prefix`.
 
 `migrate()` is idempotent and safe to run from several processes at once (it
-takes an advisory lock of its own). It is versioned: `schema_version` is 1; a
-store with a higher version than the code knows is refused, by `migrate` and
-by every transaction. `process` never migrates: on a store that has not been
+takes an advisory lock of its own). It is versioned: `schema_version` is 2
+(version 2 added `gen` and `epoch`; adding `gen` rewrites the keys table once,
+one row per key). A store with a higher version than the code knows is
+refused by `migrate` and by every transaction, and a store with a lower one is
+refused by every transaction until `migrate()` has run: every engine writing
+to a store maintains the same columns. Going from version 1 to 2 is therefore
+not a rolling upgrade: once `migrate()` has run, engines still on the old code
+refuse every event. `process` never migrates: on a store that has not been
 migrated every event is refused with the reason.
 
 **The fingerprint.** A stored history only means something together with the
@@ -961,20 +987,33 @@ call `process` again with the same event and the same
   audit and debugging.
 - **Editing the tables by hand** is at your own risk: keep `keys.live` and
   `keys.bytes` equal to the number and total `octet_length(event)` of the
-  key's rows, and never reuse a `seq`.
+  key's rows, and never reuse a `seq`. Afterwards call
+  `engine.invalidateCaches()` once (from any engine on the store), or restart
+  every process: an engine that holds a key's events in its cache does not
+  read the event rows again while the key's row looks unchanged.
+- **The window cache.** On by default: each process keeps the decoded events
+  of recently used keys, up to `cache.maxEvents` events (default 200,000) and
+  `cache.maxBytes` bytes of stored events (default 128 MiB) over
+  `cache.maxKeys` keys (default 5,000). Over a bound, the keys used longest
+  ago are dropped; the key used last always stays, so no key is too large to
+  cache and what bounds one key is `historyLimit` and `maxWindowBytes`. It
+  holds events and nothing else: a key's counters, clock and gap come from its
+  row in every transaction. `engine.store.cacheStats()` reports hits, misses
+  and stale entries. `cache: false` turns it off; decisions then rescan the
+  window they read. See
+  [docs/incremental.md](incremental.md#the-postgres-window-cache).
 
 ### Limits
 
-- **Every decision reads its key's whole window** from the database, decodes
-  it and evaluates it from scratch: cost grows linearly with the number of
-  live events on the key, and the database read is most of it.
-  `max_horizon`, finer pins and `historyLimit` keep that bounded. A per-key
-  window cache in each engine (a key's history only grows at the end and is
-  only trimmed at the front, so an engine would need to fetch only what it
-  has not seen) is the planned fix. It is not built, on purpose: today every
-  decision is computed from what the database holds at that moment, and a
-  cache must keep that true when rows change behind its back (a restore, a
-  manual delete).
+- **A decision reads its key's whole window from the database when this
+  process has no current copy of it**: the first decision on a key, the first
+  after another process wrote to the key, a key larger than the cache, or
+  always with `cache: false`. That read and the index build are linear in the
+  key's live events. With a current copy the cost of a decision does not
+  depend on the size of the key
+  ([docs/incremental.md](incremental.md#measurements)). What the cache does
+  not notice is an edit to event rows made behind the store's back that leaves
+  the key's row as it was; see "Editing the tables by hand" above.
 - **Seconds.** Timestamps are whole seconds, as in the language. Order within
   a second is by `seq`.
 - **Retries are only idempotent if you pass an idempotency key**, and only

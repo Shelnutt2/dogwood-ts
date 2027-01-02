@@ -21,7 +21,7 @@ process.on('message', (m: Setup | Fire | { type: 'stop' }) => {
     if (m.type === 'setup') {
       pool = new pg.Pool({ connectionString: m.url, max: m.poolSize });
       pool.on('error', () => undefined);
-      engine = new PostgresEngine({ policies: threshold(m.k), schema, eventSchema: pinned() }, { pool, prefix: m.prefix, queueLocally: false });
+      engine = new PostgresEngine({ policies: threshold(m.k), schema, eventSchema: pinned() }, { pool, prefix: m.prefix, queueLocally: false, ...(process.env['DOGWOOD_PG_CACHE'] === 'off' ? { cache: false as const } : {}) });
       if (m.skipKeyLock) hooks.skipKeyLock = true;
       if (m.hash42) hooks.hash = () => 42n;
       unsafeSetTestHooks(engine.store, hooks);

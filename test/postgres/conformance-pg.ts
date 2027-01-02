@@ -30,7 +30,7 @@ import { PostgresEngine } from '../../src/postgres.ts';
 import { unsafeSetTestHooks } from '../../src/internal/test-hooks.ts';
 import { unvalidated } from '../../src/internal/unvalidated.ts';
 import { corpusProviders, type CorpusProviders } from '../rhai-providers.ts';
-import { cleanup, newPrefix, url } from './helpers.ts';
+import { cacheSwitch, cleanup, newPrefix, url } from './helpers.ts';
 
 const repo = process.argv[2] ?? process.env['DOGWOOD_REPO'];
 if (!repo) throw new Error('pass the path to a dogwood checkout');
@@ -53,7 +53,7 @@ const stores = new Map<string, string>();
 /** The test clock: the timestamp of the trace event being replayed. */
 const clock = { ts: 0 };
 async function engineFor(options: Options, relaxed: boolean): Promise<PostgresEngine> {
-  const build = (prefix: string) => (relaxed ? unvalidated(() => new PostgresEngine(options, { pool, prefix })) : new PostgresEngine(options, { pool, prefix }));
+  const build = (prefix: string) => (relaxed ? unvalidated(() => new PostgresEngine(options, { ...cacheSwitch, pool, prefix })) : new PostgresEngine(options, { ...cacheSwitch, pool, prefix }));
   let engine = build('probe_');
   let prefix = stores.get(engine.store.fingerprint);
   const isNew = prefix === undefined;

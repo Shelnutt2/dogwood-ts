@@ -8,7 +8,7 @@ import { identifier } from '../../src/postgres-store.ts';
 import { unsafeSetTestHooks } from '../../src/internal/test-hooks.ts';
 import type { HistoryWindow, Retention } from '../../src/store.ts';
 import { approve, approved, base, pay, paid, pinned, randomEvent, randomTrace, rng, schema, threshold, unpinned } from '../store-fixtures.ts';
-import { attach, cleanup, fresh, newPool, newPrefix, sleep, url, wrapPool } from './helpers.ts';
+import { attach, cacheSwitch, cleanup, fresh, newPool, newPrefix, sleep, url, wrapPool } from './helpers.ts';
 
 after(cleanup);
 
@@ -23,7 +23,7 @@ const forever: Retention = { historyLimit: 100_000, monotonicTime: true };
 test('migrate is idempotent, safe to run concurrently, and required', async () => {
   const prefix = newPrefix();
   const pool = newPool(8);
-  const engines = Array.from({ length: 8 }, () => new PostgresEngine(base, { pool, prefix }));
+  const engines = Array.from({ length: 8 }, () => new PostgresEngine(base, { ...cacheSwitch, pool, prefix }));
   // Not migrated: every request is refused with the reason, nothing is created.
   const early = await engines[0]!.process(pay(0, 'a', 1));
   assert.equal(early.recorded, false);
@@ -355,6 +355,8 @@ test('retention follows max_horizon: expired events are never visible and are de
   now = 400_000;
   await put('c'); now = 400_001; await put('c'); now = 400_002; await put('c');
   await admin.query(`UPDATE public."${prefix}events" e SET ts = 1 FROM public."${prefix}keys" k WHERE k.key_id = e.key_id AND k.key = $1 AND e.seq = 2`, [engine.keyOf(pay(0, 'c', 1))]);
+  // A row changed by hand is the one thing a cached window cannot notice: whoever does it gives the store a new epoch (docs/incremental.md).
+  await engine.invalidateCaches();
   now = 400_003; await put('c');
   assert.deepEqual(seen.at(-1), [400_000, 400_002, 400_003], 'the tampered row sits behind a live one, so it was not deleted, and it is still not visible');
   assert.deepEqual(await stored('c'), [400_000, 1, 400_002, 400_003]);
@@ -470,7 +472,7 @@ test('a restarted engine sees prior history without any replay', async () => {
 
   const pool = new pg.Pool({ connectionString: url, max: 2 });
   try {
-    const restarted = new PostgresEngine(base, { pool, prefix: first.prefix });
+    const restarted = new PostgresEngine(base, { ...cacheSwitch, pool, prefix: first.prefix });
     // No migrate, no replay: the first request already sees the approval and the earlier payment.
     const again = await restarted.process(pay(0, 'a', 600, 'inv1'));
     assert.equal(verdict(again), false, 'the earlier 600 is in history: 1200 in the hour is over the cap');
