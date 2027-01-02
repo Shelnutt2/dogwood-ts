@@ -200,6 +200,9 @@ export function validate(policies: Policy[], schema: Schema, events: EventSchema
       const rec = (x: Cond) => checkCond(x, tys);
       const window = (w: Extract<Cond, { c: 'since' }>['w']) => {
         if ('param' in w) return fail('unexpanded window');
+        // The parser reads any amount a 64-bit integer holds; one whose length in seconds a JS number cannot
+        // count exactly (more than 2^53 - 1) is refused here, where a condition uses it. README, "Deliberate differences".
+        if (w.seconds > 0 && !Number.isSafeInteger(w.seconds)) fail('bad time interval: a temporal window longer than 9007199254740991 seconds is too large');
         if (!(w.seconds > 0)) fail(`temporal window \`${w.seconds}s\` must be positive; a zero or negative window matches no events, silently disabling this guard`);
         if (w.seconds > events.maxWindow) fail(`window of ${w.seconds}s exceeds max_window (${events.maxWindow}s)`);
         return w.seconds;

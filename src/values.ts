@@ -203,22 +203,51 @@ export function memberKeys(items: readonly Value[], budget?: Budget): Set<string
 
 /**
  * Cedar `like`: `*` matches any run of characters; `literalStars` are offsets
- * of `\*` escapes. Returns a matcher that runs in O(pattern x input) with no
- * regular expression, so hostile input cannot cause catastrophic backtracking.
+ * of `\\*` escapes. The pattern is cut at its wildcards: the first piece must
+ * start the input, the last must end it, and the pieces between are found left
+ * to right, each by a Knuth-Morris-Pratt search. The matcher therefore runs in
+ * O(pattern + input) whatever the two are, with no regular expression and no
+ * backtracking for hostile input to exploit. (Retrying from the last wildcard,
+ * the usual loop, takes pattern x input steps on `*a*a*a...b` against `aaaa...`.)
+ * With a `budget`, the text read is charged to it: one step per 256 characters.
  */
 export function likeMatcher(pattern: string, literalStars: number[]): (s: string, budget?: Budget) => boolean {
-  const isStar = (i: number) => pattern[i] === '*' && !literalStars.includes(i);
-  return (s, budget) => {
-    let p = 0, i = 0, star = -1, mark = 0, turns = 0;
-    while (i < s.length) {
-      // The loop can turn pattern x input times: it is charged as it goes.
-      if (budget && (++turns & (TEXT_PER_STEP - 1)) === 0) budget.charge(1);
-      if (p < pattern.length && isStar(p)) { star = p++; mark = i; }
-      else if (p < pattern.length && pattern[p] === s[i]) { p++; i++; }
-      else if (star >= 0) { p = star + 1; i = ++mark; }
-      else return false;
+  const literal = new Set(literalStars);
+  const pieces: string[] = [];
+  let from = 0;
+  for (let i = 0; i < pattern.length; i++) {
+    if (pattern[i] === '*' && !literal.has(i)) { pieces.push(pattern.slice(from, i)); from = i + 1; }
+  }
+  pieces.push(pattern.slice(from));
+  const charge = (s: string, budget: Budget | undefined): void => budget?.charge((pattern.length + s.length) >>> 8);
+  if (pieces.length === 1) return (s, budget) => { charge(s, budget); return s === pattern; };
+  const first = pieces[0]!, last = pieces[pieces.length - 1]!;
+  // The pieces strictly between two wildcards, with their KMP failure tables.
+  const middle = pieces.slice(1, -1).filter((p) => p.length > 0).map((p) => {
+    const fail = new Int32Array(p.length);
+    for (let i = 1, k = 0; i < p.length; i++) {
+      while (k > 0 && p[i] !== p[k]) k = fail[k - 1]!;
+      if (p[i] === p[k]) k++;
+      fail[i] = k;
     }
-    while (p < pattern.length && isStar(p)) p++;
-    return p === pattern.length;
+    return { p, fail };
+  });
+  return (s, budget) => {
+    charge(s, budget);
+    if (s.length < first.length + last.length || !s.startsWith(first) || !s.endsWith(last)) return false;
+    let at = first.length;
+    const end = s.length - last.length;
+    for (const { p, fail } of middle) {
+      // The leftmost occurrence at or after `at` that ends by `end`: taking it leaves the most room for the rest.
+      let k = 0, found = -1;
+      for (let i = at; i < end; i++) {
+        while (k > 0 && s[i] !== p[k]) k = fail[k - 1]!;
+        if (s[i] === p[k]) k++;
+        if (k === p.length) { found = i + 1; break; }
+      }
+      if (found < 0) return false;
+      at = found;
+    }
+    return true;
   };
 }

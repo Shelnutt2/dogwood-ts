@@ -6,6 +6,7 @@
  */
 import { DogwoodError } from './lexer.ts';
 import { MAX_NODES, conditionSize, exprSize, termSize } from './node-size.ts';
+import { checkTreeDepth } from './limits.ts';
 import { RESERVED_CALL_NAMES, parse } from './parser.ts';
 import type { Binder, Cond, Expr, Macro, MacroArg, NamedArg, Policy, PolicyFile, Term, Window } from './ast.ts';
 
@@ -493,7 +494,15 @@ export function expandPolicies(file: PolicyFile, library: string): Policy[] {
     }
   });
 
-  const out = file.policies.map((p) => ({ ...p, conditions: p.conditions.map((x) => ({ unless: x.unless, expr: expandExpr(x.expr) })) }));
+  const out = file.policies.map((p) => ({
+    ...p,
+    conditions: p.conditions.map((x) => {
+      const expr = expandExpr(x.expr);
+      // Pasting arguments into bodies builds trees deeper than anything that was written: each finished condition is measured.
+      checkTreeDepth(expr, 'expr', 'macro expansion');
+      return { unless: x.unless, expr };
+    }),
+  }));
 
   // The backstop before lowering: no clause may be larger than the budget, whatever built it.
   for (const p of out) {

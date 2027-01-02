@@ -20,16 +20,21 @@ Measured against Dogwood's own test corpora at commit `51a1647`:
 | Policies that must be rejected (262) | 262 rejected, 0 accepted |
 | Cedar's integration corpus (7,467 policy sets, 59,736 requests) | all agree, on both the decision and which policies determined it |
 | Validation of Cedar's corpus (7,467 policy sets) | same accept/reject as the reference validator on every set: 5,247 load, 2,220 are refused. Of the refused, Cedar itself rejects 1,502; the other 718 break a rule Dogwood adds to Cedar's (715 have a policy that is false for every request, 3 call a built-in with the wrong number of arguments) |
-| Validator differential against the reference `dogwood validate` (9,095 policy sets, provider cases included) | 0 accept/reject disagreements |
+| Validator differential against the reference `dogwood validate` (12,890 policy sets, provider cases included) | 0 accept/reject disagreements |
+| Generated differential against the reference `dogwood replay` (5,000 generated schemas, policy sets and traces at seed 1) | 3,692 load in both and 1,308 are refused by both; 51,037 decisions, every one the reference's verdict with its determining policies |
 
 No case produces a wrong verdict. Reproduce with:
 
     DOGWOOD_REPO=/path/to/dogwood npm run conformance
     DOGWOOD_REPO=/path/to/dogwood DOGWOOD_BIN=/path/to/dogwood/target/release/dogwood node test/validator-parity.ts
+    DOGWOOD_REPO=/path/to/dogwood DOGWOOD_BIN=/path/to/dogwood/target/release/dogwood npm run differential -- --seed 1 --cases 5000 --mode gen
 
-The second command needs the reference CLI built from that checkout. It runs
-the reference validator and this one over every corpus above, over the
-hand-written cases in `test/typecheck-cases.ts`, and prints every difference.
+The second and third commands need the reference CLI built from that checkout.
+The second runs the reference validator and this one over every corpus above,
+over the hand-written cases in `test/typecheck-cases.ts`, and prints every
+difference. The third generates cases from a seed and compares every verdict;
+[docs/testing.md](docs/testing.md) describes it, the property tests and the
+parser fuzzer (`npm run fuzz`).
 
 ## Install
 
@@ -199,8 +204,8 @@ reference keeps is not in history here, and what follows from that.
 - **Diagnostics.** A policy set is refused exactly when the reference refuses
   it, on every corpus case and on every case of the validator audit
   ([docs/validator-audit.md](docs/validator-audit.md)) except those the audit
-  lists under a row marked `by design` (the entries of this section) or
-  `open` (the nesting limits below). The text can differ: it carries no
+  lists under a row marked `by design` (the entries of this section). The
+  text can differ: it carries no
   source spans, only the first finding is reported, and when a set is wrong
   in two ways the two sides can name different ones (Cedar type errors come
   before temporal ones here; macro expansion and its budget come before the
@@ -221,16 +226,24 @@ reference keeps is not in history here, and what follows from that.
   format), and `external` declarations are refused by name. The reference
   reports an `external` name once per policy, so it loads such a schema with
   no policies; here it is refused either way.
-- **Nesting.** The reference refuses text nested more than 32 levels deep (a
-  condition, a temporal block, an event-schema record, a condition after macro
-  expansion) and a Cedar schema with more than 64 brackets open at once. Those
-  limits are not applied here yet (the audit lists each as `open`);
-  expressions are bounded only for stack safety (128 levels in the type
-  checker, 192 in macro expansion). In the other direction, a schema type
-  nested more than 200 levels through the common types it names is refused
-  here (`type nesting is too deep`) and loads in the reference: types are
-  walked recursively here, and 200 levels takes at least four declarations
-  each at the reference's own 64-bracket limit.
+- **Nesting.** Text nested more than 32 levels deep is refused as the
+  reference refuses it, by the same measures (`src/limits.ts`): the brackets
+  and `if`s open at once in policy text, the brackets and operand keywords of
+  a temporal block, the depth of the tree a condition, scope operand or macro
+  body parses to, the same depth once macros are expanded, and the brackets
+  open at once in an event schema (32) and in a Cedar schema (64). Input
+  nested 100,000 deep of any kind is a `DogwoodError`, not a stack overflow.
+  Two limits here have no counterpart in the reference. A schema type nested
+  more than 200 levels through the common types it names is refused (`type
+  nesting is too deep`) and loads in the reference: types are walked
+  recursively here, and 200 levels takes at least four declarations each at
+  the reference's own 64-bracket limit. And a policy set may make the engine
+  take at most 1,000,000 steps down the entity and action hierarchies of its
+  schema (`hierarchy-budget`): the members of a group are found when a scope
+  first names it, so a chain of 100,000 action groups loads, and naming some
+  1,400 groups of one chain, one scope each, does not. The reference builds
+  the whole closure instead, which takes it 3 seconds for a chain of 2,000
+  groups and more than 4 GiB for one of 4,000.
 - **A refused history event locks its key.** When the reference refuses a
   history-only event it reports that and carries on: later decisions are made
   over history that lacks the event, so a `forbid` that depends on it does not
@@ -280,10 +293,11 @@ reference keeps is not in history here, and what follows from that.
   timestamp as a 64-bit integer. Here it is a JavaScript number, and an event
   stamped beyond 2^53 - 1 is refused.
 - **Intervals longer than 2^53 - 1 seconds** (285 million years) are refused,
-  in a `within` window and in the event schema's `max_window` and
-  `max_horizon`. The reference reads them up to 2^63 - 1 seconds. Time is a
-  JavaScript number here, so a longer interval could not be compared exactly;
-  everything the reference refuses is still refused.
+  in a `within` window that a condition uses and in the event schema's
+  `max_window` and `max_horizon`. The reference reads them up to 2^63 - 1
+  seconds. Time is a JavaScript number here, so a longer interval could not be
+  compared exactly; everything the reference refuses is still refused. (A
+  window in the body of a macro that nothing calls is checked by neither.)
 - **Traces.** `parseTrace` reads what the reference's trace reader reads and
   refuses what it refuses (`test/reference-differential.ts` holds 59
   spellings with recorded reference output); the timestamps above are the

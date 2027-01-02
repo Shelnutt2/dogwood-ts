@@ -37,11 +37,21 @@ const MAX_VALUE_DEPTH = 128;
 
 // Rust's `char::is_whitespace` (Unicode White_Space). Not JavaScript's `\s`: that has U+FEFF and lacks U+0085.
 const WS = '\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
-const TRIM = new RegExp(`^[${WS}]+|[${WS}]+$`, 'g');
-const TRIM_START = new RegExp(`^[${WS}]+`);
-const TRIM_END = new RegExp(`[${WS}]+$`);
 const FIRST_WS = new RegExp(`[${WS}]`);
-const trim = (s: string): string => s.replace(TRIM, '');
+// Trimmed by hand, from each end: `[ws]+$` as a regular expression is tried from every character of a run of
+// spaces in the middle of the text, which is quadratic in the length of the run.
+const isSpace = (c: string): boolean => FIRST_WS.test(c);
+function trimStart(s: string): string {
+  let i = 0;
+  while (i < s.length && isSpace(s[i]!)) i++;
+  return i ? s.slice(i) : s;
+}
+function trimEnd(s: string): string {
+  let j = s.length;
+  while (j > 0 && isSpace(s[j - 1]!)) j--;
+  return j < s.length ? s.slice(0, j) : s;
+}
+const trim = (s: string): string => trimEnd(trimStart(s));
 
 /** What a value position holds: a value, `null`, or text that claims an extension type Cedar does not accept. */
 type Read = Value | UnreadableValue | null;
@@ -308,7 +318,7 @@ function entities(src: string): Map<string, EntityData> {
     if (entry === '') continue;
     const brace = topLevelChar(entry, '{');
     if (brace < 0) fail(`entities entry \`${entry}\` missing an attribute record \`{ ... }\``);
-    const before = entry.slice(0, brace).replace(TRIM_END, '');
+    const before = trimEnd(entry.slice(0, brace));
     if (!before.endsWith(':')) fail(`entities entry \`${entry}\` missing \`:\` before \`{\``);
     const name = trim(before.slice(0, -1));
     const record = entry.slice(brace);
@@ -320,7 +330,7 @@ function entities(src: string): Map<string, EntityData> {
     const rest = trim(record.slice(close + 1));
     if (rest !== '') {
       if (!rest.startsWith('in')) fail(`entities entry \`${name}\` has trailing text after its record; expected \`in [ ... ]\`, found \`${rest}\``);
-      const list = rest.slice(2).replace(TRIM_START, '');
+      const list = trimStart(rest.slice(2));
       if (list.length < 2 || !list.startsWith('[') || !list.endsWith(']')) fail(`entities entry \`${name}\` parents must be a bracketed list \`in [ ... ]\`, found \`${list}\``);
       for (const item of splitTopLevel(list.slice(1, -1), ',')) {
         if (trim(item) !== '') data.parents.push(entityRef(item, `entities entry \`${name}\` parent \`${trim(item)}\``));

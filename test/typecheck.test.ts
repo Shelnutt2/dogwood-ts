@@ -104,8 +104,15 @@ test('a condition nested too deeply is refused, not a stack overflow', () => {
 test('a schema nested too deeply is refused, not a stack overflow', () => {
   const deep = (n: number) => `entity U = { a: ${'Set<'.repeat(n)}Long${'>'.repeat(n)} }; action a appliesTo { principal: [U], resource: [U] };`;
   assert.doesNotThrow(() => parseCedarSchema(deep(50)));
-  assert.throws(() => parseCedarSchema(deep(100_000)), /schema: type nesting is too deep/);
-  assert.throws(() => parseCedarSchema(`entity U = ${'{ a: '.repeat(100_000)}Long${' }'.repeat(100_000)};`), /schema: type nesting is too deep/);
+  // The reference's scan of the text: 64 brackets open at once, the entity's braces included.
+  assert.doesNotThrow(() => parseCedarSchema(deep(63)));
+  assert.throws(() => parseCedarSchema(deep(64)), /schema: nested too deeply at offset \d+: more than 64 records/);
+  assert.throws(() => parseCedarSchema(deep(100_000)), /schema: nested too deeply/);
+  assert.throws(() => parseCedarSchema(`entity U = ${'{ a: '.repeat(100_000)}Long${' }'.repeat(100_000)};`), /schema: nested too deeply/);
+  // Deeper than 200 levels only through common types, which no scan of the text sees (README, "Nesting").
+  const through = (n: number) => `type T0 = Long; ${Array.from({ length: n }, (_, i) => `type T${i + 1} = Set<T${i}>;`).join(' ')} entity U = { a: T${n} }; action a appliesTo { principal: [U], resource: [U] };`;
+  assert.doesNotThrow(() => parseCedarSchema(through(150)));
+  assert.throws(() => parseCedarSchema(through(100_000)), /schema: type nesting is too deep/);
 });
 
 test('an expression the checker does not model is typed by the hook, or refused', () => {

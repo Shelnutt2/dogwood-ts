@@ -8,7 +8,7 @@
  * and the provider enums in use, as entity types under their exported names.
  */
 import type { Policy } from './ast.ts';
-import type { CedarSchema, Ty } from './cedar-schema.ts';
+import { descendantsIn, type CedarSchema, type Ty } from './cedar-schema.ts';
 import { providerOutputType, type CType } from './provider-validate.ts';
 import type { ProviderSet } from './providers.ts';
 import { TypecheckError, typecheckPolicies } from './typecheck.ts';
@@ -74,19 +74,12 @@ export function assertWellTypedWithProviders(policies: Policy[], base: CedarSche
   // A declaration an earlier lowering wrote (see `exportEnums`) is replaced whole: it is a member of
   // nothing now, so which type can be in which is worked out again.
   if (replaced) {
-    for (const [q, info] of schema.entityTypes) schema.entityTypes.set(q, { ...info, descendants: new Set() });
-    for (const child of schema.entityTypes.keys()) {
-      const seen = new Set<string>();
-      const todo = [...(schema.entityTypes.get(child)!.parents ?? [])];
-      while (todo.length) {
-        const x = todo.pop()!;
-        if (seen.has(x)) continue;
-        seen.add(x);
-        const info = schema.entityTypes.get(x);
-        if (!info) continue;
-        if (x !== child) info.descendants.add(child);
-        for (const parent of info.parents ?? []) todo.push(parent);
-      }
+    const parents = new Map<string, string[]>();
+    const under = descendantsIn(parents);
+    for (const [q, info] of schema.entityTypes) {
+      // A parent that is no entity type of the schema has no parents of its own: nothing is reached through it.
+      parents.set(q, (info.parents ?? []).filter((x) => schema.entityTypes.has(x)));
+      schema.entityTypes.set(q, { ...info, descendants: under(q) });
     }
   }
   const found = typecheckPolicies(policies, schema, { leafType: (e) => (e.t === 'provider' ? toTy(providerOutputType(e.call, set)) : undefined) });

@@ -379,10 +379,10 @@ export const DIAGNOSTICS: Diagnostic[] = [
 
   // ------------------------------------------------------------------ limits
   { id: 'syntax-119', stage: 'limits', ref: 'dogwood-syntax/src/lib.rs:264', meaning: 'before parsing, the source is scanned: open `(`, `[`, `{` and each `if` keyword not yet closed by a bracket may number at most 31 at once (strings and comments are skipped; an `if` counts even as an attribute name)',
-    message: 'nesting exceeds the maximum depth of {max_depth}', status: 'open', note: 'workstream F implements nesting limits', limit: 32,
+    message: 'nesting exceeds the maximum depth of {max_depth}', status: 'fixed', note: 'nothing bounded nesting before: the same scan now runs over the source before it is lexed (src/limits.ts `nestingViolation`, a port of `nesting_scan`)', limit: 32,
     reject: 'syntax: limits: 32 nested parentheses', accept: 'syntax: limits: 31 nested parentheses' },
   { id: 'syntax-120', stage: 'limits', ref: `${PEST}:83`, meaning: 'the built tree of one condition body, scope operand or `def cedar` body may be at most 32 levels deep, flat chains included (`a && b && ...` nests to the left; each `.field`, `!` and `-` is a level)',
-    message: 'expression nested deeper than the limit of {limit}', status: 'open', note: 'workstream F implements nesting limits', limit: 32,
+    message: 'expression nested deeper than the limit of {limit}', status: 'fixed', note: 'nothing bounded the tree before: each condition body, scope operand and `def cedar` body is now measured as the reference measures its own tree (src/limits.ts `treeDepth`, after `tree_measure`: a `has` path counts as the tests it lowers to, a folded extension literal as a call over a string)', limit: 32,
     reject: 'syntax: limits: 33 conjuncts', accept: 'syntax: limits: 32 conjuncts' },
 ];
 

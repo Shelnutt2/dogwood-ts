@@ -561,6 +561,20 @@ const EVENT_TYPES: Case[] = [
     trace: [`@0 scope(principal: App::User::"alice", resource: App::Doc::"d1") request_context(input: { document: "d", meta: { region: "eu" } }) App::Action::"Read"::request(${i === 8 ? 'output' : 'input'}: ${logged}, callerPrincipal: App::User::"alice", requestId: "r0")`,
       `@10 scope(principal: App::User::"alice", resource: App::Doc::"d1") request_context(input: { document: "d", meta: { region: "eu" } }) App::Action::"Write"::request(callerPrincipal: App::User::"alice", requestId: "r10")`],
   })),
+  // derive.rs `context_subrecord`: only a record is spread. Found by the differential tests (docs/testing.md).
+  ...([
+    ['holding the Long the context declares', 'input: 5, '],
+    ['holding a record', 'input: { a: 1 }, '],
+    ['holding a String, beside an `output` of the wrong type', 'input: "s", output: 5, '],
+    ['not logged at all', ''],
+    ['not logged, beside an `output`', 'output: "x", '],
+  ] as const).map(([name, logged]): Case => ({
+    name: `event types: a spread \`input\` that is not a record is no field: ${name}`,
+    schema: 'namespace N { entity U; entity R; action "go" appliesTo { principal: U, resource: R, context: { input: Long, output?: String } }; }',
+    policies: 'permit (principal, action, resource) when temporal { previous within 1h N::Action::"go"::request{} };',
+    eventSchema: 'decision event <A>::request { ...inputs(A), ...outputs(A), callerPrincipal: principalType(A), callerResource: resourceType(A), requestId: String }',
+    trace: [0, 10].map((ts) => `@${ts} scope(principal: N::U::"u", resource: N::R::"r") request_context(input: 5) N::Action::"go"::request(${logged}callerPrincipal: N::U::"u", callerResource: N::R::"r", requestId: "q${ts}")`),
+  })),
 ];
 
 export const CASES: Case[] = [...FAIL_CLOSED, ...NAMES, ...TIME, ...SPELLED, ...UNREADABLE, ...POLICY_SPELLINGS, ...EVENT_TYPES];

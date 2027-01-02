@@ -41,14 +41,21 @@ the recording is what the binary answers today.
 
 Every numeric limit the reference enforces while loading is a row of the
 stage `limits` below, with this package's behaviour beside it. The reference's
-limits on *nesting depth* (a condition more than 32 levels deep, an action
-schema with more than 64 brackets open, a tree deeper than the limit after
-macro expansion) are not applied here yet: they are `open`, owned by
-workstream F, which is adding depth limits to the lexer and the parsers. The
-limits in the reference's `dogwood-ops/src/bounds.rs` (value depth 128,
-100,000 values and 16 MiB of strings per event, a 4 MiB MCP manifest nested at
-most 128 deep) bound events and MCP manifests at run time, not policy sets at
-load; they are listed for completeness.
+limits on *nesting depth* are applied at its numbers, by ports of its own
+scans and of its tree measure (`src/limits.ts`): policy text with more than 32
+brackets and `if`s open at once, a temporal block whose brackets and operand
+keywords pass 32, a condition, scope operand or macro body whose tree is
+deeper than 32, a condition deeper than 32 once its macros are expanded, an
+event schema with more than 32 brackets open, and an action schema with more
+than 64. Each has a case the reference refuses and the nearest one it loads.
+Two limits of this package have no counterpart in the reference and are
+`by design`: a schema type more than 200 levels deep through the common types
+it names, and a policy set that makes us take more than 1,000,000 steps down
+the schema's entity and action hierarchies. The limits in the reference's
+`dogwood-ops/src/bounds.rs` (value depth 128, 100,000 values and 16 MiB of
+strings per event, a 4 MiB MCP manifest nested at most 128 deep) bound events
+and MCP manifests at run time, not policy sets at load; they are listed for
+completeness.
 
 ## Generated cases
 

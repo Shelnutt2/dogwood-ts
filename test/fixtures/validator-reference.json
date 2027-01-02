@@ -101,7 +101,7 @@
     "lower"
    ],
    "messages": [
-    "cycle in action hierarchy containing `Action::\"a\"`"
+    "cycle in action hierarchy containing `Action::\"b\"`"
    ]
   },
   "schema: schema action self parent": {
@@ -14299,7 +14299,7 @@
     "lower"
    ],
    "messages": [
-    "cycle in common type references containing `A`"
+    "cycle in common type references containing `B`"
    ]
   },
   "cedar-schema: common types: unresolved in an unused type": {
@@ -14433,7 +14433,7 @@
     "lower"
    ],
    "messages": [
-    "undeclared actions: Action::\"zz\" and Action::\"yy\""
+    "undeclared actions: Action::\"yy\" and Action::\"zz\""
    ]
   },
   "cedar-schema: actions: parent of another type": {
@@ -15693,6 +15693,15 @@
     "action schema: nested too deeply at byte 271: more than 64 records, `Set<…>` types or brackets open at once"
    ]
   },
+  "cedar-schema: limits: never closed, within the limit": {
+   "accepted": false,
+   "classes": [
+    "lower"
+   ],
+   "messages": [
+    "event schema error: parse action schema: error parsing schema: unexpected token `}`"
+   ]
+  },
   "cedar-schema: limits: context through 64 aliases": {
    "accepted": true,
    "classes": [],
@@ -15788,6 +15797,16 @@
    "messages": []
   },
   "cedar-schema: limits: attribute through 5000 aliases": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "cedar-schema: limits: the first 100 groups of a chain of 1450 actions named": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "cedar-schema: limits: every group of a chain of 1450 actions named": {
    "accepted": true,
    "classes": [],
    "messages": []
@@ -16178,6 +16197,24 @@
     "unexpected token `H`, expected time unit ('s', 'm', 'h', or 'd')"
    ]
   },
+  "temporal-syntax: windows: a unit named as a property every object has": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "unexpected token `constructor`, expected time unit ('s', 'm', 'h', or 'd')"
+   ]
+  },
+  "temporal-syntax: windows: a unit named as a property every object has, in a macro nothing calls": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "in `def temporal` body: unexpected token `valueOf`, expected time unit ('s', 'm', 'h', or 'd')"
+   ]
+  },
   "temporal-syntax: windows: no unit": {
    "accepted": false,
    "classes": [
@@ -16194,6 +16231,163 @@
    ],
    "messages": [
     "unexpected token `+`, expected window interval"
+   ]
+  },
+  "temporal-syntax: windows: minus sign": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: temporal window `-5s` must be positive; a zero or negative window matches no events, silently disabling this guard"
+   ]
+  },
+  "temporal-syntax: windows: minus sign and a space before the unit": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: temporal window `-5s` must be positive; a zero or negative window matches no events, silently disabling this guard"
+   ]
+  },
+  "temporal-syntax: windows: minus sign apart from the amount": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "unexpected token `-`, expected window interval"
+   ]
+  },
+  "temporal-syntax: windows: minus zero": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: temporal window `0s` must be positive; a zero or negative window matches no events, silently disabling this guard"
+   ]
+  },
+  "temporal-syntax: windows: minus sign in a macro nothing calls": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-syntax: windows: minus zero in a macro nothing calls": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-syntax: windows: the most negative amount, in days, in a macro nothing calls": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-syntax: windows: an amount below the minimum in a macro nothing calls": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "in `def temporal` body: integer literal `-9223372036854775809` is out of range"
+   ]
+  },
+  "temporal-syntax: windows: minus sign apart from the amount in a macro nothing calls": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "in `def temporal` body: unexpected token `-`, expected window interval"
+   ]
+  },
+  "temporal-syntax: windows: minus sign in a macro that is called": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: temporal window `-5s` must be positive; a zero or negative window matches no events, silently disabling this guard"
+   ]
+  },
+  "temporal-syntax: windows: minus sign in a window argument": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: temporal window `-5s` must be positive; a zero or negative window matches no events, silently disabling this guard"
+   ]
+  },
+  "temporal-syntax: windows: minus sign in a window argument the macro drops": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-syntax: windows: too long, in a macro nothing calls": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-syntax: windows: 2^53 seconds, in a macro nothing calls": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-syntax: windows: the largest amount, in a macro nothing calls": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-syntax: windows: an amount above the maximum, in a macro nothing calls": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "in `def temporal` body: integer literal `9223372036854775808` is out of range"
+   ]
+  },
+  "temporal-syntax: windows: too long, in a macro that is called": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: temporal window `9223372036854775807d` is too large; its length in seconds overflows a 64-bit integer. Use a smaller window."
+   ]
+  },
+  "temporal-syntax: windows: too long, in a window argument": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: temporal window `9223372036854775807d` is too large; its length in seconds overflows a 64-bit integer. Use a smaller window."
+   ]
+  },
+  "temporal-syntax: windows: too long, in a window argument the macro drops": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-syntax: windows: an amount above the maximum, in a window argument the macro drops": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "integer literal `9223372036854775808` is out of range"
+   ]
+  },
+  "temporal-syntax: windows: minus sign apart from the amount in a window argument": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "unexpected token `-`, expected argument"
    ]
   },
   "temporal-syntax: windows: formerly without within": {
@@ -23420,6 +23614,1472 @@
     "extension: equality requires both sides to have the same type, got `A::User` and `A::Action`"
    ]
   },
+  "temporal-types: table: values and comparisons: when==when": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.when` has the type `datetime`; temporal conditions do not support Cedar's `datetime`, `duration`, and `ipaddr` types"
+   ]
+  },
+  "temporal-types: table: values and comparisons: any when==when": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.when` has the type `datetime`; temporal conditions do not support Cedar's `datetime`, `duration`, and `ipaddr` types"
+   ]
+  },
+  "temporal-types: table: values and comparisons: b when==1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: in when==1": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.when` has the type `datetime`; temporal conditions do not support Cedar's `datetime`, `duration`, and `ipaddr` types"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred arg when": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.when` has the type `datetime`; temporal conditions do not support Cedar's `datetime`, `duration`, and `ipaddr` types"
+   ]
+  },
+  "temporal-types: table: values and comparisons: ips==ips": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.ips` has the type `array<ipaddr>`; temporal conditions do not support Cedar's `datetime`, `duration`, and `ipaddr` types"
+   ]
+  },
+  "temporal-types: table: values and comparisons: rec==rec": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.rec` has the type `{ a: int, w?: datetime }`; temporal conditions do not support Cedar's `datetime`, `duration`, and `ipaddr` types"
+   ]
+  },
+  "temporal-types: table: values and comparisons: rec.a==1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: plain==plain": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: plain==1": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `{ a: int }` and `int`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: tags==5": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `array<int>` and `int`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: tags==tags": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: tags==us": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `array<int>` and `array<N::U>`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred tags ctx": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: pred tags us": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.tags` of `a` expects `array<int>` but got `array<N::U>`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred tags lit": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.tags` of `a` expects `array<int>` but got `int`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred tags var": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.tags` of `a` expects `array<int>` but got `int`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred plain group": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: predicate `N::Action::\"a\"::request` mentions `input.plain`, which is a field group, not a field; address a field inside it (e.g. `input.plain.<field>`)"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred rec group": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: predicate `N::Action::\"a\"::request` mentions `input.rec`, which is a field group, not a field; address a field inside it (e.g. `input.rec.<field>`)",
+    "extension: `context.input.rec` has the type `{ a: int, w?: datetime }`; temporal conditions do not support Cedar's `datetime`, `duration`, and `ipaddr` types"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred input group": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: predicate `N::Action::\"a\"::request` mentions `input`, which is a field group, not a field; address a field inside it (e.g. `input.<field>`)",
+    "extension: `context.input` has the type `{ b: boolean, d: decimal, ips: array<ipaddr>, m?: int, n: int, owner: N::U, plain: { a: int }, rec: { a: int, w?: datetime }, res: N::R, s: string, tags: array<int>, us: array<N::U>, when: datetime }`; temporal conditions do not support Cedar's `datetime`, `duration`, and `ipaddr` types"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred rec.a": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: pred rec.w": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.rec.w` of `a` expects `datetime` but got `int`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred when lit": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.when` of `a` expects `datetime` but got `int`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred when var": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.when` of `a` expects `datetime` but got `int`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: n==s": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `int` and `string`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: n==d": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `int` and `decimal`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: n<d": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: comparison requires operands of the same numeric type, got `int` and `decimal`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: s<s": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: comparison requires numeric operands on both sides, got `string` and `string`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: d<d": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: b<b": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: comparison requires numeric operands on both sides, got `boolean` and `boolean`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: n==\"x\"": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `int` and `string`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: owner==res": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: owner==R lit": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: owner==U lit": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: owner==1": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `N::U` and `int`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: var U == ctx res": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `N::U` and `N::R`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: var U == ctx owner": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: var U == R lit": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `N::U` and `N::R`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: var Long == ctx s": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `int` and `string`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: var Long == var String": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `int` and `string`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: var U == var R": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: any tags==tags": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: any rec.a==1": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: record has no field `rec` in `context.input.rec.a` path"
+   ]
+  },
+  "temporal-types: table: values and comparisons: any n==s": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `int` and `string`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: any tags==5": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `array<int>` and `int`",
+    "extension: equality requires both sides to have the same type, got `array<string>` and `int`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: any n==1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: any owner==U lit": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: in owner==U lit": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: in owner==owner": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: in tags==tags": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: in rec.a==1": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: record has no field `rec` in `context.input.rec.a` path"
+   ]
+  },
+  "temporal-types: table: values and comparisons: any nosuch==1": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: record has no field `nosuch` in `context.input.nosuch` path",
+    "extension: record has no field `nosuch` in `context.input.nosuch` path"
+   ]
+  },
+  "temporal-types: table: values and comparisons: a nosuch==1": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: record has no field `nosuch` in `context.input.nosuch` path"
+   ]
+  },
+  "temporal-types: table: values and comparisons: a m==1 optional": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.m` reads the optional attribute `input.m` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input has m && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred n: ctx s": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.n` of `a` expects `int` but got `string`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred n: ctx n": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: pred owner: ctx res": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.owner` of `a` expects `N::U` but got `N::R`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred owner: R lit": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.owner` of `a` expects `N::U` but got `N::R`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred callerPrincipal: R lit": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::R`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred requestId: 1": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `requestId` of `a` expects `String` but got `int`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: var n binder String": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.n` of `a` expects `int` but got `string`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: var owner binder R": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.owner` of `a` expects `N::U` but got `N::R`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: var callerPrincipal binder R": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `callerPrincipal` of `a` expects `N::U`, but binds the variable `x`, declared `N::R`: a variable bound by a field must have a type every value of the field has"
+   ]
+  },
+  "temporal-types: table: values and comparisons: binder datetime": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: the binder `x` is declared `datetime`; temporal conditions do not support Cedar's `datetime`, `duration`, and `ipaddr` types"
+   ]
+  },
+  "temporal-types: table: values and comparisons: x == x same": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: ctx owner == principal": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: ctx n == principal": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `int` and `N::U`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: ctx n == principal.level": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: ctx s == principal.level": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `string` and `int`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: pred owner: principal": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: pred res: principal": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.res` of `a` expects `N::R` but got `N::U`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: in n==1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: in n==s": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `int` and `string`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: in tags==5": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `array<int>` and `int`",
+    "extension: equality requires both sides to have the same type, got `array<string>` and `int`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: in pred tags ctx": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.tags` of `a` expects `array<int>` but got `array<string>`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: in pred owner ctx": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.owner` of `a` expects `N::U` but got `N::R`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: in pred when ctx": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.when` has the type `datetime`; temporal conditions do not support Cedar's `datetime`, `duration`, and `ipaddr` types"
+   ]
+  },
+  "temporal-types: table: values and comparisons: b pred a-when: ctx when": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: values and comparisons: b pred a-tags: ctx tags": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.tags` of `a` expects `array<int>` but got `array<string>`"
+   ]
+  },
+  "temporal-types: table: values and comparisons: any pred n ctx n": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: scopes and action groups: any n==1 (bot has String n)": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: action `N::noctx` has no context field `input` for `context.input`",
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: equality requires both sides to have the same type, got `string` and `int`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"b\"` the rule decides; the field cannot hold it",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"bot\"` the rule decides; the field cannot hold it",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"noctx\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: U-scoped is: n==1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: scopes and action groups: U-scoped ==: n==1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: scopes and action groups: in G: n==1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: scopes and action groups: is U in G: n==1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: scopes and action groups: in U uid: n==1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: scopes and action groups: res R: n==1": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"b\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: res R: s==\"x\" (b has Long s)": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: record has no field `s` in `context.input.s` path",
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: equality requires both sides to have the same type, got `int` and `string`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"b\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: Bot scoped: n==\"x\" (b Long, bot String)": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: action `N::noctx` has no context field `input` for `context.input`",
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: equality requires both sides to have the same type, got `int` and `string`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"b\"` the rule decides; the field cannot hold it",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"bot\"` the rule decides; the field cannot hold it",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"noctx\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: Bot+R2: n==\"x\"": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: action `N::noctx` has no context field `input` for `context.input`",
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"bot\"` the rule decides; the field cannot hold it",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"noctx\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: Bot+R2: y==1 (noctx lacks)": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: action `N::noctx` has no context field `input` for `context.input`",
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"bot\"` the rule decides; the field cannot hold it",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"noctx\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: in grp: n==1": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"b\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: in grp: x==1 (b lacks x)": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: record has no field `x` in `context.input.x` path",
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"b\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: in sub: x==1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: scopes and action groups: in grp Bot: s==1 (only b)": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"b\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: in a single: x==1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: scopes and action groups: == grp: n==1": {
+   "accepted": false,
+   "classes": [
+    "cedar"
+   ],
+   "messages": [
+    "cedar: for policy `policy_0`, unable to find an applicable action given the policy scope constraints",
+    "cedar: for policy `policy_0`, policy is impossible: the policy expression evaluates to false for all valid requests"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: == noctx: n==1": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: action `N::noctx` has no context field `input` for `context.input`",
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"noctx\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: == a, Bot: nosuch==1 (no env)": {
+   "accepted": false,
+   "classes": [
+    "cedar"
+   ],
+   "messages": [
+    "cedar: for policy `policy_0`, unable to find an applicable action given the policy scope constraints",
+    "cedar: for policy `policy_0`, policy is impossible: the policy expression evaluates to false for all valid requests"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: == a, Bot: n==\"x\" (no env)": {
+   "accepted": false,
+   "classes": [
+    "cedar"
+   ],
+   "messages": [
+    "cedar: for policy `policy_0`, unable to find an applicable action given the policy scope constraints",
+    "cedar: for policy `policy_0`, policy is impossible: the policy expression evaluates to false for all valid requests"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: == a: t == t": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.t` has the type `datetime`; temporal conditions do not support Cedar's `datetime`, `duration`, and `ipaddr` types"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: in grp: t-free": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"b\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: in [a,bot]: t == t": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.t` has the type `datetime`; temporal conditions do not support Cedar's `datetime`, `duration`, and `ipaddr` types",
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"bot\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: U, in [a,bot]: y (bot excluded) nosuch in a": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: record has no field `y` in `context.input.y` path"
+   ]
+  },
+  "temporal-types: table: scopes and action groups: Bot, in [a,bot]: y==1 (a excluded)": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"bot\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: any n==1 with pure group": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: entity attributes and optional reads: in grp n==1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: entity attributes and optional reads: in grp single": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: entity attributes and optional reads: in grp deep.r (b lacks)": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: record has no field `deep` in `context.input.deep.r` path"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: a: n == principal.level": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: entity attributes and optional reads: a: s == principal.level": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `string` and `int`"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: b: n == principal.level (Bot String)": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `int` and `string`"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: b U: n == principal.level": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: entity attributes and optional reads: a: principal.nosuch == 1": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `principal.nosuch` does not resolve for every entity the rule's `principal` may be: `N::U` declares no attribute `nosuch`, so for those requests the comparison can never match and the condition is permanently false. Narrow the rule's scope (`principal is <type>`) if only some types are meant."
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: a: principal.boss == principal (optional)": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `principal.boss` reads the optional attribute `boss` of `N::U` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `principal has boss && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: a: o == principal": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: entity attributes and optional reads: a: o == resource": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: entity attributes and optional reads: a: o == resource.owner": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: entity attributes and optional reads: a: n == resource.owner.level": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `level` accesses a field of a non-record type in `resource.owner.level`"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: a: principal == 1": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `N::U` and `int`"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: a: pred o: principal": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: entity attributes and optional reads: a: pred o: resource": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.o` of `a` expects `N::U` but got `N::R`"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: a: pred n: principal.level": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: entity attributes and optional reads: a: pred s: principal.level": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.s` of `a` expects `string` but got `int`"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: a: m == 1 (optional)": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.m` reads the optional attribute `input.m` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input has m && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: a: deep.q == 1 (optional nested)": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.deep.q` reads the optional attribute `input.deep.q` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input.deep has q && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: a: pred m: 1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: entity attributes and optional reads: a: pred m: ctx m": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.m` reads the optional attribute `input.m` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input has m && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: a: pred n: ctx m": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.m` reads the optional attribute `input.m` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input has m && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: a: has m && m == 1": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: entity attributes and optional reads: b: pred of a with callerPrincipal pin, b admits Bot": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `callerPrincipal` of `a` expects `N::U` but got `N::Bot`",
+    "extension: pin `callerPrincipal` of `N::Action::\"a\"::request` correlates the field, of type `N::U`, with `principal`, which is a `N::Bot` in the requests of `N::Action::\"b\"` the rule decides; the field cannot hold it"
+   ]
+  },
+  "temporal-types: table: entity attributes and optional reads: b U: pred of a": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: entity attributes and optional reads: b: pred of b": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: has guards: no test": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.m` reads the optional attribute `input.m` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input has m && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: has guards: a test in the same clause, before the read": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: has guards: a test after the read": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.m` reads the optional attribute `input.m` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input has m && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: has guards: a test in an earlier when clause": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: has guards: a test in a later when clause": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.m` reads the optional attribute `input.m` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input has m && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: has guards: a test in an unless clause, which negates": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.m` reads the optional attribute `input.m` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input has m && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: has guards: a test under ||": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.m` reads the optional attribute `input.m` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input has m && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: has guards: a test under !": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.m` reads the optional attribute `input.m` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input has m && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: has guards: a test as the condition of if, read in then": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: has guards: a test as the condition of if, read in else": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.m` reads the optional attribute `input.m` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input has m && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: has guards: a test of another attribute": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.m` reads the optional attribute `input.m` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input has m && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: has guards: a nested read needs every optional step tested": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `context.input.deep.q` reads the optional attribute `input.deep.q` of the context of `N::Action::\"a\"` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `context.input.deep has q && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: has guards: a dotted has tests every step": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: has guards: two tests, one per step": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: has guards: an optional attribute of the principal, untested": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `principal.boss` reads the optional attribute `boss` of `N::U` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `principal has boss && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: has guards: an optional attribute of the principal, tested": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: has guards: a test on the resource does not guard the principal": {
+   "accepted": false,
+   "classes": [
+    "cedar",
+    "extension"
+   ],
+   "messages": [
+    "cedar: for policy `policy_0`, policy is impossible: the policy expression evaluates to false for all valid requests",
+    "extension: `principal.boss` reads the optional attribute `boss` of `N::U` with no `has` test guarding it, so a request without it makes the comparison false, and true under `!`; test it first, as in `principal has boss && temporal { … }`"
+   ]
+  },
+  "temporal-types: table: has guards: a read inside unless, tested before it in the same clause": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: aggregations: a count against a number": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: aggregations: a count bound to a String variable": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `int` and `string`"
+   ]
+  },
+  "temporal-types: table: aggregations: a count against a Long of the context": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: aggregations: a count against a String of the context": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `int` and `string`"
+   ]
+  },
+  "temporal-types: table: aggregations: a count against a decimal of the context": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `int` and `decimal`"
+   ]
+  },
+  "temporal-types: table: aggregations: a count ordered against a set": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: comparison requires numeric operands on both sides, got `int` and `array<int>`"
+   ]
+  },
+  "temporal-types: table: aggregations: a sum of a Long field": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: aggregations: a sum whose variable binds a String field": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.s` of `a` expects `string` but got `int`"
+   ]
+  },
+  "temporal-types: table: aggregations: a sum of a String": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: cannot sum `v`: sum requires a `Long` summand, but `v` is `String`."
+   ]
+  },
+  "temporal-types: table: aggregations: a sum against a String of the context": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: equality requires both sides to have the same type, got `int` and `string`"
+   ]
+  },
+  "temporal-types: table: binder types: Long": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: binder types: Boolean for Bool": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: binder types: a built-in behind a path": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: binder types: a built-in behind a path that names nothing": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: binder types: a built-in of the wrong type for the field": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: argument `input.n` of `a` expects `int` but got `string`"
+   ]
+  },
+  "temporal-types: table: binder types: Timepoint behind a path": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: the binder `t` is declared `Foo::Timepoint`, which names no declared entity type; a binder's type is `Long`, `String`, `Bool`, `decimal`, `Timepoint`, or an entity type the schema declares, written with its namespace"
+   ]
+  },
+  "temporal-types: table: binder types: a built-in in lower case": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: the binder `x` is declared `long`, which names no declared entity type; a binder's type is `Long`, `String`, `Bool`, `decimal`, `Timepoint`, or an entity type the schema declares, written with its namespace"
+   ]
+  },
+  "temporal-types: table: binder types: an entity type without its namespace": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: the binder `x` is declared `U`, which names no declared entity type; a binder's type is `Long`, `String`, `Bool`, `decimal`, `Timepoint`, or an entity type the schema declares, written with its namespace"
+   ]
+  },
+  "temporal-types: table: binder types: an entity type in full": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: literals, binder names and for lists: an action literal that is declared, compared": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: literals, binder names and for lists: an action literal that is declared, as an argument": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: literals, binder names and for lists: an action literal that is not declared, compared": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `N::Action::\"nosuch\"` is not a declared action; an action literal names an action the schema declares"
+   ]
+  },
+  "temporal-types: table: literals, binder names and for lists: an action literal that is not declared, as an argument": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `N::Action::\"nosuch\"` is not a declared action; an action literal names an action the schema declares"
+   ]
+  },
+  "temporal-types: table: literals, binder names and for lists: an entity literal of an unknown type": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: unknown entity type `N::Nope`; known entity types: N::Color, N::R, N::U"
+   ]
+  },
+  "temporal-types: table: literals, binder names and for lists: an enum literal with an id the type has": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: literals, binder names and for lists: an enum literal with an id the type lacks": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: `N::Color` is an enum entity type; `\"blue\"` is not one of its permitted ids (\"red\", \"green\")"
+   ]
+  },
+  "temporal-types: table: literals, binder names and for lists: a binder of the Action type": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: the binder `x` is declared `N::Action`, which names no declared entity type; a binder's type is `Long`, `String`, `Bool`, `decimal`, `Timepoint`, or an entity type the schema declares, written with its namespace"
+   ]
+  },
+  "temporal-types: table: literals, binder names and for lists: a binder named principal": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "`principal` is a reserved word and cannot be used as a binder name; `principal`, `action`, `resource`, and `context` are the Cedar request variables — rename the `exists` / `for` / `tp` variable"
+   ]
+  },
+  "temporal-types: table: literals, binder names and for lists: a binder named action": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "`action` is a reserved word and cannot be used as a binder name; `principal`, `action`, `resource`, and `context` are the Cedar request variables — rename the `exists` / `for` / `tp` variable"
+   ]
+  },
+  "temporal-types: table: literals, binder names and for lists: a binder named resource": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "`resource` is a reserved word and cannot be used as a binder name; `principal`, `action`, `resource`, and `context` are the Cedar request variables — rename the `exists` / `for` / `tp` variable"
+   ]
+  },
+  "temporal-types: table: literals, binder names and for lists: a binder named context": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "`context` is a reserved word and cannot be used as a binder name; `principal`, `action`, `resource`, and `context` are the Cedar request variables — rename the `exists` / `for` / `tp` variable"
+   ]
+  },
+  "temporal-types: table: literals, binder names and for lists: a for-binder named context": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "`context` is a reserved word and cannot be used as a binder name; `principal`, `action`, `resource`, and `context` are the Cedar request variables — rename the `exists` / `for` / `tp` variable"
+   ]
+  },
+  "temporal-types: table: literals, binder names and for lists: binders named after keywords of the temporal language": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: literals, binder names and for lists: a for list that binds a name twice": {
+   "accepted": false,
+   "classes": [
+    "extension"
+   ],
+   "messages": [
+    "extension: the `for` list of this aggregation binds `t` more than once; give each `for` variable a name of its own, since the rows are projected onto one column per name"
+   ]
+  },
+  "temporal-types: table: literals, binder names and for lists: an equality with a value binds a variable": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: literals, binder names and for lists: an equality of two variables binds neither": {
+   "accepted": false,
+   "classes": [
+    "parse"
+   ],
+   "messages": [
+    "existential variable `y` is not range-restricted by any positive atom in the `exists` body; bind it with a predicate field (`P{ f: y }`), a `tp(y)`, or an equality (`(count …) == y`)"
+   ]
+  },
+  "temporal-types: table: literals, binder names and for lists: an equality of two bound variables is a filter": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
+  "temporal-types: table: literals, binder names and for lists: a for list with two names": {
+   "accepted": true,
+   "classes": [],
+   "messages": []
+  },
   "providers: json: empty text": {
    "accepted": false,
    "classes": [
@@ -28000,9 +29660,9 @@
     "cedar"
    ],
    "messages": [
+    "cedar: for policy `policy_0`, attribute `policy_0__temporal_0` in context for Action::\"a\" not found",
     "cedar: for policy `policy_0`, attribute `policy_0__temporal_0` in context for Action::\"b\" not found",
     "cedar: for policy `policy_0`, empty set literals are forbidden in policies",
-    "cedar: for policy `policy_0`, attribute `policy_0__temporal_0` in context for Action::\"a\" not found",
     "cedar: for policy `policy_0`, unable to find an applicable action given the policy scope constraints"
    ]
   },

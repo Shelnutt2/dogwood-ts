@@ -1,6 +1,7 @@
 /** The run-time view of a Cedar schema, plus Dogwood event schemas. */
 import { parseCedarSchema, type CedarSchema, type Ty } from './cedar-schema.ts';
 import { Cursor, DogwoodError, lex } from './lexer.ts';
+import { checkNesting } from './limits.ts';
 import type { Value } from './values.ts';
 
 export type Type =
@@ -58,7 +59,12 @@ function record(c: Cursor, ns: string): Type {
   }
   return { k: 'record', attrs };
 }
-/** A resolved Cedar type as the run-time view writes it. An entity type is a `ref` by its full name. */
+/**
+ * A resolved Cedar type as the run-time view writes it. An entity type is a `ref` by its full name.
+ * A common type is one object wherever it is named, and stays one here: forty declarations that each
+ * name the one before twice are forty types, not 2^40.
+ */
+const runtimeTypes = new WeakMap<Ty, Type>();
 function runtimeType(t: Ty): Type {
   switch (t.k) {
     case 'long': return PRIMS['Long']!;
@@ -66,8 +72,17 @@ function runtimeType(t: Ty): Type {
     case 'bool': return PRIMS['Bool']!;
     case 'ext': return PRIMS[t.name]!;
     case 'entity': return { k: 'ref', name: t.name, ns: '', resolved: true };
-    case 'set': return { k: 'set', of: t.of ? runtimeType(t.of) : fail('a set type without an element type') };
-    case 'record': return { k: 'record', attrs: new Map([...t.attrs].map(([name, a]) => [name, { type: runtimeType(a.ty), optional: !a.required }])) };
+    case 'set':
+    case 'record': {
+      let out = runtimeTypes.get(t);
+      if (!out) {
+        out = t.k === 'set'
+          ? { k: 'set', of: t.of ? runtimeType(t.of) : fail('a set type without an element type') }
+          : { k: 'record', attrs: new Map([...t.attrs].map(([name, a]) => [name, { type: runtimeType(a.ty), optional: !a.required }])) };
+        runtimeTypes.set(t, out);
+      }
+      return out;
+    }
     default: return fail('a type no schema can declare');
   }
 }
@@ -188,6 +203,8 @@ export function parseEventSchema(src: string): EventSchema {
   if (BLANK.test(src)) {
     refuse('`eventSchema` was given an empty event schema, which declares no events (so authorization could never run); omit `eventSchema` to use the default request/response schema, or pass a schema that declares a `decision` event');
   }
+  // As the reference scans the text before it parses: at most 32 brackets open at once.
+  checkNesting(src);
   const c = new Cursor(lex(src));
   const kinds = new Map<string, EventDecl>();
   const caps: { max_window?: number; max_horizon?: number } = {};

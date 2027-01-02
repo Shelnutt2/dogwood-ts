@@ -261,8 +261,9 @@ export class Engine {
     requireImplementations(this.providers);
 
     const decls = [...this.events.kinds.values()];
-    const same = (a: Pin, b: Pin) => JSON.stringify(a) === JSON.stringify(b);
-    this.partition = (decls[0]?.pins ?? []).filter((p) => symmetric(p) && decls.every((d) => d.pins.some((q) => same(p, q))));
+    // A pin is the key's when every kind declares the same one: compared by their text, each written once (not pin by pin, which is quadratic).
+    const written = decls.map((d) => new Set(d.pins.map((q) => JSON.stringify(q))));
+    this.partition = (decls[0]?.pins ?? []).filter((p) => { if (!symmetric(p)) return false; const text = JSON.stringify(p); return written.every((w) => w.has(text)); });
     // Conjoin each kind's pins onto every predicate over that kind.
     this.policies = this.policies.map((p) => ({ ...p, conditions: p.conditions.map((c) => ({ ...c, expr: this.pin(c.expr) })) }));
     this.incremental = o.incremental === false ? null : new Incremental(this.policies);
@@ -356,7 +357,9 @@ export class Engine {
       if (f.f === 'spread') {
         const name = f.of === 'inputs' ? 'input' : 'output';
         const a = context?.k === 'record' ? context.attrs.get(name) : undefined;
-        if (a) walk(a.type, [name], !a.optional);
+        // Only a record is spread (the reference's `context_subrecord`): an `input` of another type gives the
+        // event no field, so what an event logs under that name is not checked, and its absence is no fault.
+        if (a && resolve(this.schema, a.type).k === 'record') walk(a.type, [name], !a.optional);
       } else if (f.type === 'principal' || f.type === 'resource') {
         out.push({ path: [...prefix, f.name], type: { k: 'ref', name: '*' + f.type, ns: '' }, required: false });
       } else if ('fields' in f.type) for (const leaf of this.leaves(ns, action, f.type.fields, [...prefix, f.name])) out.push(leaf);
