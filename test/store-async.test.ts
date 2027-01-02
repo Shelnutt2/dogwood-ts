@@ -113,7 +113,7 @@ test('a waiting decision keeps the history it arrived to, through eviction and c
   const waitingOnKey = e.processAsync(pay(301, 'alice', 1, 'later'));
   assert.equal(store.size, 203);
   // Far beyond max_horizon: everything alice has is evicted, and her log is gone.
-  assert.deepEqual(e.prune(1_000_000), { events: 203, keys: 0 });
+  assert.deepEqual(e.prune(1_000_000), { events: 203, keys: 0, gaps: 0, gapOnlyKeys: 0 });
   assert.equal(store.size, 0);
   assert.deepEqual(store.events(keyOf('alice')), []);
   g.release('slow');

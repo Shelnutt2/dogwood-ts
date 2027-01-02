@@ -1,6 +1,6 @@
 export { Engine, type Decision, type Options, type Outcome } from './engine.ts';
 export { CedarEvaluationError, EngineLimitError, type LimitCode } from './errors.ts';
-export { DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_BYTES, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_EVENTS, DEFAULT_MAX_WINDOW_BYTES, MAX_GAP_CAUSE_LENGTH, MemoryStore, STORE_WIDE, estimateBytes, type AsyncDecideFn, type AsyncHistoryStore, type DecideFn, type HistoryGap, type HistoryStore, type HistoryWindow, type MemoryPruneOptions, type MemoryStoreOptions, type PruneResult, type RecordRequest, type RecordResult, type Retention } from './store.ts';
+export { DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_BYTES, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_EVENTS, DEFAULT_MAX_PENDING_BYTES, DEFAULT_MAX_WINDOW_BYTES, MAX_GAP_CAUSE_LENGTH, MAX_KEY_LENGTH, MemoryStore, STORE_WIDE, estimateBytes, type AsyncDecideFn, type AsyncHistoryStore, type DecideFn, type GapFilter, type HistoryGap, type HistoryStore, type HistoryWindow, type MemoryPruneOptions, type MemoryStoreOptions, type PruneResult, type RecordRequest, type RecordResult, type Retention } from './store.ts';
 export { MAX_TRACE_LINE_LENGTH, parseTrace, parseTraceLine, type Event, type EntityUid } from './trace.ts';
 export { DogwoodError } from './lexer.ts';
 export type { ConditionPlan, OperatorPlan, PlanReport } from './incremental.ts';

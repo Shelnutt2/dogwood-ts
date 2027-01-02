@@ -22,12 +22,12 @@ import type { Attr, Ty } from './cedar-schema.ts';
 import { own } from './own.ts';
 import { escapeDebug, joinPath } from './providers.ts';
 import type { Schema } from './schema.ts';
-import { asUnreadable, type UnreadableValue } from './snapshot.ts';
+import { asUnreadable, quotable, type UnreadableValue } from './snapshot.ts';
 import type { EntityData, EntityUid, Event } from './trace.ts';
 import { isHoistedName } from './typecheck.ts';
 import { uid, type Value } from './values.ts';
 
-const uidText = (e: EntityUid): string => `${e.type}::"${escapeDebug(e.id)}"`;
+const uidText = (e: EntityUid): string => `${quotable(e.type)}::"${escapeDebug(quotable(e.id))}"`;
 const sortedKeys = <T>(m: Map<string, T>): string[] => [...m.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
 /** A type as the reference's diagnostics render it. */
@@ -54,7 +54,7 @@ function valueKind(v: Value): string {
   if (typeof v === 'string') return 'a String';
   switch (v.k) {
     case 'long': return 'a Long';
-    case 'entity': return `an entity of type \`${v.type}\``;
+    case 'entity': return `an entity of type \`${quotable(v.type)}\``;
     case 'set': return 'a set';
     case 'record': return 'a record';
     case 'ip': return 'an ipaddr';
@@ -88,7 +88,7 @@ function unreadableIn(v: Value): UnreadableValue | null {
   return null;
 }
 /** As the reference quotes it: a decimal by its text, any other by the call that was written. */
-const quoted = (u: UnreadableValue, decimal: string): string => (u.type === 'decimal' ? `${decimal} \`${u.text}\`` : `\`${u.text}\``);
+const quoted = (u: UnreadableValue, decimal: string): string => (u.type === 'decimal' ? `${decimal} \`${quotable(u.text)}\`` : `\`${quotable(u.text)}\``);
 
 interface Mismatch { path: string[]; problem: string }
 /** Why `v` is not an instance of `t`, or null: the reference's `check_value` (Cedar's `instanceOfType`). */
@@ -129,7 +129,7 @@ function checkValue(schema: Schema, v: Value, t: Ty): Mismatch | null {
             if (m) return m;
             continue;
           }
-          return { path: [], problem: `has the attribute \`${name}\`, which its type \`${render(t)}\` does not declare` };
+          return { path: [], problem: `has the attribute \`${quotable(name)}\`, which its type \`${render(t)}\` does not declare` };
         }
         const m = inside(checkValue(schema, field, a.ty), name);
         if (m) return m;
@@ -150,13 +150,13 @@ const describe = (m: Mismatch, subject: string): string => (m.path.length ? `${s
 
 /** Check 3: why the request does not conform to the action schema, or null. */
 export function requestNonconformance(schema: Schema, ev: Event): string | null {
-  const action = `${ev.ns}::"${escapeDebug(ev.action)}"`;
+  const action = `${quotable(ev.ns)}::"${escapeDebug(quotable(ev.action))}"`;
   const declared = schema.cedar.actions.get(uid({ type: ev.ns, id: ev.action }));
   if (!declared) return `the action schema declares no action \`${action}\``;
   for (const [root, admitted] of [['principal', declared.principals], ['resource', declared.resources]] as const) {
     const e = own(ev, root);
     if (!e) return `the request's ${root} is not an entity`;
-    if (!admitted.includes(e.type)) return `\`${action}\` does not apply to a ${root} of type \`${e.type}\` (it applies to \`${admitted.join('`, `')}\`)`;
+    if (!admitted.includes(e.type)) return `\`${action}\` does not apply to a ${root} of type \`${quotable(e.type)}\` (it applies to \`${admitted.join('`, `')}\`)`;
     if (!validEntity(schema, e)) return `the request's ${root} \`${uidText(e)}\` is not a valid entity of its type`;
   }
   const m = checkValue(schema, { k: 'record', fields: ev.context }, declared.context);
@@ -177,7 +177,7 @@ export function unreadableEntityData(entities: ReadonlyMap<string, EntityData>):
       if (!fields) continue;
       for (const [name, v] of fields) {
         const u = unreadableIn(v);
-        if (u) return `in ${what} \`${name}\` of \`${id}\`: error while evaluating \`${u.type}\` extension function: ${quoted(u, 'the text')} is not a \`${u.type}\` Cedar accepts`;
+        if (u) return `in ${what} \`${quotable(name)}\` of \`${quotable(id)}\`: error while evaluating \`${u.type}\` extension function: ${quoted(u, 'the text')} is not a \`${u.type}\` Cedar accepts`;
       }
     }
   }

@@ -367,19 +367,19 @@ test('retention follows max_horizon: expired events are never visible and are de
   await put('idle1'); await put('idle1'); await put('idle2');
   now = 503_000;
   await put('recent');
-  assert.deepEqual(await engine.prune(), { events: 7, keys: 0 }, 'everything a, b and c still held has expired; the idle keys and the recent one have not');
+  assert.deepEqual(await engine.prune(), { events: 7, keys: 0, gaps: 0, gapOnlyKeys: 0 }, 'everything a, b and c still held has expired; the idle keys and the recent one have not');
   assert.deepEqual([await stored(), await stored('b'), await stored('c')], [[], [], []]);
   assert.deepEqual([await stored('idle1'), await stored('idle2'), await stored('recent')], [[500_000, 500_000], [500_000], [503_000]]);
   now = 507_201;
   const eventsBefore = await count(`${prefix}events`);
   const pruned = await engine.prune({ batch: 1 });
-  assert.deepEqual(pruned, { events: 3, keys: 0 });
+  assert.deepEqual(pruned, { events: 3, keys: 0, gaps: 0, gapOnlyKeys: 0 });
   assert.equal(await count(`${prefix}events`), eventsBefore - 3);
   assert.deepEqual(await stored('idle1'), []);
   assert.deepEqual(await stored('idle2'), []);
   assert.deepEqual(await stored('recent'), [503_000], 'an event inside the horizon survives');
   assert.equal(await live('idle1'), 0);
-  assert.deepEqual(await engine.prune(), { events: 0, keys: 0 }, 'nothing left to do');
+  assert.deepEqual(await engine.prune(), { events: 0, keys: 0, gaps: 0, gapOnlyKeys: 0 }, 'nothing left to do');
 
   // A pruned key remembers its clock: if the database clock then steps back, a new event is not stamped before what was pruned.
   now = 500_500;
@@ -396,7 +396,7 @@ test('retention follows max_horizon: expired events are never visible and are de
   assert.equal(await count(`${prefix}events`), 0);
   const reborn = await put('idle1');
   assert.deepEqual(reborn.recorded && [reborn.ts, reborn.seq], [600_000, 1]);
-  assert.deepEqual(await engine.prune({ dropEmptyKeys: true }), { events: 0, keys: 0 }, 'a key with a live event is kept');
+  assert.deepEqual(await engine.prune({ dropEmptyKeys: true }), { events: 0, keys: 0, gaps: 0, gapOnlyKeys: 0 }, 'a key with a live event is kept');
 });
 
 test('without max_horizon nothing is deleted, and a full key refuses instead of forgetting', async () => {
@@ -404,7 +404,7 @@ test('without max_horizon nothing is deleted, and a full key refuses instead of 
   let now = 1000;
   hooks.now = () => now;
   for (let i = 0; i < 3; i++) { now += 10_000_000; assert.equal(verdict(await engine.process(pay(0, 'a', 1))), true); }
-  assert.deepEqual(await engine.prune({ dropEmptyKeys: true }), { events: 0, keys: 0 });
+  assert.deepEqual(await engine.prune({ dropEmptyKeys: true }), { events: 0, keys: 0, gaps: 0, gapOnlyKeys: 0 });
   assert.equal(await count(`${prefix}events`), 3, 'ten million seconds apart and all still there');
 
   const full = await engine.process(pay(0, 'a', 1));
@@ -612,7 +612,9 @@ test('history-only events, denied requests and non-conforming events', async () 
   const bad = approved(0, 'a');
   bad.logged.set('callerPrincipal', { k: 'entity', type: 'Ops::Agent', id: 'b' });
   assert.deepEqual(await engine.process(bad), { recorded: false, reason: 'field callerPrincipal does not match the request' });
-  assert.equal(verdict(await engine.process({ ...pay(0, 'a', 1), kind: 'mystery' })), false);
+  // An event of an unknown kind is denied, and may have been a fact: it leaves a gap on its own key (G-46).
+  const unknown = await engine.process({ ...pay(0, 'z', 1), kind: 'mystery' });
+  assert.deepEqual([verdict(unknown), unknown.recorded, unknown.gap!.key], [false, false, engine.keyOf(pay(0, 'z', 1))]);
   assert.equal(verdict(await engine.process({ ...pay(0, 'a', 1), action: 'Nope' })), false);
   assert.equal(await count(`${prefix}events`), 1);
   const ok = await engine.process(approve(0, 'a'));

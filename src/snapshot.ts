@@ -164,6 +164,18 @@ export function isStored(o: object): boolean {
   return proto === storedEventPrototype || proto === storedEntityPrototype;
 }
 
+/** Most characters of a caller's own text that a message quotes. */
+export const MAX_QUOTED_LENGTH = 64;
+/**
+ * A caller's text as a message quotes it: whole when it is short, else its
+ * beginning and how long it is. What a message says is kept (with a gap, in
+ * logs, in a stored decision), so it never carries a caller's text at
+ * whatever length the caller chose, nor a slice that holds on to it.
+ */
+export function quotable(s: string): string {
+  return s.length <= MAX_QUOTED_LENGTH ? s : `${detach(s.slice(0, MAX_QUOTED_LENGTH))}... (${s.length} characters)`;
+}
+
 /** Strings shorter than this are never slices of, or ropes over, other strings (V8's `SlicedString::kMinLength`). */
 const SLICE_MIN = 13;
 /**
@@ -252,6 +264,21 @@ function entries(m: unknown, what: string, f: (v: unknown, k: unknown) => void):
   try { size = mapSizeOf.call(m as Map<unknown, unknown>); } catch { return refuse(`${what} is not a Map`); }
   if (size > 0) mapForEach.call(m as Map<unknown, unknown>, f);
 }
+/**
+ * The length of a caller's array, read once: a number that is a length,
+ * whatever a proxy answers, and no more than one event's values can be at
+ * `each` values an element. Everything sized or counted by it uses this.
+ */
+function lengthOf(a: unknown, what: string, each: number, t: Tally): { items: readonly unknown[]; n: number } {
+  if (!isArray(a)) return refuse(`${what} are not an array`);
+  const items: readonly unknown[] = a;
+  const n: unknown = items.length;
+  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) return refuse(`${what} are an array whose length is not a length`);
+  // Each element counts itself when it is read; this only fails early on a huge array.
+  countValue(t, each * n);
+  t.values -= each * n;
+  return { items, n };
+}
 
 function uidOf(x: unknown, what: string, t: Tally): EntityUid {
   const o = plain(x, what);
@@ -281,7 +308,7 @@ function valueOf(x: unknown, depth: number, t: Tally, keep: boolean): Value {
   if (x instanceof UnreadableValue) {
     const text = prop(x, 'text', 'a value'), type = prop(x, 'type', 'a value');
     if (typeof text !== 'string' || !UNREADABLE_TYPES.includes(type)) return refuse('not a value: unreadable text of no known type');
-    if (!keep) return refuse(type === 'decimal' ? `the text \`${text}\` is not a \`decimal\` Cedar accepts` : `\`${text}\` is not a \`${type as string}\` Cedar accepts`);
+    if (!keep) return refuse(type === 'decimal' ? `the text \`${quotable(text)}\` is not a \`decimal\` Cedar accepts` : `\`${quotable(text)}\` is not a \`${type as string}\` Cedar accepts`);
     countValue(t);
     t.bytes += COST.unreadable;
     return new UnreadableValue(type as UnreadableValue['type'], countString(t, text)) as unknown as Value;
@@ -312,13 +339,10 @@ function valueOf(x: unknown, depth: number, t: Tally, keep: boolean): Value {
       return { k, v, prefix, bits };
     }
     case 'set': {
-      const items = prop(o, 'items', 'a value');
-      if (!isArray(items)) return refuse('not a value: a set whose items are not an array');
-      const n = items.length;
-      countValue(t, 1 + n);
+      countValue(t);
+      const { items, n } = lengthOf(prop(o, 'items', 'a value'), 'not a value: a set whose items', 1, t);
       t.bytes += COST.set + arrayBytes(n);
       const out: Value[] = new Array<Value>(n);
-      t.values -= n; // each item counts itself below; the line above only fails early on a huge set
       for (let i = 0; i < n; i++) out[i] = valueOf(items[i], depth + 1, t, keep);
       return { k, items: out };
     }
@@ -349,11 +373,10 @@ function entitiesOf(m: unknown, t: Tally): Map<string, EntityData> {
     const o = plain(x, 'an entity');
     // The entity, its uid and the uid's two strings, its attribute record and its parent list.
     countValue(t, 6);
-    const parents = prop(o, 'parents', 'an entity');
-    if (!isArray(parents)) return refuse('an entity\'s parents are not an array');
-    t.bytes += COST.entity + arrayBytes(parents.length);
-    const up: EntityUid[] = new Array<EntityUid>(parents.length);
-    for (let i = 0; i < parents.length; i++) up[i] = uidOf(parents[i], 'an entity\'s parent', t);
+    const { items: parents, n } = lengthOf(prop(o, 'parents', 'an entity'), 'an entity\'s parents', 3, t);
+    t.bytes += COST.entity + arrayBytes(n);
+    const up: EntityUid[] = new Array<EntityUid>(n);
+    for (let i = 0; i < n; i++) up[i] = uidOf(parents[i], 'an entity\'s parent', t);
     const tags = prop(o, 'tags', 'an entity');
     const attrs = fieldsOf(prop(o, 'attrs', 'an entity'), 'an entity\'s attrs', 0, t, true);
     let tagged: Map<string, Value> | undefined;
@@ -371,6 +394,7 @@ function entitiesOf(m: unknown, t: Tally): Map<string, EntityData> {
  * the caller's own objects, still to be copied by `snapshot`.
  */
 export interface RawEvent {
+  readonly complete: true;
   /** NaN when the caller's `ts` is not a number: conformance then refuses the event by name. */
   ts: number;
   kind: string;
@@ -385,32 +409,77 @@ export interface RawEvent {
   tally: Tally;
 }
 
-/** Read the top level of a caller's event. Throws `EventRefused` if it is not plain data. */
-export function readEvent(ev: unknown): RawEvent {
-  const o = plain(ev, 'the event');
+/**
+ * What could be read of an event that is refused at its top level: every
+ * field that is well formed by itself, whatever is wrong with the others.
+ * Good for one thing only, saying which partition key lost the event
+ * (`Engine`'s attribution): it is never checked, stored or decided.
+ */
+export interface PartialEvent {
+  readonly complete: false;
+  /** What the first field that could not be read threw: why the event is refused. */
+  readonly fault: unknown;
+  ts: number;
+  kind: string | undefined;
+  principal: EntityUid | undefined;
+  resource: EntityUid | undefined;
+  logged: unknown;
+  context: unknown;
+}
+
+/**
+ * Read the top level of a caller's event, each field once and by the same
+ * rules whether or not another one is at fault: own data properties only, no
+ * accessor run, nothing inherited. Never throws: whatever reading a field
+ * threw (a `Proxy`'s trap can throw anything) makes that field unreadable and
+ * the event partial. A field that is over the bounds on one event does not
+ * count against the ones after it.
+ */
+export function readTop(ev: unknown): RawEvent | PartialEvent {
   const tally: Tally = { values: 0, chars: 0, bytes: COST.event };
+  let complete = true;
+  let fault: unknown;
+  const attempt = <T>(read: () => T): T | undefined => {
+    const values = tally.values, chars = tally.chars, bytes = tally.bytes;
+    try { return read(); } catch (e) {
+      if (complete) fault = e;
+      complete = false;
+      tally.values = values;
+      tally.chars = chars;
+      tally.bytes = bytes;
+      return undefined;
+    }
+  };
+  attempt(() => plain(ev, 'the event'));
+  if (typeof ev !== 'object' || ev === null) return { complete: false, fault, ts: NaN, kind: undefined, principal: undefined, resource: undefined, logged: undefined, context: undefined };
+  // Not a plain object (an instance of a class, say): refused, and its own data properties are still data.
+  const o: object = ev;
   // The frame of the reference's host event: the event object and its scalar fields.
   countValue(tally, 8);
-  const ts = prop(o, 'ts', 'the event');
-  const text = (key: 'kind' | 'ns' | 'action'): string => {
+  const field = (key: string): unknown => attempt(() => prop(o, key, 'the event'));
+  const text = (key: 'kind' | 'ns' | 'action'): string | undefined => attempt(() => {
     const v = prop(o, key, 'the event');
     return typeof v === 'string' ? countString(tally, v) : refuse(`the event's \`${key}\` is not a string`);
-  };
-  const kind = text('kind'), ns = text('ns'), action = text('action');
-  const scope = (key: 'principal' | 'resource'): EntityUid | undefined => {
+  });
+  const scope = (key: 'principal' | 'resource'): EntityUid | undefined => attempt(() => {
     const v = prop(o, key, 'the event');
     return v === undefined || v === null ? undefined : uidOf(v, `the event's ${key}`, tally);
-  };
-  return {
-    ts: typeof ts === 'number' ? ts : NaN,
-    kind, ns, action,
-    principal: scope('principal'),
-    resource: scope('resource'),
-    logged: prop(o, 'logged', 'the event'),
-    context: prop(o, 'context', 'the event'),
-    entities: prop(o, 'entities', 'the event'),
-    tally,
-  };
+  });
+  const given = field('ts');
+  const ts = typeof given === 'number' ? given : NaN;
+  const kind = text('kind'), ns = text('ns'), action = text('action');
+  const principal = scope('principal'), resource = scope('resource');
+  const logged = field('logged'), context = field('context'), entities = field('entities');
+  // `attempt` cleared `complete` if any of the three strings is missing.
+  if (!complete || kind === undefined || ns === undefined || action === undefined) return { complete: false, fault, ts, kind, principal, resource, logged, context };
+  return { complete: true, ts, kind, ns, action, principal, resource, logged, context, entities, tally };
+}
+
+/** The top level of a caller's event (`readTop`). Throws `EventRefused` if it is not plain data. */
+export function readEvent(ev: unknown): RawEvent {
+  const raw = readTop(ev);
+  if (!raw.complete) throw raw.fault;
+  return raw;
 }
 
 export interface Snapshot {
@@ -443,9 +512,10 @@ export function snapshot(raw: RawEvent, ts: number = raw.ts): Snapshot {
  * A detached copy of the value at `path` of the caller's `logged` or
  * `context` map, or undefined when there is none or it cannot be copied. Used
  * to attribute an event that was refused (too large, or malformed somewhere
- * else) to its partition key: it reads only the values on the path.
+ * else) to its partition key: it reads only the values on the path, and no
+ * value of more than `maxChars` characters, or as many parts.
  */
-export function valueAt(rawMap: unknown, path: readonly string[]): Value | undefined {
+export function valueAt(rawMap: unknown, path: readonly string[], maxChars: number): Value | undefined {
   try {
     let at: unknown = rawMap;
     for (let i = 0; i < path.length; i++) {
@@ -459,7 +529,7 @@ export function valueAt(rawMap: unknown, path: readonly string[]): Value | undef
       at = mapGet.call(at as Map<unknown, unknown>, path[i]);
       if (at === undefined) return undefined;
     }
-    return path.length ? valueOf(at, 0, { values: 0, chars: 0, bytes: 0 }, false) : undefined;
+    return path.length ? valueOf(at, 0, { values: MAX_EVENT_VALUES - maxChars, chars: MAX_EVENT_STRING_LENGTH - maxChars, bytes: 0 }, false) : undefined;
   } catch {
     return undefined;
   }
