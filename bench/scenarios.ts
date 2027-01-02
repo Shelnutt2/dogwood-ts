@@ -1,5 +1,5 @@
 /**
- * The scenario matrix. `full` is the matrix BRIEF.md asks for; `quick` is a
+ * The scenario matrix. `full` is the whole matrix; `quick` is a
  * cut-down pass over the same code paths that finishes in a couple of minutes.
  *
  * Every measured scenario comes twice: as the engine evaluates by default

@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import { policyText, traceText, type Case, type Outcome } from './case.ts';
 
 export const RECORDED = join(import.meta.dirname, '../fixtures/differential-reference.json');
-/** The reference commit the recording was made at (BRIEF.md pins it). */
+/** The reference commit the recording was made at (CONTRIBUTING.md pins it). */
 export const REFERENCE_COMMIT = '51a1647ba86f7d6235d7ec6a8dc417de015abbb6';
 
 export interface Recorded {

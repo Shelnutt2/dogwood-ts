@@ -24,7 +24,7 @@ import { KNOWN } from './validator-cases/known.ts';
 export const RECORDING = join(import.meta.dirname, 'fixtures/validator-reference.json');
 export const AUDIT = join(import.meta.dirname, '../docs/validator-audit.md');
 export const AUDIT_HEAD = join(import.meta.dirname, '../docs/validator-audit.head.md');
-/** The reference commit the recording was made at (BRIEF.md pins it). */
+/** The reference commit the recording was made at (CONTRIBUTING.md pins it). */
 export const REFERENCE_COMMIT = '51a1647ba86f7d6235d7ec6a8dc417de015abbb6';
 
 export const readRecording = (): Recording => JSON.parse(readFileSync(RECORDING, 'utf8')) as Recording;

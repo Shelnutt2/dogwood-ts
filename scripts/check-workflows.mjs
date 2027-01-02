@@ -13,7 +13,7 @@
 //
 // It complements zizmor and actionlint; it does not replace them. Those tools
 // find unsafe patterns in general. This one pins down the specific rules in
-// BRIEF.md ("CI security") so that a later edit cannot quietly drop one.
+// CONTRIBUTING.md ("CI security") so that a later edit cannot quietly drop one.
 //
 // How it is built: every rule that protects something is an allowlist. A
 // workflow is accepted only if each thing in it is on a list in this file:
@@ -415,7 +415,7 @@ const CODE_SUPPRESSIONS = [
  * merge back.
  *
  * Why these three are all of it: the `publish` job checks nothing out, uses
- * two actions pinned to commits, and otherwise runs scripts written in
+ * one action pinned to a commit, and otherwise runs scripts written in
  * release.yml itself (the `publish-job` rule below keeps it so), so no other
  * file of the repository can change what it executes. release-shape.json is
  * the reviewed copy of release.yml that the checker compares against, and
@@ -1235,7 +1235,7 @@ export function checkWorkflow(file, text, options = {}) {
       if (run) {
         if (run.type !== 'scalar' || run.value === null) { report(run.line, 'structure', '`run` must be a script'); continue; }
         const problem = dumpProblem(run.value);
-        if (problem) report(run.line, 'env-dump', `this script has ${problem}. No shell tracing and no environment dumps (BRIEF.md "Hygiene"); this check is a lint over common spellings, so it also fires on a comment that mentions one`);
+        if (problem) report(run.line, 'env-dump', `this script has ${problem}. No shell tracing and no environment dumps (CONTRIBUTING.md "CI security"); this check is a lint over common spellings, so it also fires on a comment that mentions one`);
         if (NPM_CONFIG.test(run.value)) report(run.line, 'npm-config', 'scripts do not write or redirect npm configuration (an .npmrc, `npm config`, `npm login`, `--userconfig`, or a registry other than https://registry.npmjs.org/). A lint over common spellings');
         if (name === OIDC_WORKFLOW && job.key === OIDC_JOB && !installs) {
           for (const problem of publishScriptProblems(run.value)) {

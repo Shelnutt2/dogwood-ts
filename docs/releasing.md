@@ -1,191 +1,56 @@
 # Releasing
 
-Only the repository owner can release. This document is the owner's
-checklist, in order, with what to type and what to click.
+The maintainer's checklist for publishing `@shelnutt2/dogwood-ts` to npm.
 
-**No version has been published yet.** The scripts behind each step have been
-run locally, including their failure cases, but a workflow cannot be run
-locally and the npm side needs the owner's account. "What has not been
-exercised" at the end lists exactly what the first release will test. Read the
-run's logs as it goes.
+- [How a release works](#how-a-release-works)
+- [Your npm session](#your-npm-session): keeping the second approval yours
+- [One-time npm setup](#one-time-npm-setup)
+- [Each release](#each-release)
+- [When a step fails](#when-a-step-fails)
+- [Verifying a published version](#verifying-a-published-version): for anyone
+  who installs the package
+- [How the workflow protects the publishing identity](#how-the-workflow-protects-the-publishing-identity),
+  including [updating the pinned Node](#the-pinned-toolchain)
 
-Commands below use two shell variables, so that nothing here depends on what
-the package is called:
-
-    PKG=$(node -p "require('./package.json').name")      # the npm package name
-    V=$(node -p "require('./package.json').version")     # the version being released
+No version has been published yet. "[Not yet exercised](#not-yet-exercised)"
+lists what the first release will be the first to test.
 
 ## How a release works
 
-1. You push an annotated tag `v<version>` on the tip of `main`.
-2. `.github/workflows/release.yml` starts. Two jobs with no special permission,
-   `build` and `rebuild`, each check out the tagged commit on their own runner
-   and refuse to go on unless `scripts/release-verify.mjs` accepts the tag (see
-   the next section). Each installs from the lockfile without lifecycle
-   scripts, builds and packs the tarball. They share no cache and no artifact,
-   and they use different Node and npm versions. `build` also runs the type
-   check, the tests and conformance. Each reports the tarball's SHA-256.
-3. The `publish` job waits in the `npm-publish` environment until you approve
-   it on GitHub. **Approval 1.**
-4. `publish` checks that both jobs reported the same SHA-256 and that the
-   tarball it downloaded has it. Then it checks again what may have changed
-   while it waited: this is the first attempt of the run, the tag is still the
-   tip of `main`, and the registry still has nothing the version does not
-   exceed. Then it runs `npm stage publish`. It does not check out the
-   repository, install anything or run any code from the repository or its
-   dependencies. npm accepts the job by OpenID Connect (trusted publishing)
-   and records provenance.
-5. The version is now **staged** on npm. Nobody can install it.
-6. You review the staged version on npmjs.com and approve it with your second
-   factor. **Approval 2.** Only then is it public.
+1. A maintainer pushes an annotated tag `v<version>` on the tip of `main`.
+2. `.github/workflows/release.yml` starts. Two jobs without special
+   permissions, `build` and `rebuild`, check the tag, then build and pack the
+   tarball on separate runners with different Node and npm versions. They share
+   no cache and no artifact. `build` also runs the type check, the tests and
+   conformance.
+3. `publish` waits in the `npm-publish` environment. **Approval 1**, on GitHub.
+4. `publish` requires that both jobs reported the same SHA-256, repeats the
+   checks that may have gone stale while it waited, and runs
+   `npm stage publish`. npm accepts the job by OpenID Connect (trusted
+   publishing) and records provenance.
+5. The version is **staged**: npm holds it and nobody can install it.
+6. A maintainer compares the staged version with the run and approves it on
+   npmjs.com with a second factor. **Approval 2.** Only then is it public.
 
 There is no npm token and no signing key, in the repository, in Actions
-secrets or anywhere else. Do not create one. There is also no way to publish
-directly: the workflow only stages, and the npm trusted publisher is allowed
-only to stage.
+secrets or anywhere else. Do not create one.
 
-Why two approvals. Approval 1 can be given with a GitHub credential, and the
-owner's GitHub token is present on any machine where the `gh` command line is
-signed in. Approval 2 needs the owner's npm second factor, which no GitHub
-credential holds. So a stolen GitHub token can at worst leave a staged version
-waiting, which you reject.
-
-That holds only while no npm session of yours exists where other programs can
-use it. A machine on which you have run `npm login` holds a session token
-until `npm logout`, and npm's two-factor prompt offers to stop asking for five
-minutes. An agent session or any other program on that machine could use
-either. "Your npm session" below is the rule that keeps approval 2 yours.
-
-## What the checks in the workflow do, and what they do not
-
-`scripts/release-verify.mjs tag` runs first in both build jobs and requires:
-
-- the toolchain is exactly the pinned Node and npm. The step before it, in
-  every job of the release, has already compared what was installed by
-  content: the SHA-256 of the `node` binary and a digest of every file of npm
-  ("The pinned toolchain" below);
-- the tag is annotated, is `v` + the version in `package.json`, and
-  `package-lock.json` agrees;
-- the tagged commit is the tip of `main` on GitHub at that moment. Not an
-  ancestor of it: the only commit that can be released is the one `main` is at.
-  Tag straight after the release pull request merges, before merging anything
-  else;
-- `CHANGELOG.md` has a section `## [<version>] - <date>`;
-- no `.npmrc` is tracked;
-- the public registry has nothing this version does not exceed. A release must
-  be greater than every release already published and than the `latest`
-  dist-tag. A prerelease (a version with a hyphen) must be greater than every
-  version already published and than `next`. So `latest` and `next` never move
-  backwards, a version is never published twice, and a maintenance release for
-  an older line is refused (that would need its own dist-tag and a change to
-  the script). The script reads the registry directly, not through `npm view`,
-  so no npm configuration can point the question elsewhere. Anything but a
-  clean answer fails the release; a 404 means the package does not exist yet.
-
-`publish` may start days after the build jobs, when you approve it, and
-GitHub lets a run be started again for 30 days with the artifact and the job
-outputs it had. So `publish` repeats three checks itself, just before it
-stages, with a script written in `release.yml` (it runs nothing from the
-repository):
-
-- this is the first attempt of the run (`GITHUB_RUN_ATTEMPT` is 1). A release
-  is never re-run: a second attempt would stage an old build against a `main`
-  and a registry that have moved on. To release again, tag again;
-- the tag is still an annotated tag on the commit this run was started for,
-  and that commit is still the tip of `main`. It asks GitHub directly
-  (`git ls-remote`, over HTTPS, with no credential);
-- the registry, asked directly, still has no such version and nothing greater
-  on its line, so `latest` and `next` do not move backwards.
-
-If the tag message has a line `tarball-sha256: <digest>`, each build job also
-fails unless its tarball has that digest. `release:preflight` (below) prints
-the tag command with that line, so your own machine becomes a third builder
-that must agree with the two runners.
-
-**These checks catch mistakes, not an attacker.** GitHub runs the copy of
-`release.yml` and of the scripts that is in the tagged commit. Someone who can
-push a `v*` tag on a commit of their own can remove every check above, the
-ones `publish` repeats included: they are in the same file. What the repeated
-checks add is against things going stale, not against that person: an
-approval given late, a run started again weeks later, a `main` that moved
-while the job waited. What stops an attacker is outside the workflow:
-
-| Control | Where | What it stops |
-|---|---|---|
-| Only a repository admin can create a `v*` tag; nobody can move or delete one | tag rulesets (`docs/repo-settings.md`) | anyone but the owner starting a release, or re-pointing a released tag |
-| The `publish` job runs only in the `npm-publish` environment: the owner must approve, only `v*` tags may deploy, admins cannot bypass | environment (`docs/repo-settings.md`) | a job getting the OIDC token without approval 1 |
-| npm accepts the identity only from `release.yml`, in this repository, in the `npm-publish` environment, and only to stage | the npm trusted publisher (step A4) | any other workflow, repository or environment staging; anything from GitHub publishing directly |
-| A staged version becomes public only when the owner approves it on npm with a second factor | npm staged publishing (step B6) | a release by someone who holds only GitHub credentials |
-| A pull request by another author (Dependabot; an agent identity once there is one) that touches `release.yml`, `release-shape.json` or CODEOWNERS needs the owner's approving review | CODEOWNERS and the ruleset on `main` (`docs/repo-settings.md`, "The release path is owned") | a change to the job that holds the token reaching `main` from another identity without the owner's approval. **It does not hold back a pull request authored by the owner's account**, which today is every pull request an agent session opens (measured on pull request #18) |
-| Any edit to `release.yml` fails CI until `scripts/release-shape.json` changes in the same pull request | `scripts/check-workflows.mjs` | a quiet edit to that job. It is a review aid: a pull request can change both files |
-
-The last two rows do not stop whoever holds the owner's GitHub credential
-from changing `release.yml` on `main`: nothing on GitHub does today. What
-stands in for a control is you: steps B2 and B5 have you look, in a browser,
-at the history of the three files that decide what `publish` runs, and
-confirm that their newest commits are ones you reviewed.
-
-What is left: someone with the owner's GitHub token can push a tag on an
-altered commit, approve the environment and stage a tarball of their choosing
-under the package's name. It stays staged. Step B6 is where you catch it, so
-do not skip the comparisons there. `docs/repo-settings.md` ("A separate
-identity for agent sessions") is how to take that token away from agent
-sessions. It is required before the first release (step A5).
-
-## What npm requires
-
-From npm's documentation, read on 2027-01-01:
-
-- <https://docs.npmjs.com/staged-publishing>
-- <https://docs.npmjs.com/trusted-publishers>
-- <https://docs.npmjs.com/cli/v11/commands/npm-trust>
-- <https://docs.npmjs.com/cli/v11/commands/npm-stage>
-
-| Requirement | Source | How this repository meets it |
-|---|---|---|
-| Staged publishing needs npm 11.15.0 or later and Node 22.14.0 or later | staged-publishing | The `publish` job pins Node 24.24.0, whose bundled npm is 11.21.3, and fails if either differs. |
-| A GitHub-hosted runner, and `id-token: write` on the job | trusted-publishers | `runs-on: ubuntu-24.04`; only the `publish` job has `id-token: write`. Both are enforced by `scripts/check-workflows.mjs`. |
-| `repository.url` in `package.json` must match the GitHub repository | trusted-publishers | `git+https://github.com/Shelnutt2/dogwood-ts.git`; `npm run pack:check` fails if it changes. |
-| The trusted publisher names the organization or user, the repository, the workflow filename and, optionally, an environment. npm does not verify them when you save | trusted-publishers | `Shelnutt2`, `dogwood-ts`, `release.yml`, `npm-publish` (step A4, with what a typo looks like). |
-| "Allowed actions": `npm stage publish` is always allowed; direct `npm publish` and `npm dist-tag` are separate options. A configuration created after 2026-09-03 allows only `npm stage publish` unless you add the others | trusted-publishers | Stage only. Leave the other two off. |
-| A new trusted publisher must be used for a first successful publish within 2 days, or it expires | trusted-publishers | Create it no more than 2 days before the first tag (step A4). |
-| The package must exist before a trusted publisher can be configured | npm-trust | The bootstrap (step A2). |
-| Staging a package that does not exist creates it, public, with a placeholder version `0.0.0-stage` | staged-publishing | This is how step A2 reserves the name without publishing code. |
-| `npm stage publish` needs no second factor; approving does, on the website or with `npm stage approve` | staged-publishing | The job stages; you approve. |
-| A trusted publisher's token can stage (or publish, if allowed). It cannot list, view, approve, reject or download staged versions | npm-stage | The workflow cannot approve its own work. |
-| The dist-tag of a staged version cannot be changed, and a prerelease must be staged with an explicit tag | npm-stage | The job passes `--tag latest`, or `--tag next` when the version has a hyphen. |
-| "Require two-factor authentication and disallow tokens" does not affect trusted publishing | trusted-publishers | Step A3 turns it on. |
-| Provenance is generated automatically for trusted publishing of a public package from a public repository | trusted-publishers | The job also passes `--provenance`, and `publishConfig.provenance` is `true`. |
-
-Two things the documentation does not settle. The trusted-publishers page
-says a package can have up to 10 trusted publishers, and the `npm trust` page
-says the registry supports one configuration per package: keep exactly one.
-And neither page says whether staging a version counts as the "first
-successful publish" that stops a new configuration expiring, or whether it has
-to be approved as well: do steps A4 and B1 to B6 within the same two days.
-
-`npm stage publish` needs no `.npmrc` and no `registry-url`: npm detects
-GitHub Actions, asks for an identity token for `npm:registry.npmjs.org` and
-exchanges it with the registry. The workflow writes no `.npmrc` and sets no
-`NODE_AUTH_TOKEN`.
+Approval 1 can be given with a GitHub credential alone. Approval 2 needs the
+maintainer's npm second factor, which no GitHub credential holds, so a stolen
+GitHub token can at worst leave a staged version waiting to be rejected.
 
 ## Your npm session
 
-Approval 2 is worth what your npm second factor is worth, and a logged-in
-npm command line is a way around it: `npm login` leaves a session token in a
-file, and that token can do what you can do until `npm logout`. **Agent
-sessions run on your development machine as you. Your npm session must never
-exist there.** Three rules:
+`npm login` leaves a session token in a file, and until `npm logout` anything
+that can read that file can act as you. Approval 2 is worth no more than that
+file's protection.
 
-1. **Prefer the website.** Locking the package (A3), the trusted publisher
-   (A4), reading it back (B2) and approving a staged version (B6) can all be
-   done on <https://www.npmjs.com/> in a browser, with your second factor,
-   and leave nothing on any disk. Only the bootstrap (A2) and the optional
-   download in B6 need the command line.
-2. **When the command line is needed, use it somewhere agent sessions are
-   not**: another computer, or a virtual machine or cloud shell that nothing
-   on your development machine can reach. In that place, give npm a home of
-   its own, so that it reads no configuration of yours and leaves none:
+1. **Prefer the website.** Everything except reserving the package (A2) and the
+   optional download in B6 can be done on <https://www.npmjs.com/>, which
+   leaves nothing on disk.
+2. **Where the command line is needed, use a separate machine**: another
+   computer, a virtual machine or a cloud shell, never one where automation or
+   coding agents run as your user. Give npm a home of its own there:
 
        export HOME="$(mktemp -d)"
        export NPM_CONFIG_USERCONFIG="$HOME/npmrc"      # the session token goes here and nowhere else
@@ -194,128 +59,73 @@ exist there.** Three rules:
        npm --version                                   # 11.15.0 or later
        npm config get userconfig                       # must print the path above
 
-       npm login                                       # prints a URL; open it and complete 2FA
-       # ... the commands of the step ...
-       npm logout
+   and end every session with:
 
+       npm logout
        grep -c _authToken "$NPM_CONFIG_USERCONFIG"     # must print 0, or "No such file or directory"
        cd / && rm -rf "$HOME"
 
-   Then, in the browser: avatar → **Access Tokens**. Nothing created by that
-   login may still be listed. Delete what is.
+   Then open avatar → **Access Tokens** in the browser. Nothing that login
+   created may still be listed; delete what is.
+3. **Decline npm's offer to skip two-factor prompts for five minutes.** For
+   that time the session alone could approve a staged version.
 
-   A throwaway container on the development machine is the weakest form of
-   this and is for when there is no other machine. It keeps the token out of
-   your `~/.npmrc` and in memory only, but a program running as you on that
-   machine can still enter a container you started. Stop agent sessions
-   first, and do not leave the container open:
+## One-time npm setup
 
-       docker run --rm -it --user node --tmpfs /home/node:exec,uid=1000,gid=1000,mode=0700 \
-         --env HOME=/home/node --env NPM_CONFIG_USERCONFIG=/home/node/npmrc --env NPM_CONFIG_CACHE=/home/node/npm-cache \
-         --workdir /home/node node:24 bash
-       # inside: npm --version (11.15.0 or later), then the commands above from "npm login" on
+### A1. The npm account
 
-   (Run here up to `npm config get userconfig`, with Docker and the `node:24`
-   image, which had npm 11.21.3: the home is a memory file system that only
-   the container's user can read, and it is gone when the container exits.
-   No login was made.)
-3. **When npm's two-factor prompt offers to skip further prompts for five
-   minutes, decline.** For those minutes the session alone can approve a
-   staged version, and so can anything that holds it.
-
-What was checked here: with `HOME`, `NPM_CONFIG_USERCONFIG` and
-`NPM_CONFIG_CACHE` set as above, npm 11.21.3 reports that path as its user
-configuration and creates its cache inside it. Not checked, because it needs
-your account: what `npm login` writes, and that `npm logout` removes it.
-
-## Checklist A: once
-
-### A1. Your npm account (once, now)
-
-1. Sign in at <https://www.npmjs.com/>.
+1. Sign in at <https://www.npmjs.com/> with the account that controls the
+   scope `@shelnutt2`. No other account can create a package in it.
 2. Avatar → **Account** → **Two-Factor Authentication**: turn it on with a
-   security key or passkey. Every step below, and every release, depends on
-   this factor.
-3. Avatar → **Access Tokens**: there should be no token that can publish.
-   Delete any you do not need.
+   security key or passkey.
+3. Avatar → **Access Tokens**: delete every token that can publish.
 
-### A2. Reserve the name and create the package (once, now)
+### A2. Reserve the package
 
-**Do this now, not on release day.** Until the package exists, anyone can
-register its name, and the README already tells people to install it: whoever
-took the name would have their code behind that command. The name was free on
-2027-01-01 (the registry answered 404). Nothing about this step expires.
+npm configures a trusted publisher only for a package that exists. Staging a
+throwaway version creates the package with npm's public placeholder version
+`0.0.0-stage`; rejecting it then publishes nothing of yours. A scoped package
+can be restricted to its owner, and this one is public, so pass
+`--access public` the first time.
 
-The least-privilege way is a staged bootstrap: stage a throwaway version from
-a throwaway directory, then reject it. Staging creates the package with npm's
-placeholder version `0.0.0-stage`, no code of yours is published, and no
-token outlives the step.
+On a separate machine, set up as "[Your npm session](#your-npm-session)" says:
 
-This is the one step that needs the npm command line. **Do it on another
-machine, not on the one where agent sessions run**, set up as "Your npm
-session" says (its first block of commands, up to `npm config get
-userconfig`). It needs no checkout of the repository, only the package name:
-
-    PKG=<the "name" in package.json>                    # type it; this machine has no checkout
-    npm view "$PKG"                                      # must fail with E404: the name is still free
+    PKG=@shelnutt2/dogwood-ts
+    npm view "$PKG"                                      # must fail with E404: the package does not exist yet
 
     mkdir "$HOME/bootstrap" && cd "$HOME/bootstrap"
     node -e 'require("fs").writeFileSync("package.json", JSON.stringify({ name: process.argv[1], version: "0.0.0-bootstrap.0", description: "Placeholder. Releases are staged from GitHub Actions.", license: "Apache-2.0", repository: { type: "git", url: "git+https://github.com/Shelnutt2/dogwood-ts.git" } }, null, 2))' "$PKG"
     printf '%s\n' 'Placeholder. See https://github.com/Shelnutt2/dogwood-ts' > README.md
 
-    npm login                                            # prints a URL; open it and complete 2FA. Decline "do not ask again for 5 minutes"
+    npm login                                            # prints a URL; open it and complete 2FA
     npm stage publish --access public --tag bootstrap
     npm stage list "$PKG"                                # note the stage id
-    npm stage reject <stage-id>                          # asks for 2FA. Decline the 5 minutes again
+    npm stage reject <stage-id>                          # asks for 2FA
     npm view "$PKG" versions dist-tags                   # expect only 0.0.0-stage
-    npm logout
 
-    grep -c _authToken "$NPM_CONFIG_USERCONFIG"          # must print 0, or "No such file or directory"
-    cd / && rm -rf "$HOME"
+Then end the session as described above. Use the throwaway version number, not
+the one you will release: npm does not say whether rejecting a version frees
+its number.
 
-Then, in the browser: avatar → **Access Tokens**. Nothing from this login may
-still be listed.
+If the package is gone after the rejection, or A4 is refused, repeat the
+commands with `npm stage approve <stage-id>` in place of `reject`. That
+publishes the empty `0.0.0-bootstrap.0` under the dist-tag `bootstrap`. The
+release checks accept either outcome.
 
-If `npm view "$PKG"` does not fail with E404 at the start, stop: someone has
-the name. Choose another (see "Renaming the package") before anything else.
+### A3. Disallow tokens
 
-Use the throwaway version number above, not the version you will release: a
-staged version shares the version index with published ones, and npm does not
-say whether rejecting frees the number.
+Do this straight after A2. The package → **Settings** → **Publishing access** →
+**Require two-factor authentication and disallow tokens** → **Update Package
+Settings**. No token can publish the package from then on. Trusted publishing
+is not affected.
 
-What was verified and what was not. From npm's documentation: staging a
-package that does not exist creates it with the placeholder, rejecting removes
-the staged version without publishing it, and a trusted publisher needs the
-package to exist. Locally, with npm 11.21.3: `npm stage publish`, `list` and
-`reject` exist, and `npm stage publish --dry-run` accepts these flags. **Not
-executed, because it needs your account:** the staging itself; that the
-package and its placeholder are still there after the rejection; that npm then
-lets you add a trusted publisher to a package that has only the placeholder;
-and which dist-tag the placeholder gets. If the package is gone after the
-rejection, or step A4 is refused, repeat the commands and run
-`npm stage approve <stage-id>` in place of `reject`: that publishes the empty
-`0.0.0-bootstrap.0` under the dist-tag `bootstrap`. The release checks accept
-either outcome: every real version is greater than both placeholders.
-
-### A3. Lock the package (once, straight after A2)
-
-1. <https://www.npmjs.com/> → your packages → the package → **Settings** →
-   **Publishing access**.
-2. Select **Require two-factor authentication and disallow tokens**.
-3. Click **Update Package Settings** and complete the 2FA prompt.
-
-From then on no token can publish the package, whoever creates one. Only the
-trusted publisher can stage, and only a maintainer with a second factor can
-approve. npm's documentation says this setting does not affect trusted
-publishing, so it does not have to wait for the first release.
-
-### A4. Add the trusted publisher (once, at most 2 days before the first tag)
+### A4. Add the trusted publisher
 
 A new configuration expires if it is not used within 2 days, so do this when
-the release pull request is ready.
+the release pull request is ready. npm does not say whether staging alone
+counts as use: complete A4 and B1 to B6 within the same two days.
 
-On the website: the package → **Settings** → **Trusted Publisher** → under
-**Select your publisher** choose **GitHub Actions**, then fill in:
+The package → **Settings** → **Trusted Publisher** → **GitHub Actions**:
 
 | Field | Value (case-sensitive) |
 |---|---|
@@ -325,270 +135,161 @@ On the website: the package → **Settings** → **Trusted Publisher** → under
 | Environment name | `npm-publish` |
 | Allowed actions | `npm stage publish` only. Leave `npm publish` and `npm dist-tag` off |
 
-Save and complete the 2FA prompt (decline "do not ask again for 5 minutes").
-Then read it back on the same page: reload it and look at the entry.
+Save, reload the page and read the entry back. **npm does not check these
+fields against GitHub**, and two mistakes never show up as an error:
 
-The website is the way to do this. The command line can do the same, and only
-from the separate place "Your npm session" describes, never from the machine
-where agent sessions run:
+| Mistake | What you will see |
+|---|---|
+| A typo or wrong case in any field, a path instead of the file name, or an expired entry | `publish` fails with `ENEEDAUTH` or a 404. Nothing is staged |
+| **The environment name left empty** | Nothing. npm then accepts a job outside the environment, so approval 1 no longer counts |
+| **`npm publish` also allowed** | Nothing. A job could then publish without approval 2 |
+| A second entry | Nothing. Whatever it names can stage too. Keep exactly one |
+
+The same from the command line, only on a separate machine, with `PKG` set as
+in A2:
 
     npm trust github "$PKG" --repo Shelnutt2/dogwood-ts --file release.yml --env npm-publish --allow-stage-publish
     npm trust list "$PKG"
+    npm trust revoke "$PKG" --id <id>                    # to delete an entry
 
-It must show exactly one entry, with the repository, `release.yml`, the
-environment `npm-publish`, and staging as the only allowed action. **npm does
-not check any of these fields against GitHub when you save.** A wrong value
-shows up only when a release fails, or, worse, does not show up at all:
+## Each release
 
-| Mistake | What you will see | Why it matters |
-|---|---|---|
-| A typo or wrong case in the user, repository or workflow filename; or a path instead of the file name | The `publish` job fails at `npm stage publish` with `ENEEDAUTH` (or a 404 from the registry). Nothing is staged | Fix the entry, then release again under the next version: a release run is never re-run ("When something goes wrong") |
-| A wrong environment name | The same failure | The same fix |
-| **The environment name left empty** | Nothing. The release works | npm would then accept a job of `release.yml` outside the environment, so approval 1 is no longer part of what npm trusts. Only reading the entry back shows it |
-| **`npm publish` also allowed** | Nothing. The release works | A job could then publish directly, without approval 2. Only reading the entry back shows it |
-| The configuration expired (2 days unused) | `ENEEDAUTH`, as for a typo | Delete it (`npm trust revoke "$PKG" --id <id>`, or on the website) and create it again |
-| A second configuration exists | Nothing | Whatever it names can stage too. There must be exactly one |
+### B1. Merge the release pull request
 
-The labels of the buttons on the npm website are not all in npm's
-documentation and may differ from the wording here; the field names are npm's.
+It sets the version, moves the changelog entries, and updates the conformance
+and benchmark numbers in the documentation if they changed:
 
-### A5. Give agent sessions their own GitHub identity (once, before the first release)
+- `npm version <x.y.z> --no-git-tag-version --ignore-scripts` changes
+  `package.json` and `package-lock.json`;
+- the **Unreleased** entries of `CHANGELOG.md` move under
+  `## [<x.y.z>] - <YYYY-MM-DD>`, and the links at the bottom are updated. The
+  release fails without this heading.
 
-Required, not optional. While agent sessions act on GitHub as you, nothing
-GitHub enforces stops one from changing `release.yml` on `main`, pushing a
-`v*` tag or approving the environment: the code-owner rule does not apply to
-pull requests authored by your account. `docs/repo-settings.md`, "A separate
-identity for agent sessions", is the checklist (a machine account, or a
-GitHub App) and what to test when it is done. It is done when this passes in
-the environment agent sessions start from:
+**Merge nothing else until the version is staged** (the end of B5): only the
+tip of `main` can be released.
 
-    npm run check:agent-credential
+Make the first release a release candidate (`0.1.0-rc.1`). A failed run cannot
+be started again and a tag cannot be reused, so a mistake then costs a
+prerelease number.
 
-It fails today. Step B2 runs it again and stops the release if it fails.
+### B2. Check before tagging
 
-## Checklist B: each release
+1. **The release path, in a browser.** Open the history of the three files that
+   decide what `publish` runs, and confirm that the newest commit of each is
+   one a maintainer reviewed:
 
-### B1. The release pull request
+   - <https://github.com/Shelnutt2/dogwood-ts/commits/main/.github/workflows/release.yml>
+   - <https://github.com/Shelnutt2/dogwood-ts/commits/main/.github/CODEOWNERS>
+   - <https://github.com/Shelnutt2/dogwood-ts/commits/main/scripts/release-shape.json>
 
-A pull request that:
+   [repo-settings.md](repo-settings.md#the-release-path-is-owned) has the
+   baseline to compare with. `npm run check:release-path` prints the same
+   histories, but it is repository code reading a local clone: trust the pages.
+2. **Automation's credential.** Where automated sessions run:
 
-- sets the version in `package.json` and `package-lock.json`:
-  `npm version <x.y.z> --no-git-tag-version --ignore-scripts`;
-- moves the **Unreleased** entries of `CHANGELOG.md` under
-  `## [<x.y.z>] - <YYYY-MM-DD>` and updates the links at the bottom. The
-  release fails without this heading;
-- updates the conformance and benchmark numbers in `README.md` and
-  `STATUS.md` if they changed.
+       npm run check:agent-credential
 
-Merge it when CI is green. **Merge nothing else until the version is staged**
-(the end of B5): the build jobs and then `publish` each release only the tip
-of `main`, and `publish` looks again at the moment it stages.
+   If it fails, stop. Automation then holds an administrator's credential, and
+   could tag and give approval 1 itself.
+3. **The commit and the settings.** On your machine:
 
-Make the first release a release candidate (`0.1.0-rc.1`, which goes to the
-dist-tag `next`). It is the first time the workflow, the environment, the
-trusted publisher and the npm website meet, a failed run cannot be started
-again, and a tag cannot be reused: a mistake then costs a prerelease number
-and not `0.1.0`.
+       git switch main && git pull --ff-only
+       npm ci --ignore-scripts
+       npm run typecheck && npm test && npm run build
+       DOGWOOD_REPO=../dogwood npm run conformance          # must report 0 wrong verdicts
+       npm run lint:workflows
+       npm run check:settings                               # the live GitHub settings match docs/repo-settings.md
+       npm run pack:check -- --out /tmp/release-tarball
+       npm run release:preflight -- /tmp/release-tarball    # prints the tag commands
 
-### B2. Check the agent credential, the release path, the merge commit and the settings
-
-**First, in the environment agent sessions start from:**
-
-    npm run check:agent-credential
-
-If it fails, stop: there is no release while agent sessions hold your GitHub
-credential (step A5). Do not work around it by running it somewhere else.
-
-**Second, in a browser:** open the commit history on
-`main` of each of the three files that decide what the `publish` job runs,
-and confirm that the newest commit of each is one you reviewed yourself:
-
-- <https://github.com/Shelnutt2/dogwood-ts/commits/main/.github/workflows/release.yml>
-- <https://github.com/Shelnutt2/dogwood-ts/commits/main/.github/CODEOWNERS>
-- <https://github.com/Shelnutt2/dogwood-ts/commits/main/scripts/release-shape.json>
-
-`docs/repo-settings.md` ("What protects the release path today") lists the
-commits you have been shown so far. A commit on one of these pages that you
-do not remember reviewing stops the release: open it, read its diff, and
-find out how it was merged. This check is yours because nothing on GitHub
-makes it for you, and it is in the browser because a page on github.com is
-GitHub's own record: no pull request can change what it shows, and it is
-not read through a clone on your machine.
-
-On your machine, `npm run check:release-path` prints the same three
-histories from `origin/main`, with the SHA-256 of each file. It is a
-convenience for comparing with the pages: it is repository code, which a
-pull request can change. The browser is the check to trust.
-
-**Then, on your machine:**
-
-    git switch main && git pull --ff-only
-    npm ci --ignore-scripts
-    npm run typecheck && npm test && npm run build
-    DOGWOOD_REPO=../dogwood npm run conformance          # must report 0 wrong verdicts
-    npm run lint:workflows
-    npm run check:settings                               # the GitHub settings still match docs/repo-settings.md
-    npm run pack:check -- --out /tmp/release-tarball
-    npm run release:preflight -- /tmp/release-tarball
-
-`check:settings` only reads. It needs an admin's credential, which agent
-sessions must no longer have: stop agent sessions, sign `gh` in as yourself
-for this (`gh auth login`), and sign out again when B2 is done
-(`gh auth logout`). If it reports a difference, stop and find out why before
-going on. It also catches the one
-GitHub mistake that would otherwise be silent: if the `npm-publish`
-environment did not exist, GitHub would create an unprotected one when the
-job runs, and the job would not wait for you.
-
-`release:preflight` runs the same checks the build jobs will run, against
-GitHub and the registry as they are now, and prints the tag command. If the
-Node it runs on is one of the pinned versions, it also compares that Node and
-its npm with the pinned content digests, and says so; otherwise it says that
-it did not.
-
-Then check the npm side, in the browser: the package → **Settings** →
-**Trusted Publisher** shows the one entry from step A4, with the repository,
-`release.yml`, the environment `npm-publish` and staging as the only allowed
-action; on the first release, that it is less than 2 days old. Do not run
-`npm login` on this machine to read it.
+   `check:settings` needs `gh` signed in as an administrator. Sign in for it
+   (`gh auth login`) and out again afterwards (`gh auth logout`), with no
+   automated session running. If it reports a difference, stop. In
+   particular, GitHub creates a missing `npm-publish` environment without any
+   protection, and `publish` would then not wait for approval 1.
+4. **The npm side, in the browser.** The trusted publisher still reads as in
+   A4.
 
 ### B3. Tag and push
 
-Run the two commands `release:preflight` printed. They look like this:
+Run the two commands that `release:preflight` printed:
 
-    git tag -a v<x.y.z> -m "<package> <x.y.z>" -m "tarball-sha256: <the digest of the tarball you just packed>"
+    git tag -a v<x.y.z> -m "<package> <x.y.z>" -m "tarball-sha256: <digest of the tarball you packed>"
     git push origin v<x.y.z>
 
-The tag must be annotated (`-a`). A version with a hyphen, such as
-`0.2.0-rc.1`, goes to the npm dist-tag `next`; any other version to `latest`.
-
-A tag cannot be moved, deleted or reused. If the release fails for a reason
-that needs a new commit, the version number is spent: fix it by pull request
-and release the next patch version. That is why B2 comes first.
+With the `tarball-sha256` line, each build job fails unless its tarball has
+that digest, so your machine is a third builder that must agree. A version
+with a hyphen goes to the dist-tag `next`, any other to `latest`.
 
 ### B4. Watch the `Release` run
 
-Under **Actions**. `build` and `rebuild` each end with a summary table:
-SHA-256, SHA-1 ("shasum") and SHA-512 ("integrity") of the tarball. The two
-SHA-256 values must be equal, and equal to the one in your tag message; the
-jobs enforce both, and the summary says so. Keep the page open: you need the
-digests in B6.
+`build` and `rebuild` each end with a summary of the tarball's SHA-256, SHA-1
+("shasum") and SHA-512 ("integrity"). Keep the page open for B6.
 
 ### B5. Approval 1: the GitHub environment
 
-In the run, **Review deployments** → tick `npm-publish` → **Approve and
-deploy**. Before approving, check:
+Before approving, check that:
 
-- **first, the release path, in the browser, again**: the three history
-  pages of B2. The newest commit of `release.yml`, of `CODEOWNERS` and of
-  `release-shape.json` is still the one you confirmed there. This is the
-  last look before a job can obtain the npm identity;
-- the workflow is **Release** and its file is
-  `.github/workflows/release.yml` (the run's summary page names the workflow
-  file). npm accepts an identity only from that file; a deployment that any
-  other workflow asks for is not a release, and you reject it;
-- the run is for the tag you pushed, and its commit is the merge commit from
-  B2 (both are in the run's header);
-- it is the first attempt (the run's page says when it is a later one;
-  `publish` would refuse it anyway);
-- `build` and `rebuild` are green, and you pushed this tag yourself. If you
-  did not start this run, reject it and go to "When something goes wrong".
+- the newest commit on each of the three history pages of B2 is unchanged;
+- the workflow is **Release**, its file is `.github/workflows/release.yml`, and
+  this is the first attempt of the run;
+- the run is for the tag you pushed, at the commit you checked in B2;
+- `build` and `rebuild` are green.
 
-`publish` then takes a minute. Its summary says "Staged on npm, not
-published".
+Then **Review deployments** → `npm-publish` → **Approve and deploy**. Reject
+anything else, and a run you did not start. `publish` ends with the summary
+"Staged on npm, not published".
 
-### B6. Approval 2: review and approve the staged version on npm
+### B6. Approval 2: the staged version on npm
 
-On <https://www.npmjs.com/>: the package → **Staged Packages**. npm shows the
-package name, the version, the dist-tag, who staged it, and the SHASUM.
-Compare each with what you expect:
+On npmjs.com: the package → **Staged Packages**. Compare:
 
 | What npm shows | Must be |
 |---|---|
-| Package and version | the package, and `<x.y.z>` from the tag |
+| Package and version | `@shelnutt2/dogwood-ts`, and `<x.y.z>` from the tag |
 | Dist-tag | `latest`, or `next` for a version with a hyphen. It cannot be changed later: if it is wrong, reject |
-| Staged by | the trusted publisher (GitHub Actions, this repository), not a person |
-| SHASUM | the **SHA-1 ("shasum")** row in the summaries of `build` and `rebuild` |
-| Provenance, if the staged view shows it | this repository, `.github/workflows/release.yml`, the ref `refs/tags/v<x.y.z>`, and the commit you tagged. npm's documentation does not say whether it is shown before approval; B7 checks it either way |
+| Staged by | The trusted publisher (GitHub Actions, this repository), not a person |
+| SHASUM | The SHA-1 ("shasum") in the summaries of `build` and `rebuild` |
+| Provenance, if shown | This repository, `release.yml`, `refs/tags/v<x.y.z>`, and the commit you tagged |
 
-The stronger check of the bytes, which also does not rely on SHA-1: download
-what npm actually holds and hash it yourself. It needs the npm command line,
-so it is done in the separate place "Your npm session" describes, never on
-the machine where agent sessions run:
+For a check of the bytes that does not rely on SHA-1, on a separate machine:
 
-    npm login                                            # decline "do not ask again for 5 minutes"
-    npm stage list "$PKG"                                # the stage id
+    npm login
+    npm stage list @shelnutt2/dogwood-ts                 # the stage id
     npm stage download <stage-id>
-    sha256sum ./*.tgz                                    # must equal the SHA-256 both jobs reported and the one in your tag
-    npm logout
-    grep -c _authToken "$NPM_CONFIG_USERCONFIG"          # must print 0, or "No such file or directory"
+    sha256sum ./*.tgz                                    # must equal the SHA-256 both jobs reported
 
-Only if everything matches: on the website, click **Approve** and complete the
-2FA prompt. **Approve on the website, not with `npm stage approve`**: the
-website asks your second factor for this one approval in a browser, and the
-command line needs a session that could approve anything. When the prompt
-offers not to ask again for five minutes, decline. The version is now public.
-
-If anything does not match, or a staged version appears that you did not
-expect: **Reject**, then "When something goes wrong".
+If everything matches, click **Approve** and complete the 2FA prompt. Approve
+on the website, not with `npm stage approve`: the command line needs a session
+that could approve anything. If anything does not match, **Reject**.
 
 ### B7. Verify what was published
 
-    npm run verify:published -- "$V"
+    npm run verify:published -- <x.y.z>
     mkdir /tmp/verify && cd /tmp/verify && npm init -y > /dev/null
-    npm install --ignore-scripts "$PKG@$V" && npm audit signatures
+    npm install --ignore-scripts "@shelnutt2/dogwood-ts@<x.y.z>" && npm audit signatures
 
-`verify:published` downloads the tarball from the registry and requires that
-its digests are the registry's, and that the provenance statement is about
-those bytes and names this repository, `release.yml`, the tag and the tagged
-commit. Its SHA-256 must be the one from B4. `npm audit signatures` must
-report a verified attestation: it checks the signature on that statement,
-which `verify:published` does not.
+The SHA-256 must be the one from B4, and `npm audit signatures` must report a
+verified attestation. The workflow creates no GitHub Release; create one from
+the tag by hand if you want release notes there.
 
-The workflow does not create a GitHub Release. Create one from the tag by
-hand if you want release notes on GitHub.
+## When a step fails
 
-## When something goes wrong
+**A release run is never re-run.** `publish` refuses every attempt but the
+first, and a tag cannot be moved, deleted or reused. Fix the cause, by pull
+request if it is in the repository, and release the next version under a new
+tag. A version number that was never staged is skipped.
 
-- **A run is never started again.** `publish` refuses every attempt but the
-  first, so **Re-run jobs** and **Re-run failed jobs** cannot complete a
-  release, whatever failed. A tag cannot be moved or reused either. To
-  release again: fix what failed, by pull request if it is in the repository,
-  and release the next version under a new tag (after `0.1.0-rc.1`,
-  `0.1.0-rc.2`; after `0.1.1`, `0.1.2`). A version number that was never
-  staged is simply skipped.
-- **A build job fails.** Nothing was staged. Whether the cause was in the
-  commit or outside it (the registry or GitHub unreachable), the way on is
-  the next version.
-- **"is not the tip of main"**, from a build job or from `publish` ("main is
-  now at ..."). Something merged between the release pull request and that
-  moment. Release the next version, and merge nothing until it is staged.
-- **`publish` says a version "is already published" or "is not greater
-  than".** The registry changed while the job waited, or this version was
-  staged before. Look at the package on npmjs.com before doing anything else:
-  if you did not put that version there, treat it as the unexpected staged
-  version below.
-- **`publish` fails with `ENEEDAUTH` or a 404.** npm did not accept the
-  identity. Nothing was staged. Check the trusted publisher against the table
-  in A4, fix it, and release the next version.
-- **A job fails at an "Install … Node" step.** Either nodejs.org could not be
-  reached (the log shows curl's error: wait, and release again under a new
-  version), or the archive it served does not have the committed SHA-256. In
-  the second case do not work around it. Nothing in the archive was unpacked
-  or run. Compare with the signed checksums as "The pinned toolchain"
-  describes, and find out what happened before anything else.
-- **`publish` fails on a digest check.** Do not re-run. Either the two builds
-  disagreed or the tarball that reached `publish` is not the one `build` made.
-  Treat it as an incident: keep the run, and find out why before tagging
-  again.
-- **A staged version you did not expect, or one that does not match.** Reject
-  it on npm. Then assume your GitHub credentials are compromised: delete the
-  trusted publisher (nothing can stage without it), revoke your GitHub tokens
-  and sessions, and read the run that staged it.
-- **A bad version was approved.** A version number can never be reused.
-  Deprecate it on the package's page on npmjs.com (or
-  `npm deprecate "$PKG@$V" "<reason>"`) and release a fixed version. For a
-  vulnerability, follow SECURITY.md and publish an advisory.
+| What happened | What to do |
+|---|---|
+| A build job fails | Nothing was staged. Release the next version |
+| "is not the tip of main", or "main is now at ..." | Something merged after the release pull request. Release the next version, and merge nothing until it is staged |
+| An "Install ... Node" step fails | If curl could not reach nodejs.org, wait and release the next version. If the SHA-256 differs, nothing in the archive was unpacked or run: compare it with the [signed checksums](#the-pinned-toolchain) and find out why before anything else |
+| `publish` says the version "is already published" or "is not greater than" another | The registry changed. If you did not publish what is there, treat it as an unexpected staged version |
+| `publish` fails with `ENEEDAUTH` or a 404 | npm refused the identity and nothing was staged. Check the trusted publisher against A4, then release the next version |
+| `publish` fails on a digest check | The two builds disagree, or the tarball is not the one `build` made. Treat it as an incident: keep the run, and find out why before tagging again |
+| A staged version is unexpected or does not match | Reject it. Assume the GitHub credentials are compromised: delete the trusted publisher, revoke GitHub tokens and sessions, and read the run that staged it |
+| A bad version was approved | Deprecate it on npmjs.com or with `npm deprecate "@shelnutt2/dogwood-ts@<x.y.z>" "<reason>"`, and release a fixed version. For a vulnerability, publish an advisory |
 
 ## Verifying a published version
 
@@ -599,175 +300,113 @@ For anyone who installs the package. You need git, and Node 22 or later.
     node scripts/verify-published.mjs <x.y.z>
     node scripts/repro-check.mjs --expect <the sha256 the previous command printed>
 
-1. `verify-published.mjs` checks that the registry serves the bytes it lists
-   and that the provenance statement it holds for them names this repository,
-   `.github/workflows/release.yml`, the ref `refs/tags/v<x.y.z>` and the
-   commit your checkout has for that tag.
-2. `repro-check.mjs` builds the tarball from that commit twice, in two fresh
-   clones, and requires both to have exactly the published SHA-256. The
-   tarball is reproducible: the same commit gave the same bytes on Node
-   22.0.0, 22.19.0, 24.24.0 and 26.15.1 (npm 10.5.1, 10.9.3 and 11.21.3),
-   under different umasks and paths, and CI and the release workflow compare
-   two independent builds every time.
-3. In a project that has the package installed, `npm audit signatures`
-   verifies the signature on the provenance statement. It does not check what
-   the statement says; step 1 does.
+and, in a project that has the package installed, `npm audit signatures`. None
+of the three replaces another:
 
-Read both scripts first if you do not trust the checkout: they are short and
-have no dependencies. Each says in its header comment what it checks.
+- `verify-published.mjs` requires that the registry serves the bytes it lists,
+  and that the provenance statement is about those bytes and names this
+  repository, `release.yml`, the tag and the commit your checkout has for it.
+  It does not verify the statement's signature.
+- `repro-check.mjs` builds the tarball from that commit in two fresh clones and
+  requires the published SHA-256 from both. The same commit gives the same
+  bytes on Node 22.0.0, 22.19.0, 24.24.0 and 26.15.1.
+- `npm audit signatures` verifies the signatures. It does not say which
+  repository the statement names.
 
-## The pinned toolchain, and how to move it
+The placeholders `0.0.0-stage` and `0.0.0-bootstrap.0` may be listed on the
+registry. They hold no code of this project and have no provenance.
 
-| Job | Node | npm (bundled) |
-|---|---|---|
-| `release.yml` `build` and `publish`; `ci.yml` `tarball` and `postgres`; `workflow-lint.yml` `invariants` | 24.24.0 | 11.21.3 |
-| `release.yml` `rebuild`; `ci.yml` `floor` | 22.0.0, the oldest Node `package.json` "engines" admits | 10.5.1 |
+## How the workflow protects the publishing identity
 
-The version is pinned, and so is the content. A version string is only what a
-binary says about itself, so each job above installs its Node with one script
-that downloads `node-v<version>-linux-x64.tar.xz` from nodejs.org, compares
-its SHA-256 with the committed one, and only then unpacks it, runs `node
---version` and `npm --version` from it, and puts it on the `PATH`. The digest
-is of the whole archive, so it covers every file of the toolchain, and the
-comparing is done by the runner's own tools: the toolchain is not on the
-`PATH` yet.
+Only `publish` has `id-token: write`. It checks out nothing, installs no
+package and runs no file of the repository: it uses one action pinned to a
+commit, a Node compared with a committed digest, and scripts written in
+`release.yml`.
 
-**Why not `actions/setup-node`.** Until the third security pass these jobs
-used it, and checked what it had installed in the next step. That is too late.
-Before it returns, `setup-node` runs `node --version`, `npm --version` and
-`yarn --version` from what it installed (`printEnvDetailsAndSetOutput` in
-`src/util.ts` at the commit this repository pins), and in `publish` that code
-runs beside the OIDC token. The check also looked only at the `node` binary
-and npm's directory, with tools the toolchain itself could have replaced
-(finding G-36). `setup-node` is still used for the test matrix, which floats
-on the release lines 22, 24 and 26 and holds no identity. What this costs: a
-release needs nodejs.org to be reachable.
+`scripts/release-verify.mjs tag`, in both build jobs, requires the pinned Node
+and npm; an annotated tag equal to `v` plus the version in `package.json` and
+`package-lock.json`, on the commit that is the tip of `main` at that moment; a
+`CHANGELOG.md` section; no tracked `.npmrc`; and a version greater than
+everything on its line in the registry, so that `latest` and `next` never move
+backwards. A maintenance release for an older line is therefore refused.
+`publish` repeats the tag, `main` and registry checks just before it stages.
 
-The expected values are `TOOLCHAINS` in `scripts/check-workflows.mjs`. The
-checker refuses `setup-node` with a pinned version (rule `node-version`),
-requires the variables of one pinned version on a step with that script (rule
-`toolchain`), and lets only that script, character for character, write
-`GITHUB_PATH` or download in `publish`. In `release.yml` it is also part of
-`scripts/release-shape.json`. CI runs the same step in `floor`, `tarball`,
-`postgres`, `bench` and `Repository invariants`, so a mismatch shows up on a
-pull request and not first in a release.
+**These checks catch mistakes, not an attacker.** GitHub runs the copy of the
+workflow in the tagged commit, so whoever can tag a commit of their own can
+remove them. What stops an attacker is outside the workflow:
 
-| Node | npm | SHA-256 of the archive |
-|---|---|---|
-| 24.24.0 | 11.21.3 | `e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17` |
-| 22.0.0 | 10.5.1 | `9122e50f2642afd5f6078cafd1f52ede60fc464284384f05c18a04d13d07ae5a` |
+| Control | What it stops |
+|---|---|
+| Tag rulesets: only an administrator creates a `v*` tag, and nobody moves or deletes one | Anyone else starting a release, or re-pointing a released tag |
+| The `npm-publish` environment: a required reviewer, `v*` tags only, no administrator bypass | A job getting an identity npm accepts without approval 1 |
+| The npm trusted publisher: `release.yml` in this repository and environment, stage only | Any other workflow staging, and anything on GitHub publishing directly |
+| npm staged publishing | A release by someone who holds only GitHub credentials |
 
-`TOOLCHAINS` also holds the SHA-256 of `bin/node` and a digest of npm's
-directory (the SHA-256 of the list that `sha256sum` prints for every file
-under `lib/node_modules/npm`, sorted by path). `release-verify.mjs` compares
-the Node it runs on with those, in the release jobs and on your machine:
+Someone with an administrator's GitHub credential can still tag an altered
+commit, give approval 1 and stage a tarball of their choosing. The comparisons
+in B6 are where that is caught. [repo-settings.md](repo-settings.md) describes
+the GitHub side, and what it does not enforce.
 
-| Node | SHA-256 of `bin/node` | digest of npm |
-|---|---|---|
-| 24.24.0 | `33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f` | `3ec2d2acf726751b19376ffa725ff434bd72e073feeb35e51969b76c25014c27` |
-| 22.0.0 | `0570891fc6e07540b25f18b753445fc16d4428b8a894cca5cf9805c2feee230f` | `e0a237fd3e2e9d35b5f58fcdc811c1f4d06e1dadaf4c7520ddee8496cdd6bcff` |
+### The pinned toolchain
 
-**Where the digests come from** (2027-01-01). From nodejs.org's own release,
-checked against the Node.js release team's signature:
+| Node | npm | Used by | SHA-256 of `node-v<version>-linux-x64.tar.xz` |
+|---|---|---|---|
+| 24.24.0 | 11.21.3 | `release.yml` `build` and `publish`; `ci.yml` `tarball`, `postgres` and `bench`; `workflow-lint.yml` `invariants` | `e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17` |
+| 22.0.0, the oldest that `engines` admits | 10.5.1 | `release.yml` `rebuild`; `ci.yml` `floor` | `9122e50f2642afd5f6078cafd1f52ede60fc464284384f05c18a04d13d07ae5a` |
 
-    V=24.24.0
-    curl -fsSLO "https://nodejs.org/dist/v$V/node-v$V-linux-x64.tar.xz"
-    curl -fsSLO "https://nodejs.org/dist/v$V/SHASUMS256.txt"
-    curl -fsSLO "https://nodejs.org/dist/v$V/SHASUMS256.txt.sig"
-    git clone --depth 1 https://github.com/nodejs/release-keys
-    gpgv --keyring ./release-keys/gpg/pubring.kbx SHASUMS256.txt.sig SHASUMS256.txt    # must say "Good signature"
-    grep " node-v$V-linux-x64.tar.xz\$" SHASUMS256.txt | sha256sum --check -          # must say OK
-    mkdir node-$V && tar -xJf "node-v$V-linux-x64.tar.xz" -C node-$V --strip-components=1
-    node-$V/bin/node scripts/release-verify.mjs toolchain                              # prints the TOOLCHAINS entry
+These jobs download the archive from nodejs.org and compare its SHA-256 before
+unpacking or running any of it. They do not use `actions/setup-node`, which
+runs the `node` and `npm` it installed before a later step could check them; in
+`publish` that would be beside the OIDC token. Only the test matrix, which
+holds no identity, uses it. A release therefore needs nodejs.org to be
+reachable.
 
-What that gave: `node-v24.24.0-linux-x64.tar.xz` is
-`e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17`, signed by
-key `5BE8A3F6C8A5C01D106C0AD820B1A390B168D356` (Antoine du Hamel);
-`node-v22.0.0-linux-x64.tar.xz` is
-`9122e50f2642afd5f6078cafd1f52ede60fc464284384f05c18a04d13d07ae5a`, signed by
-key `890C08DB8579162FEE0DF9DB8BEAB4DFCF555EF4` (RafaelGSS). `gpgv` reports a
-good signature by a key in that keyring; that the keyring is the release
-team's is what you trust when you clone it, so compare the key with the list
-in the Node.js README (<https://github.com/nodejs/node#release-keys>) if you
-have not before.
+The digests are `TOOLCHAINS` in `scripts/check-workflows.mjs`, which also holds
+digests of `bin/node` and of npm's directory. `release-verify.mjs` compares an
+installed Node with those.
 
-**Moving the pin.** Nothing updates it automatically (Dependabot does not
-read it), so the owner moves it by pull request: when a Node 24 security
-release comes out, and otherwise before a release if the pinned version is
-more than a few months old. The part in `release.yml` is a change to the
-release path: the owner reviews that diff himself, and the baseline in
-`docs/repo-settings.md` ("What protects the release path today") gains its
-commit.
+**Updating the pinned Node.** Dependabot does not do this. Update when a
+security release of that Node line comes out, and before a release if the pin
+is more than a few months old.
 
-1. Choose the version from <https://nodejs.org/dist/index.json>, which also
-   gives its bundled npm. The Node that stages needs npm 11.15.0 or later.
-   Prefer a version that has been out for a week, unless it fixes a
-   vulnerability.
-2. Get its digests with the commands above, signature included. The archive's
-   is the line of `SHASUMS256.txt` that the signature covers.
-3. Put the printed entry, with the archive's SHA-256, in `TOOLCHAINS` in
-   `scripts/check-workflows.mjs`, in place of the old one. Change every
-   `EXPECTED_NODE`, `EXPECTED_NPM` and `NODE_ARCHIVE_SHA256` of the jobs above
-   (`npm run lint:workflows` names each install step that is still old), and
-   the tables here.
-4. `node scripts/check-workflows.mjs --write-release-shape`, then
+1. Choose a version from <https://nodejs.org/dist/index.json>, which also names
+   its bundled npm. The Node that stages needs npm 11.15.0 or later. Prefer
+   one that has been out for a week, unless it fixes a vulnerability.
+2. Get its digests from nodejs.org's signed release:
+
+       V=<version>
+       curl -fsSLO "https://nodejs.org/dist/v$V/node-v$V-linux-x64.tar.xz"
+       curl -fsSLO "https://nodejs.org/dist/v$V/SHASUMS256.txt"
+       curl -fsSLO "https://nodejs.org/dist/v$V/SHASUMS256.txt.sig"
+       git clone --depth 1 https://github.com/nodejs/release-keys
+       gpgv --keyring ./release-keys/gpg/pubring.kbx SHASUMS256.txt.sig SHASUMS256.txt    # must say "Good signature"
+       grep " node-v$V-linux-x64.tar.xz\$" SHASUMS256.txt | sha256sum --check -          # must say OK
+       mkdir node-$V && tar -xJf "node-v$V-linux-x64.tar.xz" -C node-$V --strip-components=1
+       node-$V/bin/node scripts/release-verify.mjs toolchain                              # prints the TOOLCHAINS entry
+
+   Compare the signing key with <https://github.com/nodejs/node#release-keys>.
+3. Put the printed entry, with the archive's SHA-256, in `TOOLCHAINS`. Change
+   `EXPECTED_NODE`, `EXPECTED_NPM` and `NODE_ARCHIVE_SHA256` in every job above
+   (`npm run lint:workflows` names each step that is still old), and the table
+   here.
+4. Run `node scripts/check-workflows.mjs --write-release-shape`, then
    `node scripts/check-workflows.mjs --job-digests` for the new value of
-   `workflow-lint.yml#invariants` in `PINNED_JOBS`, and commit all of it
-   together.
+   `workflow-lint.yml#invariants` in `PINNED_JOBS`. Commit it all together.
 5. `node scripts/repro-check.mjs --node <new Node>/bin --node <Node 22.0.0>/bin`
    must still report identical tarballs.
-6. CI on that pull request runs the install step on real runners.
 
-## Renaming the package
+This changes the release path, so the
+[rule for release-path changes](repo-settings.md#the-release-path-is-owned)
+applies.
 
-The name is in one place: `"name"` in `package.json`. Change that line, run
-`npm install --package-lock-only --ignore-scripts` to update
-`package-lock.json`, and every script and workflow follows: nothing in
-`release.yml`, `scripts/release-verify.mjs`, `scripts/pack-check.mjs`,
-`scripts/repro-check.mjs` or `scripts/verify-published.mjs` names the package.
-A scoped name (`@scope/name`) works too. This was checked by renaming a
-scratch copy both ways and running the type check, the tests, the build,
-`pack:check` and `lint:workflows`.
+## Not yet exercised
 
-What does not follow by itself: the install command and import examples in
-`README.md` and the other documents, and the npm side. A name is reserved, and
-a trusted publisher configured, per package: do steps A2 to A4 for the new
-name.
+The release scripts have been run locally, failure cases included. These parts
+need a real tag or the npm account, and the first release tests them:
 
-## What has not been exercised
-
-Run locally, with realistic inputs and with each failure case: every script
-the workflow runs (`release-verify.mjs` on both pinned toolchains against a
-scratch repository and the live registry, the `publish` job's two scripts,
-`pack:check`, `repro-check`), `npm stage publish --dry-run` with the exact
-flags on npm 11.21.3, and `verify-published.mjs` against other packages that
-have provenance.
-
-Also run locally: the install step, as it stands in `release.yml`, against
-nodejs.org for both pinned versions, and against altered archives (a changed
-binary, an added `etc/npmrc`, an added `bin/sha256sum`, a link); the
-staging-time check with stand-ins for `git`
-and `curl` (a second attempt, a `main` that moved, a lightweight or missing
-tag, a version already published, a greater one published, a registry that
-answers with an error or with nonsense) and against the live registry.
-
-Not exercised, and so first tested on GitHub:
-
-- the workflow on GitHub's runners: the artifact passing from `build` to
-  `publish`, job outputs carrying the digests, and the environment pausing
-  the job;
-- what `GITHUB_SHA` is for a pushed annotated tag. The staging-time check
-  accepts the tag object or the commit it points to, whichever it is;
-- `git ls-remote` against this repository for a real release tag, from a
-  runner;
-- the OIDC exchange with npm, staging itself, and provenance on a staged
-  version;
-- everything on npmjs.com: the bootstrap in A2, the forms in A3 and A4, what
-  the **Staged Packages** view shows, the approval, and the wording of the
-  five-minute offer on the two-factor prompt;
-- whether staging counts as the first publish for the 2-day rule;
-- the code-owner rule on `main` holding back a pull request by another
-  author: none has touched the release path yet. It does not hold back one
-  authored by the owner's account (measured, pull request #18);
-- everything in step A5: there is no second identity yet, so none of the
-  refusals `docs/repo-settings.md` lists for it has been seen.
+- the `Release` workflow on GitHub's runners: passing the artifact and digests
+  between jobs, and the pause at the environment;
+- the identity exchange with npm, staging, and provenance on a staged version;
+- everything on npmjs.com: whether the package survives the rejection in A2,
+  whether npm then accepts a trusted publisher, and what the staged view shows.
+  Button labels there may differ from the wording here.

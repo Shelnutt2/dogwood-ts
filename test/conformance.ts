@@ -14,7 +14,7 @@ const dirs = (p: string) => readdirSync(p, { withFileTypes: true }).filter((d) =
 
 /**
  * The options that load a case's providers: its `providers.json`, and its Rhai
- * scripts run by the test harness's interpreter (see docs/providers.md).
+ * scripts run by the test harness's interpreter (see docs/testing.md).
  * `DOGWOOD_PROVIDER_EVALUATION=reached` replays with lazy provider evaluation.
  */
 function providers(dir: string, stubs = false): { options: Pick<Options, 'providers'>; corpus?: CorpusProviders } {
