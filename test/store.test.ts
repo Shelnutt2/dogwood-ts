@@ -50,9 +50,11 @@ class NaiveStore implements HistoryStore {
     return { recorded: true, decision: gap ? decide(window, ev, gap) : decide(window, ev) };
   }
   openGap(key: string, cause: string, at: number | undefined, retention: Retention): HistoryGap {
-    const g = this.open.get(key);
-    const times = [at, this.clock.get(key), g?.at].filter((t): t is number => t !== undefined);
-    this.open.set(key, { cause, at: times.length ? Math.max(...times) : undefined, count: (g?.count ?? 0) + 1 });
+    const g = this.open.get(key), clock = this.clock.get(key);
+    // The lost event's own timestamp dates the gap, unless it is behind the key's clock: then nothing does, until the next event recorded on the key.
+    const usable = at !== undefined && (clock === undefined || at >= clock) ? at : undefined;
+    const when = g ? (g.at === undefined || usable === undefined ? undefined : Math.max(g.at, usable)) : usable;
+    this.open.set(key, { cause, at: when, count: (g?.count ?? 0) + 1 });
     return this.view(key, retention)!;
   }
 }
@@ -267,11 +269,11 @@ test('time is monotonic per partition key, and a full key refuses instead of for
   assert.equal(capped.size, 3);
   // What expires on the writing key makes room.
   assert.equal(c.process(approved(7201, 'a')).recorded, true);
-  const bytes = new MemoryStore({ maxBytes: 1000 });
+  const bytes = new MemoryStore({ maxBytes: 5000 });
   const byBytes = new Engine({ ...base, store: bytes, onHistoryGap: 'report' });
   assert.equal(byBytes.process(approved(0, 'a')).recorded, true);
-  assert.ok(bytes.byteSize > 500 && bytes.byteSize < 1000, `${bytes.byteSize}`);
-  assert.deepEqual(byBytes.process(approved(1, 'b')), { recorded: false, reason: 'the history store is full (maxBytes: 1000 bytes over all keys)' });
+  assert.ok(bytes.byteSize > 2500 && bytes.byteSize < 5000, `${bytes.byteSize}`);
+  assert.deepEqual(byBytes.process(approved(1, 'b')), { recorded: false, reason: 'the history store is full (maxBytes: 5000 bytes over all keys)' });
   for (const bad of [-1, 1.5, NaN, '3']) assert.throws(() => new MemoryStore({ maxEvents: bad as number }), /maxEvents must be/);
   for (const bad of [-1, 1.5, NaN, '3']) assert.throws(() => new Engine({ ...base, historyLimit: bad as number }), /historyLimit must be/);
 

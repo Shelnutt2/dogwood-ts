@@ -181,6 +181,8 @@ interface Leaf { path: string[]; type: Type | null; required: boolean }
 
 /** A refused history-only event that can be attributed to a key: what opening its gap needs. */
 export interface GapRequest { key: string; cause: string; at: number | undefined }
+/** The partition key of everything, under an event schema with no partition pins. */
+const ONE_KEY = partitionKey([]);
 
 /** The window of a decision that has to wait: a stretch of an array shared by every waiting decision of the key. */
 interface Shared { events: Event[]; waiters: number }
@@ -304,13 +306,14 @@ export class Engine {
     const inc = this.incremental;
     const conditions = inc ? inc.conditions : new Incremental(this.policies).conditions.map((c) => ({ ...c, mode: 'rescan' as const, reason: '`incremental` is off', operators: [] }));
     const n = (m: string) => conditions.filter((c) => c.mode === m).length;
-    return {
+    // A copy, all the way down: the report is plain data, and what the evaluator reads (its index specs among it) is not to be had through it.
+    return structuredClone({
       incremental: inc !== null,
       conditions,
       indexes: inc ? [...inc.indexer.specs] : [],
       summary: { conditions: conditions.length, indexed: n('indexed'), partial: n('partial'), rescan: n('rescan') },
       policies: this.policyIndex.shape,
-    };
+    });
   }
 
   private pin<T>(node: T): T {
@@ -434,13 +437,17 @@ export class Engine {
 
   /**
    * The partition key a refused history-only event belongs to, or undefined
-   * when it cannot be attributed to one. It is attributed only by what would
-   * have keyed it had it been recorded: its action is declared, and every
-   * partition pin is logged, has its declared type and equals the request
-   * side it mirrors. Anything less and the event could be naming someone
-   * else's key, so it opens a gap on none.
+   * when it cannot be attributed to one.
+   *
+   * With no partition pins all history is one key, and every event belongs
+   * to it, whatever is wrong with the event. With pins, an event is
+   * attributed only by what would have keyed it had it been recorded: its
+   * action is declared, and every partition pin is logged, has its declared
+   * type and equals the request side it mirrors. Anything less and the event
+   * could be naming someone else's key, so it opens a gap on none.
    */
   private attribute(raw: RawEvent, ev: Event | undefined, decl: EventDecl): string | undefined {
+    if (this.partition.length === 0) return ONE_KEY;
     try {
       const action = this.schema.actions.get(uid({ type: raw.ns, id: raw.action }));
       if (!action) return undefined;
@@ -473,11 +480,15 @@ export class Engine {
    */
   private admit(given: unknown, stamp?: number): Admission {
     const deny = (reason: string): Outcome => ({ recorded: false, reason, decision: { allowed: false, rules: [], errors: [reason] } });
+    // An event that is not known to be a decision event may have been a fact. Which key it was a fact of is known
+    // only when there is one key: with no partition pins, it leaves its gap there. (With pins it names no key.)
+    const unknown = (reason: string, at?: number): Admission =>
+      (this.partition.length === 0 ? { refused: deny(reason), gap: { key: ONE_KEY, cause: reason, at } } : { refused: deny(reason) });
     try {
       let raw: RawEvent;
-      try { raw = readEvent(given); } catch (e) { return { refused: deny(messageOf(e)) }; }
+      try { raw = readEvent(given); } catch (e) { return unknown(messageOf(e)); }
       const decl = this.events.kinds.get(raw.kind);
-      if (!decl) return { refused: deny(`unknown event kind '${raw.kind}'`) };
+      if (!decl) return unknown(`unknown event kind '${raw.kind}'`, Number.isSafeInteger(raw.ts) ? raw.ts : undefined);
       const reject = (reason: string): Outcome => (decl.decision ? deny(reason) : { recorded: false, reason });
       // A decision event that does not conform is not recorded, and its decision fails closed.
       const nonconforming = (reason: string): Outcome =>
@@ -499,7 +510,7 @@ export class Engine {
       // What a store refuses is either the event's own fault (its timestamp) or the store's.
       return { key, decision: decl.decision, event: ev, bytes, reject: (reason, eventAtFault = false) => (eventAtFault ? nonconforming(reason) : reject(reason)) };
     } catch (e) {
-      return { refused: deny(messageOf(e)) };
+      return unknown(messageOf(e));
     }
   }
 
@@ -872,7 +883,10 @@ export function gapDenial(gap: HistoryGap): Decision {
     ? 'until the gap is acknowledged (acknowledgeGap)'
     : `until the key's clock reaches ${gap.clearsAt} or the gap is acknowledged (acknowledgeGap)`;
   const lost = gap.count === 1 ? 'a history event was refused' : `${gap.count} history events were refused, the latest`;
-  return { allowed: false, rules: [], errors: [`the history of this partition key has a gap: ${lost}${when} (${gap.cause}); decisions on the key are denied ${until}`], code: 'history-gap' };
+  const where = gap.storeWide === true
+    ? `the history store has a store-wide gap, which covers this partition key: ${lost}${when} and the store had no room to record on which key (${gap.cause}); decisions on every key the store did not hold then are denied`
+    : `the history of this partition key has a gap: ${lost}${when} (${gap.cause}); decisions on the key are denied`;
+  return { allowed: false, rules: [], errors: [`${where} ${until}`], code: 'history-gap' };
 }
 
 /** Call `onRefused` for a refused event. What it throws is ignored: a callback cannot change an outcome. */

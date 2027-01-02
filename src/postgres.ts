@@ -207,7 +207,7 @@ export class PostgresEngine {
    * and every condition rescans.
    */
   plan(): PlanReport {
-    return this.planned;
+    return structuredClone(this.planned);
   }
 
   /** Create or upgrade the tables and bind them to this engine's event schema. Idempotent. */
