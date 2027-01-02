@@ -188,11 +188,14 @@ The package has no runtime dependencies and no install scripts.
 
 - `docs/repo-settings.md`: the GitHub settings the design relies on, a
   command to read each one, and `npm run check:settings`, which compares them
-  all with the live repository. A change to the release workflow needs the
-  owner's approving review, enforced by GitHub. The document also says
-  plainly what is not enforced (no approval is required to merge anything
-  else), what that review does not cover, and how strong the release approval
-  is while agent sessions hold the owner's credential.
+  all with the live repository. The document also says plainly what is not
+  enforced: no approval is required to merge, and the code-owner rule on the
+  release workflow binds only pull requests that the owner's account did not
+  author, so today the owner's own reading of those changes, before he tags
+  and before he approves a release, is what protects them. It says how
+  strong the release approval is while agent sessions hold the owner's
+  credential, and that a separate identity for them is required before the
+  first release.
 - `docs/releasing.md`: the release procedure, the npm configuration, and what
   the checks inside the release workflow do and do not protect.
 - `scripts/check-workflows.mjs`: the workflow invariants CI enforces, written

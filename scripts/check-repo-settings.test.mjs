@@ -89,7 +89,7 @@ const WEAKENED = [
   ['a deleted tag ruleset', /there is no ruleset named "release tags: immutable, no bypass"/, (a) => { a['rulesets?includes_parents=false'].splice(1, 1); }],
   ['a bypass on main', /main: pull requests only/, (a) => { a['rulesets/1'].bypass_actors.push({ actor_id: 5, actor_type: 'RepositoryRole', bypass_mode: 'always' }); }],
   ['force-pushes to main allowed', /main: pull requests only/, (a) => { a['rulesets/1'].rules.splice(1, 1); }],
-  ['code-owner review not required (the release path is then open to any pull request)', /a code owner must approve changes to the release path/, (a) => { a['rulesets/1'].rules[3].parameters.require_code_owner_review = false; }],
+  ['code-owner review not required (the release path is then open to a pull request by any author)', /code-owner review required/, (a) => { a['rulesets/1'].rules[3].parameters.require_code_owner_review = false; }],
   ['stale approvals kept after a push', /main: pull requests only/, (a) => { a['rulesets/1'].rules[3].parameters.dismiss_stale_reviews_on_push = false; }],
   ['an agent account nobody listed, with the write role', /is the only collaborator/, (a) => { a['collaborators?affiliation=all'].push({ login: 'project-agent', role_name: 'write' }); }],
   ['a second admin', /is the only collaborator/, (a) => { a['collaborators?affiliation=all'].push({ login: 'other', role_name: 'admin' }); }],

@@ -116,15 +116,21 @@ while the job waited. What stops an attacker is outside the workflow:
 | The `publish` job runs only in the `npm-publish` environment: the owner must approve, only `v*` tags may deploy, admins cannot bypass | environment (`docs/repo-settings.md`) | a job getting the OIDC token without approval 1 |
 | npm accepts the identity only from `release.yml`, in this repository, in the `npm-publish` environment, and only to stage | the npm trusted publisher (step A4) | any other workflow, repository or environment staging; anything from GitHub publishing directly |
 | A staged version becomes public only when the owner approves it on npm with a second factor | npm staged publishing (step B6) | a release by someone who holds only GitHub credentials |
-| A pull request that touches `release.yml`, `release-shape.json` or CODEOWNERS cannot merge without the owner's approving review | CODEOWNERS and the ruleset on `main` (`docs/repo-settings.md`, "The release path is owned") | a change to the job that holds the token reaching `main` unreviewed, whatever the pull request's own checks say |
-| Any edit to `release.yml` fails CI until `scripts/release-shape.json` changes in the same pull request | `scripts/check-workflows.mjs` | a quiet edit to that job. It is a review aid: a pull request can change both files, which is why the row above exists |
+| A pull request by another author (Dependabot; an agent identity once there is one) that touches `release.yml`, `release-shape.json` or CODEOWNERS needs the owner's approving review | CODEOWNERS and the ruleset on `main` (`docs/repo-settings.md`, "The release path is owned") | a change to the job that holds the token reaching `main` from another identity without the owner's approval. **It does not hold back a pull request authored by the owner's account**, which today is every pull request an agent session opens (measured on pull request #18) |
+| Any edit to `release.yml` fails CI until `scripts/release-shape.json` changes in the same pull request | `scripts/check-workflows.mjs` | a quiet edit to that job. It is a review aid: a pull request can change both files |
+
+The last two rows do not stop whoever holds the owner's GitHub credential
+from changing `release.yml` on `main`: nothing on GitHub does today. What
+stands in for a control is you: steps B2 and B5 have you look, in a browser,
+at the history of the three files that decide what `publish` runs, and
+confirm that their newest commits are ones you reviewed.
 
 What is left: someone with the owner's GitHub token can push a tag on an
 altered commit, approve the environment and stage a tarball of their choosing
 under the package's name. It stays staged. Step B6 is where you catch it, so
 do not skip the comparisons there. `docs/repo-settings.md` ("A separate
 identity for agent sessions") is how to take that token away from agent
-sessions.
+sessions. It is required before the first release (step A5).
 
 ## What npm requires
 
@@ -346,6 +352,20 @@ shows up only when a release fails, or, worse, does not show up at all:
 The labels of the buttons on the npm website are not all in npm's
 documentation and may differ from the wording here; the field names are npm's.
 
+### A5. Give agent sessions their own GitHub identity (once, before the first release)
+
+Required, not optional. While agent sessions act on GitHub as you, nothing
+GitHub enforces stops one from changing `release.yml` on `main`, pushing a
+`v*` tag or approving the environment: the code-owner rule does not apply to
+pull requests authored by your account. `docs/repo-settings.md`, "A separate
+identity for agent sessions", is the checklist (a machine account, or a
+GitHub App) and what to test when it is done. It is done when this passes in
+the environment agent sessions start from:
+
+    npm run check:agent-credential
+
+It fails today. Step B2 runs it again and stops the release if it fails.
+
 ## Checklist B: each release
 
 ### B1. The release pull request
@@ -370,7 +390,37 @@ trusted publisher and the npm website meet, a failed run cannot be started
 again, and a tag cannot be reused: a mistake then costs a prerelease number
 and not `0.1.0`.
 
-### B2. Check the merge commit and the settings, on your machine
+### B2. Check the agent credential, the release path, the merge commit and the settings
+
+**First, in the environment agent sessions start from:**
+
+    npm run check:agent-credential
+
+If it fails, stop: there is no release while agent sessions hold your GitHub
+credential (step A5). Do not work around it by running it somewhere else.
+
+**Second, in a browser:** open the commit history on
+`main` of each of the three files that decide what the `publish` job runs,
+and confirm that the newest commit of each is one you reviewed yourself:
+
+- <https://github.com/Shelnutt2/dogwood-ts/commits/main/.github/workflows/release.yml>
+- <https://github.com/Shelnutt2/dogwood-ts/commits/main/.github/CODEOWNERS>
+- <https://github.com/Shelnutt2/dogwood-ts/commits/main/scripts/release-shape.json>
+
+`docs/repo-settings.md` ("What protects the release path today") lists the
+commits you have been shown so far. A commit on one of these pages that you
+do not remember reviewing stops the release: open it, read its diff, and
+find out how it was merged. This check is yours because nothing on GitHub
+makes it for you, and it is in the browser because a page on github.com is
+GitHub's own record: no pull request can change what it shows, and it is
+not read through a clone on your machine.
+
+On your machine, `npm run check:release-path` prints the same three
+histories from `origin/main`, with the SHA-256 of each file. It is a
+convenience for comparing with the pages: it is repository code, which a
+pull request can change. The browser is the check to trust.
+
+**Then, on your machine:**
 
     git switch main && git pull --ff-only
     npm ci --ignore-scripts
@@ -381,8 +431,11 @@ and not `0.1.0`.
     npm run pack:check -- --out /tmp/release-tarball
     npm run release:preflight -- /tmp/release-tarball
 
-`check:settings` only reads (it needs `gh` signed in as you). If it reports a
-difference, stop and find out why before going on. It also catches the one
+`check:settings` only reads. It needs an admin's credential, which agent
+sessions must no longer have: stop agent sessions, sign `gh` in as yourself
+for this (`gh auth login`), and sign out again when B2 is done
+(`gh auth logout`). If it reports a difference, stop and find out why before
+going on. It also catches the one
 GitHub mistake that would otherwise be silent: if the `npm-publish`
 environment did not exist, GitHub would create an unprotected one when the
 job runs, and the job would not wait for you.
@@ -426,6 +479,10 @@ digests in B6.
 In the run, **Review deployments** → tick `npm-publish` → **Approve and
 deploy**. Before approving, check:
 
+- **first, the release path, in the browser, again**: the three history
+  pages of B2. The newest commit of `release.yml`, of `CODEOWNERS` and of
+  `release-shape.json` is still the one you confirmed there. This is the
+  last look before a job can obtain the npm identity;
 - the workflow is **Release** and its file is
   `.github/workflows/release.yml` (the run's summary page names the workflow
   file). npm accepts an identity only from that file; a deployment that any
@@ -620,15 +677,17 @@ takes GitHub's repackaged copy (`actions/node-versions`, the release assets
 were downloaded and compared with the nodejs.org trees: every file is
 identical, and GitHub's copy has one more, `setup.sh`, outside npm's
 directory. So the digests above are nodejs.org's content, and the check
-passes only while what a runner installs is that content. Whether a runner
-really installs those bytes is first seen when CI runs this pull request.
+passes only while what a runner installs is that content. It does: on the
+commit that introduced the check (888b1e7, CI run 53246013629), GitHub's
+runners printed exactly these digests for 24.24.0 and for 22.0.0.
 
 **Moving the pin.** Nothing updates it automatically (Dependabot does not
 read it), so the owner moves it by pull request: when a Node 24 security
 release comes out, and otherwise before a release if the pinned version is
-more than a few months old. While the release path is frozen
-(`docs/repo-settings.md`), the part in `release.yml` needs the owner's review
-like any change there.
+more than a few months old. The part in `release.yml` is a change to the
+release path: the owner reviews that diff himself, and the baseline in
+`docs/repo-settings.md` ("What protects the release path today") gains its
+commit.
 
 1. Choose the version from <https://nodejs.org/dist/index.json>, which also
    gives its bundled npm. The Node that stages needs npm 11.15.0 or later.
@@ -685,9 +744,6 @@ answers with an error or with nonsense) and against the live registry.
 
 Not exercised, and so first tested on GitHub:
 
-- the content check on a real runner. CI runs it on every pull request, so
-  this is seen before any release: if GitHub's runner image does not install
-  the bytes compared above, those jobs fail;
 - the workflow on GitHub's runners: the artifact passing from `build` to
   `publish`, job outputs carrying the digests, and the environment pausing
   the job;
@@ -701,5 +757,8 @@ Not exercised, and so first tested on GitHub:
   the **Staged Packages** view shows, the approval, and the wording of the
   five-minute offer on the two-factor prompt;
 - whether staging counts as the first publish for the 2-day rule;
-- the code-owner rule on `main`: it is not switched on yet, and no pull
-  request has been refused by it.
+- the code-owner rule on `main` holding back a pull request by another
+  author: none has touched the release path yet. It does not hold back one
+  authored by the owner's account (measured, pull request #18);
+- everything in step A5: there is no second identity yet, so none of the
+  refusals `docs/repo-settings.md` lists for it has been seen.

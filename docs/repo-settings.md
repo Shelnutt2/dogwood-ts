@@ -5,11 +5,8 @@ other half is repository configuration that lives outside git, where a pull
 request cannot change it. This file lists every such setting, why it matters,
 and a read-only command that shows its current value.
 
-Every value below is what GitHub returned on 2027-01-01, with one exception
-that is marked where it occurs: `require_code_owner_review` on `main` is
-described as `true`, and is switched on when the pull request that narrowed
-`.github/CODEOWNERS` to the release path has merged. One command compares all
-of them with the live settings and changes nothing:
+Every value below is what GitHub returned on 2027-01-01. One command compares
+all of them with the live settings and changes nothing:
 
     npm run check:settings
 
@@ -174,8 +171,8 @@ rules:
 - `deletion`, `non_fast_forward`, `required_linear_history`;
 - `pull_request`: `allowed_merge_methods: ["squash"]`,
   `required_approving_review_count: 0`, `require_code_owner_review: true`
-  (on 2027-01-01 it was still `false`; see "The release path is owned"
-  below), `dismiss_stale_reviews_on_push: true`,
+  (what that does and does not do is in "The release path is owned" below),
+  `dismiss_stale_reviews_on_push: true`,
   `require_last_push_approval: false`;
 - `required_status_checks`, `strict_required_status_checks_policy: false`, with
   seven checks, each bound to GitHub Actions (`integration_id` 15368):
@@ -220,9 +217,8 @@ is worse. What is done about it:
 
 None of that stops a pull request that rewrites the checker and the workflow
 together: that one is stopped by being read. `ci.yml`'s `CI passed` job is
-not pinned either: a pull request can remove a job from its `needs`. For the
-release path the control is the one in the next section, which is not in the
-pull request.
+not pinned either: a pull request can remove a job from its `needs`. The
+release path is the subject of the next section.
 
 The release depends on this ruleset: it releases only the commit at the tip
 of `main`, and everything on `main` arrived by a squashed pull request that
@@ -230,12 +226,12 @@ passed these checks.
 
 Two things this ruleset does not do, each the owner's decision:
 
-- **No approval is required in general** (`required_approving_review_count`
-  is 0). With one maintainer, requiring one would block the maintainer's own
-  pull requests, because an author cannot approve their own. Outside the
-  release path, whoever can act as the owner on GitHub, an agent session with
-  the owner's token included, can therefore change a workflow and the checks
-  that guard it in one pull request and merge it. The required checks run the
+- **No approval is required** (`required_approving_review_count` is 0). With
+  one maintainer, requiring one would block the maintainer's own pull
+  requests, because an author cannot approve their own. Whoever can act as
+  the owner on GitHub, an agent session with the owner's token included, can
+  therefore change a workflow and the checks that guard it in one pull
+  request and merge it, the release path included (next section). The required checks run the
   pull request's own copy of the workflows and scripts, so a green check says
   nothing about a pull request that edits `.github/` or `scripts/`: read
   those diffs.
@@ -244,39 +240,113 @@ Two things this ruleset does not do, each the owner's decision:
   an older `main` can merge. The release builds and tests the tip of `main`
   again before anything is staged.
 
-### The release path is owned: a change to it needs the owner's approving review
+### The release path is owned, and what that enforces today
 
 The one job that can obtain an identity for npm is `publish` in
-`release.yml`. A pull request could once edit that job and the file that pins
-its shape together and pass every check, because the checks a pull request
-runs are its own copies. What stops that now is not in the pull request:
+`release.yml`. A pull request can edit that job and the file that pins its
+shape together and pass every check, because the checks a pull request runs
+are its own copies. Two settings were meant to stop that from outside the
+pull request:
 
 - `.github/CODEOWNERS` gives three files to `@Shelnutt2` and to nobody else:
   `/.github/workflows/release.yml`, `/.github/CODEOWNERS` and
-  `/scripts/release-shape.json`;
-- the ruleset on `main` has `require_code_owner_review: true`, so GitHub will
-  not merge a pull request that touches one of them without an approving
-  review by the owner. GitHub reads CODEOWNERS from the base branch of the
-  pull request, so a pull request cannot change who must approve it, and it
-  does not count an author's approval of their own pull request;
-- `dismiss_stale_reviews_on_push: true`: a push after the approval removes it.
+  `/scripts/release-shape.json`. GitHub reads CODEOWNERS from the base branch
+  of a pull request, so a pull request cannot change who owns what it
+  touches;
+- the ruleset on `main` has `require_code_owner_review: true`, and
+  `dismiss_stale_reviews_on_push: true`, so that a push after an approval
+  removes it.
 
-To read it back, and the one change that switches it on (the owner's to make,
-or to approve; nothing in the repository does it):
+**What the rule does, as measured. It does not hold back a pull request
+authored by the owner's account, and today every pull request is.** Pull
+request #18 (2027-01-01; 04:07 UTC on 2027-01-02) was authored by
+`Shelnutt2`, as every pull request of an agent session is, and
+changed one comment line in `.github/CODEOWNERS`. With the rule on and all 15
+checks green, GitHub reported `mergeStateStatus: CLEAN`, `mergeable:
+MERGEABLE`, `reviewDecision` empty, no review requested, and
+`viewerCanMergeAsAdmin: false`: it would have merged, and not by way of a
+bypass. It was closed unmerged. So with `required_approving_review_count: 0`,
+GitHub asks no code-owner review of a pull request whose author is the code
+owner.
+
+GitHub's documentation does not say this. It says: "any pull request that
+affects code with a code owner must be approved by that code owner before the
+pull request can be merged into the protected branch"
+(<https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches>,
+read 2027-01-01), and the page on code owners
+(<https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners>)
+has no sentence about an author who is the code owner. We found no documented
+reason. A guess: an author cannot review their own pull request, so when the
+author is the only code owner GitHub has nobody to ask. The measurement is
+what this document goes by.
+
+What the rule does bind is a pull request by another author that touches one
+of the three files: Dependabot's today, and those of an agent identity once
+there is one ("A separate identity for agent sessions"). That is the
+documented behaviour. No such pull request has touched these files yet, so it
+has not been measured here.
+
+To read the rule back, and whether CODEOWNERS parses as GitHub parses it:
 
     gh api $R/rulesets/31053633 --jq '.rules[] | select(.type == "pull_request") | .parameters.require_code_owner_review'
-
-    gh api $R/rulesets/31053633 \
-      | jq '{name, target, enforcement, conditions, bypass_actors, rules: [.rules[] | if .type == "pull_request" then .parameters.require_code_owner_review = true else . end]}' \
-      | gh api --method PUT $R/rulesets/31053633 --input -
-
-The second command sends the ruleset back as it is with that one value
-changed. `npm run check:settings` fails on exactly this setting until it has
-been run. Whether CODEOWNERS parses as GitHub parses it is also read-only:
-
     gh api $R/codeowners/errors --jq .errors            # on main; add "?ref=<branch>" for a branch
 
-Expected: `[]`.
+Expected: `true` and `[]`.
+
+#### What protects the release path today
+
+**Nothing that GitHub enforces against whoever holds the owner's credential**,
+and agent sessions hold it. What there is:
+
+1. **The owner reads the diff.** `Repository invariants` prints a notice on
+   every pull request that touches one of the three files ("release path
+   changed: the owner reads this diff himself before it merges; nothing on
+   GitHub holds it back"), in the log, as an annotation and in the job
+   summary, and a second one when the checker or `workflow-lint.yml` changed.
+   Both are reminders that a pull request can remove.
+2. **A procedure, not a control.** The orchestrating agent session does not
+   merge a pull request that touches `release.yml`, `CODEOWNERS` or
+   `release-shape.json` without the owner's explicit go-ahead for that pull
+   request. It is a rule an agent follows. GitHub does not apply it, and a
+   session that did not follow it would not be stopped.
+3. **The owner's check at the moment that matters**, which depends on nothing
+   a pull request can change: before tagging, and again before approving the
+   environment, he opens the commit history of each of the three files on
+   `main` in a browser and confirms that the newest commit of each is one he
+   reviewed himself (`docs/releasing.md`, B2 and B5):
+
+   - <https://github.com/Shelnutt2/dogwood-ts/commits/main/.github/workflows/release.yml>
+   - <https://github.com/Shelnutt2/dogwood-ts/commits/main/.github/CODEOWNERS>
+   - <https://github.com/Shelnutt2/dogwood-ts/commits/main/scripts/release-shape.json>
+
+   The baseline, from `git log --format='%h %ad %s' --date=short origin/main -- <path>`
+   on 2027-01-01. These are the commits the owner has been shown; anything
+   newer on those pages must be a change he remembers reviewing.
+
+   `.github/workflows/release.yml` and `.github/CODEOWNERS`:
+
+       888b1e7 2027-01-01 Own the release path, check the toolchain by content, and close the linter and re-run gaps (#17)
+       501904c 2027-01-01 Harden CI and the release path against the security review's findings (#9)
+       f5af7e8 2027-01-01 Package build, pack check, hardened workflows and repo docs (#2)
+
+   `scripts/release-shape.json`:
+
+       888b1e7 2027-01-01 Own the release path, check the toolchain by content, and close the linter and re-run gaps (#17)
+       501904c 2027-01-01 Harden CI and the release path against the security review's findings (#9)
+
+   `npm run check:release-path` prints the same from `origin/main` after a
+   fetch, with the SHA-256 of each file. It is a convenience: it is
+   repository code, which a pull request can change, reading a local clone.
+   The pages in the browser are the check to trust. Update the baseline here
+   in the pull request that changes one of the three files.
+4. **The two approvals at release time.** The environment approval can be
+   given with the same credential ("How strong this approval is"). The
+   approval of the staged version on npmjs.com, with the owner's second
+   factor, is the one gate no GitHub credential opens.
+
+That is why a separate identity for agent sessions is **required before the
+first release**, and not merely recommended: it is what makes the code-owner
+rule bind the pull requests agents open.
 
 **Why these three files are all of it.** `publish` checks nothing out and
 runs no file of the repository. It uses two actions pinned to commits
@@ -295,47 +365,35 @@ unpacking the tarball, running a file the job did not write); and rule
 `codeowners` requires the three lines and refuses any other line that could
 match one of the three files, because in CODEOWNERS the last matching line
 decides. `publish-job` reads words and can be written around; it is there to
-catch a careless edit. The owner's review of `release.yml` is the control.
+catch a careless edit.
 
 What is in the tarball is another matter: the two build jobs run the
 repository's code, as they must, and whatever is merged to `main` is what a
 release publishes. That is reviewed as every change is, and the owner sees the
 staged package on npmjs.com before he approves it (`docs/releasing.md`).
 
-**Today this is a freeze.** Every pull request, including every one an agent
-session opens, is authored by the owner's account, and the owner is the only
-code owner. A pull request that touches one of the three files therefore
-cannot merge at all, the owner's own included, until agent pull requests have
-an author of their own (next section) or the owner switches the rule off for
-a change he makes himself (Settings → Rules → Rulesets → `main: pull requests
-only, no force-push` → Require a pull request before merging → Require review
-from Code Owners). A Dependabot pull request that moves an action used in
-`release.yml` is authored by Dependabot, so the owner can approve it; pushing
-the regenerated `release-shape.json` to it dismisses the approval, and he
-approves again. That is why the owned set is this narrow: `/.github/`,
-`/scripts/`, `package.json`, `package-lock.json`, `tsconfig*.json`,
-`SECURITY.md` and the two documents here were owned before and come back when
-agent pull requests have their own author.
+The owned set is three files because, once agent pull requests have an author
+of their own, every pull request that touches an owned file waits for the
+owner. `/.github/`, `/scripts/`, `package.json`, `package-lock.json`,
+`tsconfig*.json`, `SECURITY.md` and the two documents here were owned before
+and can come back then. **The comment at the top of `.github/CODEOWNERS`
+still says that a pull request by the owner that touches an owned file
+"cannot merge at all". That is wrong**: it was written before the
+measurement, and it is corrected in the next change to that file that the
+owner approves.
 
-`workflow-lint.yml` prints a notice on every pull request that touches an
-owned file ("owned files changed: this pull request cannot merge without the
-owner's approving review"), in the log, as an annotation and in the job
-summary, and a second one when the checker or `workflow-lint.yml` changed.
-Both are reminders that a pull request can remove. The ruleset is the control.
+#### What the code-owner rule does not cover
 
-#### What the freeze does not cover
+It covers one thing: what reaches `main` in those three files from a pull
+request whose author is not the owner's account. It does not cover these.
 
-It covers one thing: what reaches `main` in those three files. It does not
-cover these, and each is stated with what does stop it.
-
-1. **The checker and the lint workflow are not owned.** A pull request can
+1. **A pull request authored by the owner's account**, which is every pull
+   request an agent session opens today (measured above).
+2. **The checker and the lint workflow are not owned.** A pull request can
    change `scripts/check-workflows.mjs` or `workflow-lint.yml` and so weaken
    what every later pull request is checked against, with all checks green.
-   It cannot thereby change `release.yml`: that still needs the owner's
-   review. It can loosen the rules for `ci.yml` and the other workflows, none
-   of which can obtain the npm identity (see 2). The second notice above is
-   the only signal. Read those diffs.
-2. **Another workflow, or a job in `ci.yml`, that declares `environment:
+   The second notice above is the only signal. Read those diffs.
+3. **Another workflow, or a job in `ci.yml`, that declares `environment:
    npm-publish` and `id-token: write` for a tag push.** The checker refuses
    both outside `release.yml`, but the checker is in the pull request. Such a
    job can ask for the owner's approval of the environment, and once approved
@@ -345,28 +403,55 @@ cover these, and each is stated with what does stop it.
    token is of no use elsewhere unless something else trusts this repository,
    and nothing does. **Before approving a deployment, look at the run: the
    workflow must be named `Release`, its file must be
-   `.github/workflows/release.yml` (shown under the run's title), it must be
-   for the tag you pushed, and it must be the first attempt.** Reject
-   anything else.
-3. **A `v*` tag on a commit that is not on `main` and carries another
+   `.github/workflows/release.yml`, it must be for the tag you pushed, and it
+   must be the first attempt.** Reject anything else.
+4. **A `v*` tag on a commit that is not on `main` and carries another
    `release.yml`.** GitHub runs the workflow file of the tagged commit, which
    never went through a pull request. Creating such a tag is restricted to
    the admin role, which today every agent session has, because it holds the
    owner's credential. npm's binding does not help here: the file is named
-   `release.yml`. What remains is the environment approval (see 4) and the
+   `release.yml`. What remains is the environment approval (see 5) and the
    owner's approval of the staged package on npmjs.com, where the provenance
    names the commit.
-4. **The environment approval can be given through GitHub's API** by the
+5. **The environment approval can be given through GitHub's API** by the
    credential agent sessions hold today (`repo` and `workflow` scopes on the
-   owner's account; pushes use the owner's SSH key). So can the change that
-   switches `require_code_owner_review` off again: a ruleset is edited by an
-   admin, and that credential is one. The freeze stops an agent that works
-   through pull requests. It does not stop one that uses the owner's
-   credential as the owner.
+   owner's account; pushes use the owner's SSH key). So can any change to a
+   ruleset: a ruleset is edited by an admin, and that credential is one.
 
-3 and 4 are closed only by giving agent sessions an identity of their own.
+All five are closed only by giving agent sessions an identity of their own.
 Until then, the last gate that no GitHub credential can open is the owner's
 approval on npmjs.com with his second factor.
+
+#### Is there a setting that would hold back an owner-authored pull request on these paths?
+
+We found none for a public repository owned by a personal account, short of
+a second identity. What was considered, with GitHub's documentation as read
+on 2027-01-01
+(<https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets>
+and
+<https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets>):
+
+- **Required reviewers for certain files** (the ruleset's pull-request rule
+  can "require review or approval from specific teams when a pull request
+  changes certain files or directories"): "This rule is not available on
+  user-owned repositories as they do not contain teams." The API shows the
+  field on this repository's ruleset as `required_reviewers: []`.
+- **Push rulesets that restrict file paths**: "With push rulesets, you can
+  block pushes to a private or internal repository". This repository is
+  public.
+- **A workflow required by a ruleset**, which would run from a place a pull
+  request cannot edit: we know it as a rule of organization rulesets. The
+  pages above do not list it among a repository's rules, and we could not
+  confirm that a personal repository can have one.
+- **`required_approving_review_count: 1`**, or **`require_last_push_approval`**
+  ("the most recent reviewable push must be approved by someone other than
+  the person who pushed it"): each holds back every pull request, not these
+  paths, and with one account nobody could approve anything. Neither is on.
+- **Whatever the setting, the owner's credential can switch it off**: every
+  ruleset is edited by an admin, and agent sessions hold an admin's
+  credential. So no setting can be the answer while that is so.
+
+This is what we could find, not a proof that nothing exists.
 
 ### `v*` tags: only an admin creates them; nobody moves or deletes them
 
@@ -439,9 +524,15 @@ their own, which is the next section.
 
 ## A separate identity for agent sessions
 
-Done once, by the owner. It is what turns the rules above from "the owner is
-trusted, and so is everything that holds his credential" into rules GitHub
-applies to agent sessions whatever they try.
+**Required before the first release.** Done once, by the owner. It is what
+turns the rules above from "the owner is trusted, and so is everything that
+holds his credential" into rules GitHub applies to agent sessions whatever
+they try, and it is the only thing found that makes the code-owner rule bind
+the pull requests agents open. `docs/releasing.md` (A5 and B2) does not let a
+release start while `npm run check:agent-credential` fails.
+
+There are two ways to do it. The checklist below is for a machine account;
+"A GitHub App instead" after it says how an App compares.
 
 1. **Create a machine account.** A second GitHub account, with its own email
    address, used for nothing else. GitHub's terms allow it: "You may maintain
@@ -460,13 +551,24 @@ applies to agent sessions whatever they try.
    There is no admin collaborator on a personal repository.
 4. **Create its token, signed in as the machine account**: Settings →
    Developer settings → Personal access tokens → Tokens (classic) → Generate
-   new token, with the scopes `repo` and `workflow` and an expiration. It has
-   to be a classic token: GitHub lists "contribute to repositories where the
+   new token, with the scope `repo` and an expiration, and with or without
+   `workflow` (see below). It has to be a classic token: GitHub lists "contribute to repositories where the
    user is an outside or repository collaborator" among the things a
    fine-grained token cannot do yet
    (<https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens>,
-   read 2027-01-01). The scopes do not matter much: what the account may do is
-   decided by its role, which is the point.
+   read 2027-01-01). What the account may do is decided by its role, which
+   is the point. The one scope that matters is `workflow`, which GitHub
+   describes as "Grants the ability to add and update GitHub Actions workflow
+   files"
+   (<https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps>,
+   read 2027-01-01). **Leave it off**, and GitHub refuses, at the push, any
+   commit from agent sessions that adds or changes a file under
+   `.github/workflows/`, `release.yml` included; the owner then applies every
+   workflow change himself. The same page notes the exception: a workflow
+   file can be committed without the scope if the same file, with the same
+   path and content, is already on another branch of the repository. With
+   the scope on, agent sessions can push workflow changes to a branch, and
+   for `release.yml` only the code-owner rule at merge stands in the way.
 5. **Give agent sessions that token and nothing else.** In the environment
    agent sessions start from:
 
@@ -506,22 +608,76 @@ yet: there is no such account.
 | create a `v*` tag | the tag ruleset lets only the admin role create one | `git push origin HEAD:refs/tags/v0.0.0-probe` is rejected with a ruleset violation (nothing is created) |
 | approve the `npm-publish` environment | it is not a required reviewer | `gh api $R/environments/npm-publish --jq '.protection_rules[0].reviewers[].reviewer.login'` shows only the owner; an approval call for a waiting run answers 403 or 422 |
 | read or change rulesets, environments or Actions settings | those need the owner | `gh api $R/actions/permissions/workflow` answers 403 or 404; so does any `--method PUT` or `PATCH` on a ruleset, which changes nothing when refused |
-| merge a pull request that touches an owned file | the ruleset requires the owner's approving review | `gh pr merge <number> --squash` on such a pull request is refused until the owner approves |
+| merge a pull request that touches an owned file | its author is not the code owner, so the ruleset requires the owner's approving review (the documented behaviour; pull request #18 showed only that a code owner's own pull request is exempt) | on a pull request by this account that changes a comment in `.github/CODEOWNERS`, `gh pr view <number> --json reviewDecision,mergeStateStatus` says `REVIEW_REQUIRED` and `BLOCKED`, and `gh pr merge <number> --squash` is refused until the owner approves |
 | keep an approval across a later push | `dismiss_stale_reviews_on_push` is on | after a push, `gh pr view <number> --json reviewDecision` no longer says `APPROVED` |
 | see the owner's credential | it is not on the machine | `gh auth status` shows one account, the machine account |
+
+**Run the row about owned files first, and do not release until it shows
+`REVIEW_REQUIRED`.** It is the measurement that pull request #18 was for the
+owner's account. If GitHub lets that pull request merge, the rule is worth
+nothing for agents either, and this document must say so.
 
 Also turn on `require_last_push_approval` in the `main` ruleset at that
 point: the last push to a pull request must then be approved by someone other
 than whoever pushed it, which closes pushing after approval by another route.
-With one human it cannot be on earlier, for the reason the freeze exists.
+Before then it would hold back every pull request, since one account pushes
+them all.
 
-**The lighter alternative** is a fine-grained token on the owner's own
-account without the Workflows, Administration and Deployments permissions:
-GitHub then refuses workflow-file pushes from agent sessions, and the owner
-applies every workflow change by hand. But GitHub applies rulesets by the
-account's role, not by the token, so that token can still create a `v*` tag
-and its pull requests are still the owner's, which keeps the freeze. The
-machine account is preferred because it is the role that changes.
+### A GitHub App instead
+
+An App registered under the owner's account and installed on this repository
+alone, with the repository permissions Contents (write), Pull requests
+(write) and Metadata (read), and **without** Workflows, Administration,
+Environments and Deployments. Agent sessions would act with its installation
+token. Compared with the machine account:
+
+- **What it can do is fixed by its permissions, and GitHub applies them to
+  every request**: "The success of an API request with an installation
+  access token only depends on the app's permissions", and an App that needs
+  to "access or edit Actions files in the `.github/workflows` directory"
+  must request the Workflows permission
+  (<https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app>,
+  read 2027-01-01). Without it, GitHub refuses at the push any commit that
+  adds or changes a file under `.github/workflows/`. That is the same refusal
+  a machine account's token gets without the `workflow` scope, and it has
+  the same cost: the owner applies every workflow change himself, `ci.yml`
+  included.
+- **It does not cover the other two owned files.** `.github/CODEOWNERS` and
+  `scripts/release-shape.json` are outside `.github/workflows/`. For those,
+  as with the machine account, what binds is the code-owner rule: the pull
+  request's author is the App, not the owner.
+- **It is never an admin and is not a person**: it is not the admin role the
+  tag ruleset lets create a `v*` tag (unless the owner adds it to a bypass
+  list), cannot be a reviewer of the environment, and cannot read or change
+  rulesets without the Administration permission, which only the owner can
+  grant, in the browser.
+- **Its tokens last an hour.** They are made from the App's private key, so
+  that key has to be where agent sessions run, readable by them: it is their
+  credential. That is acceptable, because the key can do only what the App's
+  permissions allow, and it is a long-lived secret on that machine exactly as
+  the machine account's token would be. It must be nowhere else, and never
+  in the repository.
+- **It costs tooling this repository does not have**: something must sign a
+  request with the key and exchange it for a token every hour (`gh` does not
+  do that by itself), and `npm run check:agent-credential` would need
+  changing, because it asks GitHub who the user is and an installation token
+  is not a user. It has no password or second factor to keep, and does not
+  use up the one free machine account GitHub's terms allow.
+
+None of this has been tried here: there is no App. **Which to choose:** both
+give agent sessions an identity that is not the owner and not an admin, and
+both can be refused workflow pushes by GitHub. The machine account with a
+token that lacks `workflow` is the smaller step and works with `gh` as it
+is; the App is the stricter one (permissions the owner sets once, tokens that
+expire) at the price of the tooling. Either satisfies "required before the
+first release".
+
+**Not a substitute:** a fine-grained token on the owner's own account
+without the Workflows, Administration and Deployments permissions. GitHub
+then refuses workflow-file pushes from agent sessions, but it applies
+rulesets by the account's role and not by the token: that token can still
+create a `v*` tag, and its pull requests are still authored by the owner, so
+the code-owner rule still does not bind them.
 
 ## Scanning
 
@@ -585,4 +741,7 @@ the machine account for agent sessions exists, it appears here with
   them (see "How strong this approval is"). `npm run check:agent-credential`
   says whose token `gh` uses where it runs; it cannot see the SSH key.
 - Whether the pull request's checks were weakened by the pull request itself
-  (see "What the freeze does not cover").
+  (see "What the code-owner rule does not cover").
+- Who reviewed a change to the release path. GitHub records the author and
+  the merge, not that the owner read the diff: see "What protects the release
+  path today".

@@ -122,13 +122,16 @@ Changes under `.github/`, to `package.json`, `package-lock.json`,
 `tsconfig*.json` or `scripts/`, and to the security documents are read by the
 repository owner, and only the owner can merge. Expect questions.
 
-Three files are the release path, and GitHub enforces the owner's review of
-them: `.github/workflows/release.yml`, `scripts/release-shape.json` and
-`.github/CODEOWNERS`. A pull request that touches one cannot merge without an
-approving review by the owner, whatever its checks say
-(`docs/repo-settings.md`, "The release path is owned"). `Repository
-invariants` says so on such a pull request. Keep those changes in a pull
-request of their own.
+Three files are the release path: `.github/workflows/release.yml`,
+`scripts/release-shape.json` and `.github/CODEOWNERS`. A pull request by
+anyone but the owner's account that touches one needs the owner's approving
+review, which GitHub requires. One authored by the owner's account, as agent
+sessions' are today, GitHub does not hold back: it is merged only on the
+owner's explicit go-ahead for that pull request, which is a procedure and
+not something GitHub enforces (`docs/repo-settings.md`, "The release path is
+owned"). `Repository invariants` prints a notice on such a pull request.
+Keep those changes in a pull request of their own, and add its commit to the
+baseline in that document.
 
 The rules are in BRIEF.md ("CI security") and are enforced by
 `scripts/check-workflows.mjs`. The checker is built from allowlists: a
