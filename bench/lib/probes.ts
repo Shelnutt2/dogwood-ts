@@ -13,7 +13,7 @@ import { Rng } from './prng.ts';
 import { cliPath, spawnTimed } from './reference.ts';
 import { growthExponent, median, summarize } from './stats.ts';
 import type { ProbeScenario, Reporter, ScenarioResult, Table } from './types.ts';
-import { DEFAULT_SPEC, T0, cedarSchema, eventSchema, historyEvent, makeEvent, record, requestEvent, toTraceLine, type WorkloadSpec } from './workload.ts';
+import { DEFAULT_SPEC, T0, cedarSchema, eventSchema, historyEvent, makeEvent, policies, record, requestEvent, toTraceLine, type WorkloadSpec } from './workload.ts';
 
 const now = () => performance.now();
 const round = (n: number, digits = 2) => (Number.isFinite(n) ? Number(n.toFixed(digits)) : n);
@@ -210,6 +210,142 @@ function ruleLimit(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
     res.metrics[`rescanP50Ms@${tag}`] = round(rescan.s.p50, 3);
     io.partial(res);
   }
+}
+
+// ---------------------------------------------------------------- what the rescanning evaluator pays per stored event
+
+/**
+ * The rescanning evaluator (`incremental: false`, and what a Postgres engine
+ * with `cache: false` or a condition planned as `rescan` runs) on one key with
+ * every window one minute wide. The window holds 60 events whatever the key
+ * holds, so what grows with the key is the part of a decision that touches
+ * every stored event: since the engine hardening each stored event is an
+ * object without a prototype, and reading a field of one is several times
+ * dearer than reading a plain object's. The second table times exactly that
+ * read, outside the engine, on objects built both ways; the first is the
+ * figure a fix should move.
+ */
+function rescanRead(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
+  const short: WorkloadSpec = { ...DEFAULT_SPEC, windows: 'short' };
+  const all = policies(short).trim().split('\n\n');
+  const first = (what: string, test: (p: string) => boolean): string => {
+    const found = all.find(test);
+    if (found === undefined) throw new Error(`the typical rule set has no ${what} rule`);
+    return found;
+  };
+  const cedar = first('plain Cedar permit', (p) => !p.includes('temporal') && p.includes('permit'));
+  const sets: [name: string, text: string][] = [
+    ['one plain Cedar rule (no temporal condition)', cedar],
+    ['that rule and one `formerly within 1m`', `${first('formerly', (p) => /formerly within/.test(p) && !/count|sum|since/.test(p))}\n\n${cedar}`],
+    ['that rule and one `count` over 1m', `${first('count', (p) => /count/.test(p))}\n\n${cedar}`],
+    ['that rule and one `since`', `${first('since', (p) => / since /.test(p))}\n\n${cedar}`],
+    ['the typical ten-rule set', all.join('\n\n')],
+  ];
+  const table: Table = {
+    title: 'Rescanning evaluator (`incremental: false`, step budget lifted), one key, every window one minute (60 events): one decision',
+    columns: ['events on the key', 'rules', 'decision p50 ms', 'max ms', 'ns per stored event (p50 / events)', 'first verdict'], rows: [],
+  };
+  res.tables = [table];
+  res.metrics = {};
+  for (const n of sc.quick ? [10_000, 100_000] : [10_000, 100_000, 1_000_000]) {
+    for (const [name, text] of sets) {
+      io.phase(`rescan read: ${n} events, ${name}`);
+      const driver = buildEngine({ policies: text, schema: cedarSchema(short), eventSchema: eventSchema(short), ...UNLIMITED_PER_KEY, incremental: false, stepBudget: Number.MAX_SAFE_INTEGER });
+      for (let i = 0; i < n; i++) {
+        const out = driver.process(historyEvent(short, 0, i));
+        if (!out.recorded) throw new Error(`a history event was refused at ${i}: ${out.reason}`);
+      }
+      const runs = Array.from({ length: n >= 1_000_000 ? 7 : 21 }, (_, d) => timed(driver, requestEvent(short, 0, n, d)));
+      const ms = summarize(runs.map((r) => r.ms));
+      table.rows.push([n, name, round(ms.p50, 3), round(ms.max, 3), Math.round((ms.p50 * 1e6) / n), verdict(runs[0]!)]);
+      if (name.includes('formerly')) res.metrics[`formerlyDecisionMs@${n}`] = round(ms.p50, 3);
+      if (name.includes('ten-rule')) res.metrics[`tenRulesDecisionMs@${n}`] = round(ms.p50, 3);
+      io.partial(res);
+    }
+  }
+
+  // The same read outside the engine: the `ts` of every object in an array, objects with and without a prototype.
+  io.phase('rescan read: the control');
+  const control: Table = {
+    title: 'Control, no engine code: reading `ts` from every object of an array, built as a plain object and as `{ __proto__: null, ... }` with the same nine fields',
+    columns: ['objects', 'plain: ns per object (min of 7 passes)', 'no prototype: ns per object', 'no prototype / plain'], rows: [],
+  };
+  res.tables.push(control);
+  const fields = (i: number) => ({ ts: T0 + i, ns: 'Bench::Action', action: 'Tool0', kind: 'request', logged: null, context: null, entities: null, principal: null, resource: null });
+  const scan = (xs: { ts: number }[]): number => {
+    let best = Infinity, sink = 0;
+    for (let pass = 0; pass < 7; pass++) {
+      const t = now();
+      for (let i = 0; i < xs.length; i++) sink += xs[i]!.ts;
+      best = Math.min(best, now() - t);
+    }
+    if (sink === 0) throw new Error('the scan read nothing');
+    return (best * 1e6) / xs.length;
+  };
+  for (const n of [100_000, 1_000_000]) {
+    const plain = Array.from({ length: n }, (_, i) => fields(i));
+    const bare = Array.from({ length: n }, (_, i) => ({ __proto__: null, ...fields(i) }) as { ts: number });
+    const a = scan(plain), b = scan(bare);
+    control.rows.push([n, round(a, 1), round(b, 1), `${(b / a).toFixed(1)}x`]);
+    res.metrics[`plainNsPerObject@${n}`] = round(a, 1);
+    res.metrics[`noPrototypeNsPerObject@${n}`] = round(b, 1);
+  }
+  const at = 100_000, f = res.metrics[`formerlyDecisionMs@${at}`], c = table.rows.find((r) => r[0] === at && String(r[1]).startsWith('one plain'));
+  if (f !== undefined && c) {
+    res.notes.push(`at ${at.toLocaleString('en-US')} events a decision with one \`formerly within 1m\` rule takes ${f} ms by the rescanning evaluator against ${c[2]} ms with no temporal rule: `
+      + `${Math.round((f * 1e6) / at)} ns for each stored event, where the control reads a field of a prototype-less object in ${res.metrics[`noPrototypeNsPerObject@${at}`]} ns and of a plain one in ${res.metrics[`plainNsPerObject@${at}`]} ns`);
+  }
+}
+
+// ---------------------------------------------------------------- policy load time against the number of actions
+
+/**
+ * `new Engine` on the same number of rules spread over more and more actions,
+ * and on ten rules under a schema that declares many actions. Nothing is
+ * decided: this is load time only.
+ */
+function loadActions(sc: ProbeScenario, res: ScenarioResult, io: Reporter): void {
+  const rules = sc.quick ? 2000 : 10_000;
+  const table: Table = { title: `Policy load time (\`new Engine\`) against the number of actions in the Cedar schema`, columns: ['rules', 'actions declared', 'rules per action', 'policy text KB', 'schema text KB', 'load ms (min of 2)', 'x previous row'], rows: [] };
+  res.tables = [table];
+  res.metrics = {};
+  const load = (spec: WorkloadSpec): { ms: number; policyKB: number; schemaKB: number } => {
+    const src = { policies: policies(spec), schema: cedarSchema(spec), eventSchema: eventSchema(spec) };
+    let best = Infinity;
+    for (let k = 0; k < 2; k++) {
+      const t = now();
+      buildEngine(src);
+      best = Math.min(best, now() - t);
+    }
+    return { ms: best, policyKB: src.policies.length / 1024, schemaKB: src.schema.length / 1024 };
+  };
+  const points: { x: number; y: number }[] = [];
+  const perAction = sc.quick ? [200, 40, 10] : [1000, 200, 50, 20, 10];
+  let previous: number | undefined;
+  for (const rulesPerAction of perAction) {
+    const actions = rules / rulesPerAction;
+    io.phase(`load: ${rules} rules over ${actions} actions`);
+    const r = load({ ...DEFAULT_SPEC, rules, rulesPerAction });
+    table.rows.push([rules, actions, rulesPerAction, Math.round(r.policyKB), Math.round(r.schemaKB), round(r.ms, 1), previous === undefined ? '' : `${(r.ms / previous).toFixed(1)}x`]);
+    points.push({ x: actions, y: r.ms });
+    res.metrics[`loadMs@${rules}rules/${actions}actions`] = round(r.ms, 1);
+    previous = r.ms;
+    io.partial(res);
+  }
+  // Is it the actions themselves, or the rules on them? Ten rules, and the largest schema.
+  const most = rules / perAction[perAction.length - 1]!;
+  for (const declared of [1, most]) {
+    io.phase(`load: 10 rules, ${declared} actions declared`);
+    const r = load({ ...DEFAULT_SPEC, rules: 10, declaredActions: declared });
+    table.rows.push([10, declared, declared === 1 ? 10 : 'ten on one action, the rest unused', Math.round(r.policyKB), Math.round(r.schemaKB), round(r.ms, 1), '']);
+    res.metrics[`loadMs@10rules/${declared}actions`] = round(r.ms, 1);
+    io.partial(res);
+  }
+  const exponent = growthExponent(points.slice(-3));
+  res.metrics['actionsExponent'] = round(exponent);
+  res.notes.push(`with ${rules.toLocaleString('en-US')} rules, load time grows like (number of actions)^${round(exponent)} over the largest three action counts`);
+  const unused = res.metrics[`loadMs@10rules/${most}actions`]!, small = res.metrics[`loadMs@10rules/1actions`]!;
+  res.notes.push(`ten rules load in ${small} ms under a schema of one action and in ${unused} ms under one that declares ${most.toLocaleString('en-US')}: ${unused > small * 20 ? 'the schema\'s actions cost time on their own' : 'declared actions cost little on their own; the time goes where rules and actions meet'}`);
 }
 
 // ---------------------------------------------------------------- like
@@ -444,6 +580,8 @@ export function runProbe(sc: ProbeScenario, io: Reporter): ScenarioResult {
   if (sc.probe === 'step-budget') stepBudget(sc, res, io);
   else if (sc.probe === 'like') like(sc, res, io);
   else if (sc.probe === 'rule-limit') ruleLimit(sc, res, io);
+  else if (sc.probe === 'rescan-read') rescanRead(sc, res, io);
+  else if (sc.probe === 'load-actions') loadActions(sc, res, io);
   else if (sc.probe === 'nesting') nesting(sc, res, io);
   else historyLimit(sc, res, io);
   res.wallMs = Math.round(now() - started);

@@ -50,6 +50,8 @@ export interface WorkloadSpec {
   shape: 'wide' | 'dense';
   /** `wide` only: rules on each action, so `rules / rulesPerAction` actions. Default 10. */
   rulesPerAction?: number;
+  /** Declare at least this many actions in the Cedar schema, whether or not a rule names them. */
+  declaredActions?: number;
   mix: Mix;
   windows: Windows;
   /**
@@ -103,7 +105,7 @@ const duration = (s: number): string => (s % 86400 === 0 ? `${s / 86400}d` : s %
 
 const agents = (spec: WorkloadSpec): number => (spec.pin === 'principal' ? 1 : spec.agentsPerKey);
 const perAction = (spec: WorkloadSpec): number => spec.rulesPerAction ?? 10;
-export const toolCount = (spec: WorkloadSpec): number => (spec.shape === 'dense' ? 1 : Math.max(1, Math.ceil(spec.rules / perAction(spec))));
+export const toolCount = (spec: WorkloadSpec): number => Math.max(spec.declaredActions ?? 1, spec.shape === 'dense' ? 1 : Math.ceil(spec.rules / perAction(spec)));
 const hotTools = (spec: WorkloadSpec): number => Math.min(HOT_TOOLS, toolCount(spec));
 
 // ---------------------------------------------------------------- schemas
