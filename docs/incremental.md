@@ -380,10 +380,12 @@ decided from an index. What bounds one key is what bounds it in the database,
 `historyLimit` and `maxWindowBytes`, and the defaults hold two keys at those
 limits. Memory is therefore bounded by the larger of the cache's bounds and
 one key at its limits (plus the windows of decisions in flight, which exist
-with or without the cache). In memory a cached event and its share of the
-index took about 1.6 kB of heap in the measurements below, against about
-BYTES_PER_EVENT bytes stored: size `maxEvents` and `maxBytes` for the keys that
-are busy at the same time with that ratio in mind.
+with or without the cache). A cached event and its share of the index took
+about 1,800 bytes of heap where its stored form is 387 bytes (measured on
+20,000 events of the shape the measurements below use): a cache full to the
+default `maxEvents` with such events is about 360 MB of heap. Size
+`maxEvents` and `maxBytes` for the keys that are busy at the same time and
+for the memory the process has, with that ratio in mind.
 
 ### What is cached, and what is read every time
 
@@ -626,7 +628,7 @@ small index).
 ### Out of steps
 
 Policies built to exhaust the budget (three nested windows over 3,000 events)
-are denied after 81 to 154 ms under the default budget, by either evaluator.
+are denied after 78 to 214 ms under the default budget across the runs, by either evaluator.
 The three reproducers of the budget finding, which ran for 447 s, 14 s and 43
 s before, now end in 0.1 s (a budget deny), 0.03 s (the right answer, in
 linear time) and 0.1 s (a budget deny).
@@ -638,7 +640,9 @@ A local PostgreSQL 16 test cluster as `scripts/pg-test-cluster.sh` sets it up,
 real one adds its commit latency to every figure. One key, four rules,
 decisions one at a time; the database stamps events with its own clock, so
 nothing expires during the run and each measured decision adds an event.
-`cache.maxEvents` is raised so the key fits.
+(When these rows were measured the cache's default held 50,000 events and a
+larger key was not cached, so `cache.maxEvents` was raised; now the key used
+last always stays and the rows need nothing raised but `historyLimit`.)
 
 | Live events on the key | Cache on p50 | Cache on p99 | Cache off p50 | Cache off p99 | First decision after another engine wrote to the key |
 |---:|---:|---:|---:|---:|---:|
@@ -659,9 +663,35 @@ time spent waiting for that thread, and throughput is the figure to read.
 |---|---|---:|---:|---:|
 | 10 to 13 events | on (default bounds) | 3.4 | 8.2 | 4,100 |
 | 10 to 13 events | off | 6.8 | 17 | 2,200 |
-| 50 to 66 events | on, `maxEvents` 1,000,000 | 6.0 | 24 | 2,200 |
-| 50 to 66 events | on (default bounds: the 132,000 events do not fit in 50,000, so the cache evicts constantly) | 8.8 to 12 | 19 to 32 | 1,200 to 1,700 |
-| 50 to 66 events | off | 15 to 18 | 29 to 47 | 800 to 1,000 |
+| 50 to 66 events | on (default bounds; all 132,000 events held, none evicted) | 3.7 | 8.8 | 3,900 |
+| 50 to 66 events | off | 14 | 24 | 1,100 |
+
+The last two rows are from one run at a load average of 7 to 9, after the
+cache's default bounds became 200,000 events and 128 MiB. Under the earlier
+default of 50,000 events the same working set did not fit and the cache
+evicted constantly (p50 8.8 to 12 ms, 1,200 to 1,700 decisions a second);
+the same run with the cache off gave p50 15 to 18 ms on a busier machine.
+
+### After the engine hardening
+
+The tables above were measured before this work was rebased onto the engine
+hardening (per-event snapshots and bounds, per-key limits, history gaps).
+Two rows were measured again on the rebased code, alternating with the
+earlier build on the same machine at a load average of 10 to 12:
+
+| Row | Before | After |
+|---|---|---|
+| In memory, 100,000 events, four rules, indexed | p50 0.025 to 0.026 ms, p99 0.046 ms | p50 0.031 to 0.037 ms, p99 0.051 to 0.123 ms |
+| Postgres, 10,000 events, cache on | p50 0.70 to 0.71 ms, p99 1.9 to 2.0 ms | p50 0.70 to 0.80 ms, p99 1.4 to 2.2 ms |
+
+The in-memory difference is the work the hardening does on every call before
+the decision (the event is copied and measured once at entry): a `process`
+call with one unconditional permit and no temporal condition took 9.1
+microseconds before either change, 12.0 with the hardening alone, 10.5 with
+incremental evaluation alone and 13.2 with both (best of 24 runs of 100,000
+calls each). Through Postgres it disappears in the round trips. A retained
+event now takes about 1,930 bytes of heap in the in-memory store (1,600
+before).
 
 ## Limits
 

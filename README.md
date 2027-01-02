@@ -147,7 +147,8 @@ none of them drops history to make room.
 | `maxEventBytes` | 1 MiB | One event. (One event also holds at most 100,000 values, 16 Mi string characters and 128 levels of nesting, whatever this is set to: the reference's bounds.) |
 | `maxWindowBytes` | 64 MiB | The events of one partition key, which is what a decision on it reads. |
 | `new MemoryStore({ maxEvents, maxBytes })` | 1,000,000 events, 1 GiB | The in-memory store over all keys. |
-| `stepBudget` | 5,000,000 | Temporal evaluation steps of one decision. Exhausted: a deny with `code: 'step-budget'`. |
+| `stepBudget` | 500,000 | All the work of evaluating one decision, in steps ([docs/incremental.md](docs/incremental.md#the-step-budget)). Exhausted: a deny with `code: 'step-budget'`. |
+| `cache: { maxEvents, maxBytes, maxKeys }` (Postgres engine) | 200,000 events, 128 MiB, 5,000 keys | The decoded events each process caches, over all keys; the least recently used go first, and the key used last always stays. |
 | `maxPendingPerKey`, `maxPending` | 1,000 and 10,000 | `processAsync` decisions waiting for a provider, per key and in all. Over: recorded and denied at once, `code: 'queue-full'`. |
 
 Declare `max_horizon` in the event schema: it is what lets old events be
@@ -270,7 +271,7 @@ reference keeps is not in history here, and what follows from that.
   here. The request itself is denied in every case.
 - **Limits.** One partition key holds at most `historyLimit` events and
   `maxWindowBytes` bytes, one event at most `maxEventBytes`, and a decision
-  takes at most `stepBudget` temporal steps. The reference has none of the
+  takes at most `stepBudget` steps. The reference has none of the
   first three (it bounds one event's values, string length and nesting, which
   are applied here too) and bounds evaluation differently. A request stopped
   by a limit is denied with the reason; a history-only event stopped by one is
