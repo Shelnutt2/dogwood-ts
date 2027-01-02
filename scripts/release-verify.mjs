@@ -333,8 +333,9 @@ export async function verifyRelease(options) {
 }
 
 /**
- * The content of a Node installation, as the workflows measure it (TOOLCHAIN_SCRIPT
- * in check-workflows.mjs): the SHA-256 of the `node` binary, and for the npm that
+ * The content of a Node installation that is already unpacked (the workflows compare
+ * the archive instead, before they unpack it: TOOLCHAIN_SCRIPT in
+ * check-workflows.mjs): the SHA-256 of the `node` binary, and for the npm that
  * ships beside it the SHA-256 of the list `sha256sum` prints for every file,
  * sorted by path as bytes.
  * @param {string} [nodeBinary] Defaults to the Node running this.
@@ -499,7 +500,7 @@ async function main() {
     finish(found.problems, false);
     console.log(`node ${found.node}\nnpm  ${found.npmDir} (${found.files} files)\n`);
     // This describes the installation of the Node running it: its own npm, whatever `npm` the PATH has.
-    console.log(`  '${process.version.replace(/^v/, '')}': {\n    npm: '${found.npmVersion ?? 'unknown'}',\n    nodeSha256: '${found.nodeSha256}',\n    npmSha256: '${found.npmSha256}',\n  },`);
+    console.log(`  '${process.version.replace(/^v/, '')}': {\n    npm: '${found.npmVersion ?? 'unknown'}',\n    archiveSha256: '<the signed SHASUMS256.txt has it>',\n    nodeSha256: '${found.nodeSha256}',\n    npmSha256: '${found.npmSha256}',\n  },`);
     const compared = toolchainProblems({ digests: () => found, npm: false });
     console.log(`\nrelease-verify: ${compared.note}`);
     finish(compared.problems, false);

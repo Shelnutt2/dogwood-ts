@@ -1,21 +1,27 @@
-# The release path, and nothing else. ENFORCED: the ruleset on main requires a
-# code owner's approving review (require_code_owner_review), so a pull request
-# that touches one of the files below cannot merge until the owner approves
-# it, whatever its checks say. GitHub does not count an author's approval of
-# their own pull request.
+# The release path, and nothing else. The ruleset on main requires a code
+# owner's approving review (require_code_owner_review) of a pull request that
+# touches one of the files below, but GitHub asks for it only when somebody
+# else wrote the pull request. One opened from the owner's own account is not
+# held back: it merges once its checks pass, without any review. This was
+# tried (docs/repo-settings.md, "The release path is owned").
 #
-# Why the set is this narrow. Today every pull request, including every one an
-# agent session opens, is authored by the owner's account. A pull request by
-# the owner that touches an owned file therefore cannot merge at all: the
-# release path is frozen until agent pull requests have an author of their
-# own (docs/repo-settings.md, "A separate identity for agent sessions"), or
-# until the owner lifts the rule himself. Owning more than the release path
-# would freeze ordinary work with it.
+# So today this list stops other authors, Dependabot among them, and not an
+# agent session that acts as the owner. What stands there is a rule agents are
+# given (CLAUDE.md: never merge a change to these files without the owner's
+# go-ahead for that pull request), a notice on the pull request, and the
+# owner's second factor on npm. The list binds agents once they have an
+# account of their own, which is required before the first release
+# (docs/repo-settings.md, "A separate identity for agent sessions").
+#
+# Why the set is this narrow. These are the files that decide what the job
+# with the publishing identity does. The rest of .github/ and scripts/ follows
+# when agent pull requests have their own author (the list at the end).
 #
 # Why these three are the whole release path. The one job that holds
 # `id-token: write` is `publish` in release.yml. It checks nothing out and
-# runs no file of the repository: two actions pinned to commits, and scripts
-# written in release.yml itself. So release.yml alone decides what that job
+# runs no file of the repository: one action pinned to a commit, a Node and npm
+# compared with a committed digest before they run, and scripts written in
+# release.yml itself. So release.yml alone decides what that job
 # executes. release-shape.json is the reviewed copy the checker compares it
 # with, and this file is the list. scripts/check-workflows.mjs requires each
 # line below (OWNED_PATHS) and refuses any other line that could match one of

@@ -51,35 +51,31 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
 
-      - name: Set up Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24.24.0
-          package-manager-cache: false
-
-      # What was installed, by content: a version string is only what a binary says
-      # about itself. The digests are TOOLCHAINS in scripts/check-workflows.mjs.
-      - name: Check the content of the installed Node and npm
+      # nodejs.org's archive, by content: its SHA-256 is compared before anything in
+      # it is unpacked or run. Not actions/setup-node, which runs the node and npm it
+      # installed before a later step could check them. The digests are TOOLCHAINS in
+      # scripts/check-workflows.mjs.
+      - name: Install Node
         env:
           EXPECTED_NODE: v24.24.0
           EXPECTED_NPM: 11.21.3
-          EXPECTED_NODE_SHA256: 33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f
-          EXPECTED_NPM_SHA256: 3ec2d2acf726751b19376ffa725ff434bd72e073feeb35e51969b76c25014c27
+          NODE_ARCHIVE_SHA256: e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
-          node_bin="$(readlink -f "$(command -v node)")"
-          npm_dir="$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")"
-          [ "$npm_dir" = "$(dirname "$(dirname "$node_bin")")/lib/node_modules/npm" ] || fail "npm at $npm_dir is not the npm that ships next to $node_bin"
-          [ -z "$(find "$npm_dir" ! -type f ! -type d -print -quit)" ] || fail "$npm_dir holds something that is neither a file nor a directory"
-          node_sha256="$(sha256sum "$node_bin" | cut -d " " -f 1)"
-          npm_sha256="$(cd "$npm_dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d " " -f 1)"
-          echo "node $node_bin: sha256 $node_sha256"
-          echo "npm  $npm_dir: sha256 $npm_sha256 (of the sha256sum of every file, sorted by path)"
-          [ "$node_sha256" = "$EXPECTED_NODE_SHA256" ] || fail "the node binary is not the one pinned for $EXPECTED_NODE (sha256 $EXPECTED_NODE_SHA256)"
-          [ "$npm_sha256" = "$EXPECTED_NPM_SHA256" ] || fail "the npm directory is not the one pinned for npm $EXPECTED_NPM (digest $EXPECTED_NPM_SHA256)"
-          [ "$(node --version)" = "$EXPECTED_NODE" ] || fail "Node is $(node --version), and this job is pinned to $EXPECTED_NODE"
-          [ "$(npm --version)" = "$EXPECTED_NPM" ] || fail "npm is $(npm --version), and this job is pinned to $EXPECTED_NPM"
+          name="node-$EXPECTED_NODE-linux-x64"
+          dir="$(mktemp -d "$RUNNER_TEMP/toolchain.XXXXXXXX")"
+          curl --disable --fail --silent --show-error --proto "=https" --tlsv1.2 --retry 3 --max-time 120 --output "$dir/$name.tar.xz" "https://nodejs.org/dist/$EXPECTED_NODE/$name.tar.xz"
+          found="$(sha256sum "$dir/$name.tar.xz" | cut -d " " -f 1)"
+          echo "$name.tar.xz: sha256 $found"
+          [ "$found" = "$NODE_ARCHIVE_SHA256" ] || fail "the archive is not the one pinned for Node $EXPECTED_NODE (sha256 $NODE_ARCHIVE_SHA256). Nothing in it was unpacked or run"
+          tar -xJf "$dir/$name.tar.xz" --no-same-owner -C "$dir"
+          bin="$dir/$name/bin"
+          node_version="$("$bin/node" --version)"
+          [ "$node_version" = "$EXPECTED_NODE" ] || fail "Node is $node_version, and this job is pinned to $EXPECTED_NODE"
+          npm_version="$(PATH="$bin:$PATH" npm --version)"
+          [ "$npm_version" = "$EXPECTED_NPM" ] || fail "npm is $npm_version, and this job is pinned to $EXPECTED_NPM"
+          echo "$bin" >> "$GITHUB_PATH"
 
       # A notice in the log, as an annotation and in the job summary: which
       # files this pull request touches that CODEOWNERS gives to the owner

@@ -83,31 +83,35 @@ export const OIDC_JOB = 'publish';
 export const OIDC_ENVIRONMENT = 'npm-publish';
 /** The jobs the publish job must wait for: two independent builds of the tarball. */
 export const OIDC_NEEDS = ['build', 'rebuild'];
-/** The only actions the publish job may use. */
-export const OIDC_ACTIONS = ['actions/setup-node', 'actions/download-artifact'];
+/** The only actions the publish job may use. Not `actions/setup-node`: TOOLCHAIN_SCRIPT says why. */
+export const OIDC_ACTIONS = ['actions/download-artifact'];
 
 /** Runner labels, exactly. A label that only looks GitHub-hosted (`ubuntu-internal`) could be self-hosted. */
 export const RUNNERS = ['ubuntu-24.04'];
 
 /**
  * The exact Node versions a job may install, each with the npm it bundles and
- * the content of both on linux-x64: the SHA-256 of the `node` binary, and a
- * digest of npm's whole directory (the SHA-256 of `sha256sum`'s output for
- * every file in it, sorted by path). The first is the release toolchain (its
- * npm stages the package); the second is the oldest Node that package.json
- * "engines" admits. A job that installs one must check its content in the
- * next step (TOOLCHAIN_SCRIPT), before anything runs on it. docs/releasing.md
- * records where these digests came from and how to move them.
- * @type {Record<string, { npm: string, nodeSha256: string, npmSha256: string }>}
+ * its content on linux-x64. `archiveSha256` is the SHA-256 of nodejs.org's
+ * `node-v<version>-linux-x64.tar.xz`: the one the workflows compare, before
+ * they unpack or run anything (TOOLCHAIN_SCRIPT). `nodeSha256` (the `node`
+ * binary) and `npmSha256` (the SHA-256 of `sha256sum`'s output for every file
+ * of npm's directory, sorted by path) describe the same archive unpacked;
+ * scripts/release-verify.mjs compares a Node already installed with them.
+ * The first version is the release toolchain (its npm stages the package);
+ * the second is the oldest Node that package.json "engines" admits.
+ * docs/releasing.md records where these digests came from and how to move them.
+ * @type {Record<string, { npm: string, archiveSha256: string, nodeSha256: string, npmSha256: string }>}
  */
 export const TOOLCHAINS = {
   '24.24.0': {
     npm: '11.21.3',
+    archiveSha256: 'e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17',
     nodeSha256: '33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f',
     npmSha256: '3ec2d2acf726751b19376ffa725ff434bd72e073feeb35e51969b76c25014c27',
   },
   '22.0.0': {
     npm: '10.5.1',
+    archiveSha256: '9122e50f2642afd5f6078cafd1f52ede60fc464284384f05c18a04d13d07ae5a',
     nodeSha256: '0570891fc6e07540b25f18b753445fc16d4428b8a894cca5cf9805c2feee230f',
     npmSha256: 'e0a237fd3e2e9d35b5f58fcdc811c1f4d06e1dadaf4c7520ddee8496cdd6bcff',
   },
@@ -115,31 +119,45 @@ export const TOOLCHAINS = {
 export const NODE_PINS = Object.keys(TOOLCHAINS);
 
 /**
- * The step that must follow every `actions/setup-node` with a pinned version:
- * exactly this script, with exactly the four variables toolchainEnv gives.
- * It hashes the files first and runs `node` and `npm` only after they match.
+ * The one way a job gets a pinned Node: a step that is exactly this script,
+ * with exactly the variables toolchainEnv gives. It compares nodejs.org's
+ * archive with the committed SHA-256 before it unpacks it, so every file of
+ * the toolchain is covered and nothing of it has run by then; the tools that
+ * do the comparing are the runner's own, because the toolchain is not on the
+ * PATH yet.
+ *
+ * `actions/setup-node` cannot give that. It runs `node --version`, `npm
+ * --version` and `yarn --version` from what it installed before it returns,
+ * so a check in the next step comes after the code it checks has run, in the
+ * `publish` job beside the OIDC token. It is allowed only for the release
+ * lines of the test matrix (rule `node-version`).
+ *
+ * The script writes GITHUB_PATH and, in the `publish` job, fetches from
+ * nodejs.org and unpacks. The rules against those (`env-file`,
+ * `publish-job`) make an exception for this text, character for character.
  */
 export const TOOLCHAIN_SCRIPT = [
   'set -euo pipefail',
   'fail() { echo "::error::$1"; exit 1; }',
-  'node_bin="$(readlink -f "$(command -v node)")"',
-  'npm_dir="$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")"',
-  '[ "$npm_dir" = "$(dirname "$(dirname "$node_bin")")/lib/node_modules/npm" ] || fail "npm at $npm_dir is not the npm that ships next to $node_bin"',
-  '[ -z "$(find "$npm_dir" ! -type f ! -type d -print -quit)" ] || fail "$npm_dir holds something that is neither a file nor a directory"',
-  'node_sha256="$(sha256sum "$node_bin" | cut -d " " -f 1)"',
-  'npm_sha256="$(cd "$npm_dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d " " -f 1)"',
-  'echo "node $node_bin: sha256 $node_sha256"',
-  'echo "npm  $npm_dir: sha256 $npm_sha256 (of the sha256sum of every file, sorted by path)"',
-  '[ "$node_sha256" = "$EXPECTED_NODE_SHA256" ] || fail "the node binary is not the one pinned for $EXPECTED_NODE (sha256 $EXPECTED_NODE_SHA256)"',
-  '[ "$npm_sha256" = "$EXPECTED_NPM_SHA256" ] || fail "the npm directory is not the one pinned for npm $EXPECTED_NPM (digest $EXPECTED_NPM_SHA256)"',
-  '[ "$(node --version)" = "$EXPECTED_NODE" ] || fail "Node is $(node --version), and this job is pinned to $EXPECTED_NODE"',
-  '[ "$(npm --version)" = "$EXPECTED_NPM" ] || fail "npm is $(npm --version), and this job is pinned to $EXPECTED_NPM"',
+  'name="node-$EXPECTED_NODE-linux-x64"',
+  'dir="$(mktemp -d "$RUNNER_TEMP/toolchain.XXXXXXXX")"',
+  'curl --disable --fail --silent --show-error --proto "=https" --tlsv1.2 --retry 3 --max-time 120 --output "$dir/$name.tar.xz" "https://nodejs.org/dist/$EXPECTED_NODE/$name.tar.xz"',
+  'found="$(sha256sum "$dir/$name.tar.xz" | cut -d " " -f 1)"',
+  'echo "$name.tar.xz: sha256 $found"',
+  '[ "$found" = "$NODE_ARCHIVE_SHA256" ] || fail "the archive is not the one pinned for Node $EXPECTED_NODE (sha256 $NODE_ARCHIVE_SHA256). Nothing in it was unpacked or run"',
+  'tar -xJf "$dir/$name.tar.xz" --no-same-owner -C "$dir"',
+  'bin="$dir/$name/bin"',
+  'node_version="$("$bin/node" --version)"',
+  '[ "$node_version" = "$EXPECTED_NODE" ] || fail "Node is $node_version, and this job is pinned to $EXPECTED_NODE"',
+  'npm_version="$(PATH="$bin:$PATH" npm --version)"',
+  '[ "$npm_version" = "$EXPECTED_NPM" ] || fail "npm is $npm_version, and this job is pinned to $EXPECTED_NPM"',
+  'echo "$bin" >> "$GITHUB_PATH"',
 ].join('\n');
 
 /** The `env:` of the toolchain step for one pinned Node. @param {string} version @returns {Record<string, string>} */
 export function toolchainEnv(version) {
-  const pinned = /** @type {{ npm: string, nodeSha256: string, npmSha256: string }} */ (TOOLCHAINS[version]);
-  return { EXPECTED_NODE: `v${version}`, EXPECTED_NPM: pinned.npm, EXPECTED_NODE_SHA256: pinned.nodeSha256, EXPECTED_NPM_SHA256: pinned.npmSha256 };
+  const pinned = /** @type {{ npm: string, archiveSha256: string }} */ (TOOLCHAINS[version]);
+  return { EXPECTED_NODE: `v${version}`, EXPECTED_NPM: pinned.npm, NODE_ARCHIVE_SHA256: pinned.archiveSha256 };
 }
 /** Release lines the test matrix may float on (`node-version: ${{ matrix.node }}`). */
 export const NODE_MATRIX = ['22', '24', '26'];
@@ -178,7 +196,7 @@ export const WORKFLOWS = {
 const NAME = /^[a-z0-9][a-z0-9-]*$/;
 const RELATIVE_FILE = /^[A-Za-z0-9_][A-Za-z0-9_-]*(?:\/[A-Za-z0-9_][A-Za-z0-9._-]*)*(?:\.[a-z0-9]+)?$/;
 const ARTIFACT_PATH = Symbol('a literal path inside the workspace');
-const NODE_VERSION = Symbol('a pinned Node version');
+const NODE_VERSION = Symbol('a release line of the test matrix');
 
 /**
  * Every action that may be used, and every input each may be given. The
@@ -262,7 +280,7 @@ export const ENV_NAMES = new Set([
   'GH_TOKEN', // only for `${{ github.token }}`, only in a step of a job whose scripts are pinned
   'RESULTS',
   'ZIZMOR_VERSION', 'ZIZMOR_SHA256', 'ACTIONLINT_VERSION', 'ACTIONLINT_SHA256',
-  'EXPECTED_NODE', 'EXPECTED_NPM', 'EXPECTED_NODE_SHA256', 'EXPECTED_NPM_SHA256',
+  'EXPECTED_NODE', 'EXPECTED_NPM', 'NODE_ARCHIVE_SHA256',
   'BUILD_SHA256', 'REBUILD_SHA256',
 ]);
 const ENV_PREFIX = /^DOGWOOD_[A-Z0-9_]+$/;
@@ -288,7 +306,7 @@ export const PINNED_JOBS = {
   // security-events: write, to upload the Scorecard results. Actions only, no script.
   'scorecard.yml#upload': 'fd8d20d59074c73a8532b4a4e089b331fdd953cbb04d6a8508a9ff8144cdf4b2',
   // Runs this checker. A guard job.
-  'workflow-lint.yml#invariants': '2e3f534164f4705afd4b0042a127324743b3a31b392a778c84a29f46125893df',
+  'workflow-lint.yml#invariants': 'd7fcf2e34338c5cd2cbbc4ee9494bd2af797d7406a9ffd5644e129f292c68f17',
   // The read-only workflow token goes to zizmor, a binary this job downloads and verifies by SHA-256. Also a guard job.
   'workflow-lint.yml#zizmor': 'da4fd199e1c2f9f6d7b283139b81eb51b1c8edfe6fdee699933cfe9584b9150e',
   // A guard job: how actionlint is run decides what it can be told to overlook.
@@ -1194,14 +1212,10 @@ export function checkWorkflow(file, text, options = {}) {
     for (const [index, step] of steps.items.entries()) {
       if (step.type !== 'map') { report(step.line, 'structure', 'a step must be a mapping'); continue; }
       checkKeys(step, STEP_KEYS, 'step');
-      // A pinned Node is checked by content in the very next step, before anything runs on it.
-      const installs = /^actions\/setup-node@/.test(str(get(step, 'uses')) ?? '') ? str(get(get(step, 'with'), 'node-version')) : undefined;
-      if (installs !== undefined && Object.hasOwn(TOOLCHAINS, installs)) {
-        const next = steps.items[index + 1];
-        const script = next?.type === 'map' ? str(get(next, 'run')) : undefined;
-        if (script !== TOOLCHAIN_SCRIPT || !matches(get(next, 'env'), toolchainEnv(installs)) || get(next, 'if')) {
-          report(next?.line ?? step.line, 'toolchain', `the step after \`actions/setup-node\` with node-version ${installs} must check what was installed: a \`run:\` that is exactly TOOLCHAIN_SCRIPT in scripts/check-workflows.mjs, with \`env:\` exactly ${JSON.stringify(toolchainEnv(installs))} (TOOLCHAINS), and no \`if:\`. A version string is only what a binary says about itself`);
-        }
+      // The step that installs a pinned Node has that script, one pinned version's variables, and no condition.
+      const installs = str(get(step, 'run')) === TOOLCHAIN_SCRIPT;
+      if (installs && (get(step, 'if') || !NODE_PINS.some((version) => matches(get(step, 'env'), toolchainEnv(version))))) {
+        report(step.line, 'toolchain', `the step that installs the pinned Node must have no \`if:\`, and \`env:\` exactly one of ${NODE_PINS.map((version) => JSON.stringify(toolchainEnv(version))).join(' or ')} (TOOLCHAINS in scripts/check-workflows.mjs)`);
       }
       for (const key of ['name', 'id', 'if', 'uses']) {
         const value = get(step, key);
@@ -1223,12 +1237,12 @@ export function checkWorkflow(file, text, options = {}) {
         const problem = dumpProblem(run.value);
         if (problem) report(run.line, 'env-dump', `this script has ${problem}. No shell tracing and no environment dumps (BRIEF.md "Hygiene"); this check is a lint over common spellings, so it also fires on a comment that mentions one`);
         if (NPM_CONFIG.test(run.value)) report(run.line, 'npm-config', 'scripts do not write or redirect npm configuration (an .npmrc, `npm config`, `npm login`, `--userconfig`, or a registry other than https://registry.npmjs.org/). A lint over common spellings');
-        if (name === OIDC_WORKFLOW && job.key === OIDC_JOB) {
+        if (name === OIDC_WORKFLOW && job.key === OIDC_JOB && !installs) {
           for (const problem of publishScriptProblems(run.value)) {
             report(run.line, 'publish-job', `in the ${OIDC_JOB} job, ${problem}. Nothing of the repository runs in the job that holds \`id-token: write\`: no checkout, no fetched content, no file from the tarball; what it needs is written in ${OIDC_WORKFLOW} itself`);
           }
         }
-        if (/\bGITHUB_(?:ENV|PATH)\b/.test(run.value)) report(run.line, 'env-file', 'scripts do not write GITHUB_ENV or GITHUB_PATH: that changes the environment of every later step, including variables a shell reads');
+        if (!installs && /\bGITHUB_(?:ENV|PATH)\b/.test(run.value)) report(run.line, 'env-file', 'scripts do not write GITHUB_ENV or GITHUB_PATH: that changes the environment of every later step, including variables a shell reads');
       }
       if (uses) checkUses(uses, inputs, job.key, matrix);
     }
@@ -1296,8 +1310,8 @@ export function checkWorkflow(file, text, options = {}) {
         }
       } else if (rule === NODE_VERSION) {
         const floating = value === '${{ matrix.node }}' && (matrix['node'] ?? []).length > 0 && (matrix['node'] ?? []).every((line) => NODE_MATRIX.includes(line));
-        if (!floating && !NODE_PINS.includes(value)) {
-          report(input.line, 'node-version', `node-version must be an exact pinned version (${NODE_PINS.join(' or ')}; NODE_PINS in scripts/check-workflows.mjs), or \`\${{ matrix.node }}\` over the release lines ${NODE_MATRIX.join(', ')} in a test matrix`);
+        if (!floating) {
+          report(input.line, 'node-version', `actions/setup-node may only be given \`\${{ matrix.node }}\` over the release lines ${NODE_MATRIX.join(', ')} in a test matrix. A pinned version (${NODE_PINS.join(' or ')}) is installed by the step TOOLCHAIN_SCRIPT in scripts/check-workflows.mjs: setup-node runs what it installed before anything can check it`);
         }
       } else if (Array.isArray(rule) ? !rule.includes(value) : !(/** @type {RegExp} */ (rule)).test(value)) {
         report(input.line, 'action-inputs', `${written}: the input \`${input.key}\` may not be ${JSON.stringify(value)} (allowed: ${Array.isArray(rule) ? rule.join(', ') : String(rule)})`);

@@ -26,9 +26,9 @@ const pin = (action) => {
   const [version, sha] = Object.entries(ACTION_COMMITS[action.split('/').slice(0, 2).join('/')])[0];
   return `${action}@${sha} # ${version}`;
 };
-/** The step that must follow a pinned Node, as YAML. */
+/** The step that installs a pinned Node, as YAML. */
 const toolchainStep = (version, script = TOOLCHAIN_SCRIPT, env = toolchainEnv(version)) => [
-  '      - name: Check the content of the installed Node and npm',
+  '      - name: Install the pinned Node',
   '        env:',
   ...Object.entries(env).map(([key, value]) => `          ${key}: ${value}`),
   '        run: |',
@@ -132,13 +132,17 @@ const TRIGGERS = 'on:\n  pull_request:\n  push:\n    branches:\n      - main\n';
 const TITLE = 'DOGWOOD_TITLE: ${{ github.event.pull_request.number }}';
 const PUBLISH_AT = RELEASE.indexOf('  publish:\n');
 const STAGE = 'npm stage publish "$file" --provenance --access public --ignore-scripts --tag "$dist_tag" --registry https://registry.npmjs.org/';
-const PUBLISH_SETUP = `      # Only for the pinned npm. Staged publishing needs npm 11.15.0 or later.
-      - name: Set up the pinned Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+const PUBLISH_SETUP = toolchainStep('24.24.0');
+/** Changes the publish job only: the build job has a step with the same text. */
+const publish = (from, to) => RELEASE.slice(0, PUBLISH_AT) + swap(RELEASE.slice(PUBLISH_AT), from, to);
+/** The matrix Node of CI, replaced by something else. */
+const MATRIX_NODE = `      - name: Set up Node
+        uses: ${pin('actions/setup-node')}
         with:
-          node-version: 24.24.0
+          node-version: \${{ matrix.node }}
           package-manager-cache: false
 `;
+const node = (to) => ci(MATRIX_NODE, to);
 const PUBLISH_DOWNLOAD = `      - name: Download the tarball this run built
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -444,7 +448,7 @@ const BAD = [
   ['a publish job with contents: write', 'release-shape', 'release.yml', release('      id-token: write # the OIDC', '      contents: write\n      id-token: write # the OIDC')],
   ['a publish job without declared permissions', 'release-shape', 'release.yml', release('    permissions:\n      id-token: write # the OIDC token that npm trusted publishing exchanges and that signs provenance\n', '')],
   ['a publish job with a condition', 'release-shape', 'release.yml', release('    environment: npm-publish\n', '    environment: npm-publish\n    if: always()\n')],
-  ['a publish job that checks out the repository', 'release-shape', 'release.yml', release(PUBLISH_SETUP, `      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n${PUBLISH_SETUP}`)],
+  ['a publish job that checks out the repository', 'release-shape', 'release.yml', publish(PUBLISH_SETUP, `      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n${PUBLISH_SETUP}`)],
   ['a publish job that runs npm ci', 'release-shape', 'release.yml', release(`          ${STAGE}\n`, `          npm ci --ignore-scripts\n          ${STAGE}\n`)],
   ['a publish job that publishes directly', 'release-shape', 'release.yml', release(STAGE, STAGE.replace('npm stage publish', 'npm publish'))],
   ['a publish job that stages the directory, with lifecycle scripts', 'release-shape', 'release.yml', release(STAGE, 'npm stage publish --provenance --access public')],
@@ -453,9 +457,10 @@ const BAD = [
   ['an added step in the publish job', 'release-shape', 'release.yml', `${RELEASE}      - run: echo done\n`],
   ['another environment variable for a publish step', 'release-shape', 'release.yml', release('          REBUILD_SHA256: ${{ needs.rebuild.outputs.sha256 }}\n', '          REBUILD_SHA256: ${{ needs.rebuild.outputs.sha256 }}\n          DOGWOOD_X: y\n')],
   ['the rebuild digest taken from the build job', 'release-shape', 'release.yml', release('REBUILD_SHA256: ${{ needs.rebuild.outputs.sha256 }}', 'REBUILD_SHA256: ${{ needs.build.outputs.sha256 }}')],
-  ['another Node in the publish job', 'release-shape', 'release.yml', release(PUBLISH_SETUP, PUBLISH_SETUP.replace('24.24.0', '22.0.0'))],
-  ['another commit of setup-node in the publish job', 'release-shape', 'release.yml', release(PUBLISH_SETUP, PUBLISH_SETUP.replace('8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce', SHA))],
-  ['another version comment in the publish job', 'release-shape', 'release.yml', release(PUBLISH_SETUP, PUBLISH_SETUP.replace('v7.2.0', 'v7.2.1'))],
+  ['another Node in the publish job', 'release-shape', 'release.yml', publish(PUBLISH_SETUP, toolchainStep('22.0.0'))],
+  ['setup-node in the publish job, at the listed commit', 'release-shape', 'release.yml', publish(PUBLISH_SETUP, `      - uses: ${pin('actions/setup-node')}\n        with:\n          node-version: \${{ matrix.node }}\n          package-manager-cache: false\n`)],
+  ['another commit of an action in the publish job', 'release-shape', 'release.yml', publish(ACTION_COMMITS['actions/download-artifact']['v8.0.2'], SHA)],
+  ['another version comment in the publish job', 'release-shape', 'release.yml', publish('# v8.0.2', '# v8.0.3')],
   ['the publish job downloading another artifact', 'release-shape', 'release.yml', release('          name: npm-tarball\n          path: release-artifact\n', '          name: other\n          path: release-artifact\n')],
   ['publish steps in another order', 'release-shape', 'release.yml', `${release(PUBLISH_DOWNLOAD, '')}\n${PUBLISH_DOWNLOAD}`],
   ['a publish job without the staging-time check', 'release-shape', 'release.yml', RELEASE.slice(0, RELEASE.indexOf(STAGING_TIME)) + RELEASE.slice(RELEASE.indexOf(STAGE_STEP))],
@@ -464,9 +469,9 @@ const BAD = [
   ['a staging-time check that asks about another repository', 'release-shape', 'release.yml', release('"https://github.com/${GITHUB_REPOSITORY}.git"', '"https://github.com/${GITHUB_REPOSITORY}-fork.git"')],
   ['a staging-time check with a condition', 'release-shape', 'release.yml', release(STAGING_TIME, `${STAGING_TIME}        if: failure()\n`)],
   ['a staging-time check with a variable of its own', 'release-shape', 'release.yml', release(STAGING_TIME, `${STAGING_TIME}        env:\n          DOGWOOD_X: y\n`)],
-  ['a publish job whose Node digest was changed', 'release-shape', 'release.yml', RELEASE.slice(0, PUBLISH_AT) + swap(RELEASE.slice(PUBLISH_AT), `EXPECTED_NODE_SHA256: ${TOOLCHAINS['24.24.0'].nodeSha256}`, `EXPECTED_NODE_SHA256: ${'0'.repeat(64)}`)],
-  ['a publish job whose npm digest was changed', 'release-shape', 'release.yml', RELEASE.slice(0, PUBLISH_AT) + swap(RELEASE.slice(PUBLISH_AT), `EXPECTED_NPM_SHA256: ${TOOLCHAINS['24.24.0'].npmSha256}`, `EXPECTED_NPM_SHA256: ${'0'.repeat(64)}`)],
-  ['a publish job without the content check', 'release-shape', 'release.yml', RELEASE.slice(0, PUBLISH_AT) + RELEASE.slice(PUBLISH_AT).replace(/      # What was installed, by content[^]*?\n\n(?=      - name: Download the tarball)/, '')],
+  ['a publish job whose Node digest was changed', 'release-shape', 'release.yml', publish(`NODE_ARCHIVE_SHA256: ${TOOLCHAINS['24.24.0'].archiveSha256}`, `NODE_ARCHIVE_SHA256: ${'0'.repeat(64)}`)],
+  ['a publish job that runs the Node of the runner', 'release-shape', 'release.yml', publish(PUBLISH_SETUP, '      - run: node --version\n')],
+  ['a publish job that downloads before it installs the pinned Node', 'release-shape', 'release.yml', publish(PUBLISH_SETUP, '').replace(PUBLISH_DOWNLOAD, `${PUBLISH_DOWNLOAD}${PUBLISH_SETUP}\n`)],
   ['a longer timeout for the publish job', 'release-shape', 'release.yml', release('    timeout-minutes: 10\n    environment', '    timeout-minutes: 300\n    environment')],
   ['a release with no publish job', 'release-shape', 'release.yml', RELEASE.slice(0, PUBLISH_AT)],
   ['a release with no rebuild job', 'release-shape', 'release.yml', RELEASE.slice(0, RELEASE.indexOf('  # The same tarball again')) + RELEASE.slice(PUBLISH_AT)],
@@ -488,16 +493,18 @@ const BAD = [
   ['a sub-action at a commit that is not its repository\'s', 'action-commit', 'codeql.yml', swap(CODEQL, `github/codeql-action/init@${ACTION_COMMITS['github/codeql-action']['v4.39.7']}`, `github/codeql-action/init@${SHA}`)],
   ['another commit of checkout in a pinned job', 'action-commit', 'workflow-lint.yml', LINT.replaceAll(ACTION_COMMITS['actions/checkout']['v7.0.1'], SHA)],
 
-  // A pinned Node is checked by content in the step after it is installed.
-  ['a pinned Node without the content check', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}', `          node-version: ${NODE_PINS[0]}`)],
-  ['a pinned Node as the last step of a job', 'toolchain', 'ci.yml', `${CI}      - uses: ${pin('actions/setup-node')}\n        with:\n          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n`],
-  ['a content check with another digest', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[0], TOOLCHAIN_SCRIPT, { ...toolchainEnv(NODE_PINS[0]), EXPECTED_NODE_SHA256: '0'.repeat(64) })}`)],
-  ['a content check with the digests of the other pinned version', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[1])}`)],
-  ['a content check with one changed character', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[0], TOOLCHAIN_SCRIPT.replace('= "$EXPECTED_NODE_SHA256" ]', '!= "$EXPECTED_NODE_SHA256" ]'))}`)],
-  ['a content check that does not stop the job', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[0], TOOLCHAIN_SCRIPT.replace('exit 1', 'true'))}`)],
-  ['a content check behind a condition', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[0]).replace('        env:\n', '        if: failure()\n        env:\n')}`)],
-  ['a content check after another step', 'toolchain', 'ci.yml', ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n      - run: echo first\n${toolchainStep(NODE_PINS[0])}`)],
-  ['the real tarball job without its content check', 'toolchain', 'ci.yml', REAL_CI.replace(/      # What was installed, by content[^]*?\n\n/, '')],
+  // A pinned Node is installed by one exact script, which compares it before it runs; never by setup-node.
+  ...NODE_PINS.map((version) => [`setup-node with the pinned version ${version}`, 'node-version', 'ci.yml', ci('          node-version: ${{ matrix.node }}', `          node-version: ${version}`)]),
+  ['the install step with another digest', 'toolchain', 'ci.yml', node(toolchainStep(NODE_PINS[0], TOOLCHAIN_SCRIPT, { ...toolchainEnv(NODE_PINS[0]), NODE_ARCHIVE_SHA256: '0'.repeat(64) }))],
+  ['the install step with the digest of the other pinned version', 'toolchain', 'ci.yml', node(toolchainStep(NODE_PINS[0], TOOLCHAIN_SCRIPT, { ...toolchainEnv(NODE_PINS[0]), NODE_ARCHIVE_SHA256: TOOLCHAINS[NODE_PINS[1]].archiveSha256 }))],
+  ['the install step with one variable more', 'toolchain', 'ci.yml', node(toolchainStep(NODE_PINS[0], TOOLCHAIN_SCRIPT, { ...toolchainEnv(NODE_PINS[0]), DOGWOOD_X: 'y' }))],
+  ['the install step behind a condition', 'toolchain', 'ci.yml', node(toolchainStep(NODE_PINS[0]).replace('        env:\n', '        if: failure()\n        env:\n'))],
+  // Only that text may write GITHUB_PATH. One character off, and it is a script like any other.
+  ['an install step that accepts any archive', 'env-file', 'ci.yml', node(toolchainStep(NODE_PINS[0], TOOLCHAIN_SCRIPT.replace('= "$NODE_ARCHIVE_SHA256" ]', '!= "$NODE_ARCHIVE_SHA256" ]')))],
+  ['an install step that does not stop the job', 'env-file', 'ci.yml', node(toolchainStep(NODE_PINS[0], TOOLCHAIN_SCRIPT.replace('exit 1', 'true')))],
+  ['an install step that unpacks before it compares', 'env-file', 'ci.yml', node(toolchainStep(NODE_PINS[0], `tar -xJf node.tar.xz\n${TOOLCHAIN_SCRIPT}`))],
+  ['an install step from another host', 'env-file', 'ci.yml', node(toolchainStep(NODE_PINS[0], TOOLCHAIN_SCRIPT.replace('nodejs.org', 'nodejs.example.org')))],
+  ['another install script in the publish job', 'publish-job', 'release.yml', publish('"https://nodejs.org/dist/', '"https://nodejs.example.org/dist/')],
 
   // Text an outsider writes never reaches a job; a condition is one whole expression.
   ['a pull request title', 'expression', 'ci.yml', ci(TITLE, 'DOGWOOD_TITLE: ${{ github.event.pull_request.title }}')],
@@ -788,13 +795,15 @@ test('CODEOWNERS: lines that cannot touch the release path are free, and the pat
 });
 
 test('the publish job: what its scripts may and may not do', () => {
-  for (const script of scriptHashes(RELEASE).length > 0 ? [TOOLCHAIN_SCRIPT, 'node --version', 'npm --version', 'x="$(node --version)"', 'node "$work/order.cjs" check "$work/manifest.json"', "node -e 'console.log(1)'",
+  for (const script of scriptHashes(RELEASE).length > 0 ? ['node --version', 'npm --version', 'x="$(node --version)"', 'node "$work/order.cjs" check "$work/manifest.json"', "node -e 'console.log(1)'",
     'tar -xzOf "${files[0]}" package/package.json > "$work/manifest.json"', 'git ls-remote -- "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main', STAGE, 'file="./${files[0]}"',
     'GIT_TERMINAL_PROMPT=0 git ls-remote -- "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main', 'curl --silent "https://registry.npmjs.org/${path}"', '# node scripts/x.mjs would be refused\ntrue',
     'fail "npm at $npm_dir is not the npm that ships next to $node_bin"', 'echo "two-factor authentication. The release procedure lists what to compare first."', 'echo "${BUILD_SHA256}  ${file}" | sha256sum --check --strict -'] : []) {
     assert.deepEqual(publishScriptProblems(script), [], script);
   }
   for (const [, line] of PUBLISH_INTRUSIONS) assert.notDeepEqual(publishScriptProblems(line ?? ''), [], line);
+  // The install step downloads and unpacks, which the rule refuses; it is let through by its exact text, not by a wider rule.
+  assert.notDeepEqual(publishScriptProblems(TOOLCHAIN_SCRIPT), []);
   // The scripts of the real publish job are the only ones the rule reads; the build jobs run the repository, as they must.
   assert.deepEqual(rules('release.yml', RELEASE), []);
   assert.ok(RELEASE.slice(0, PUBLISH_AT).includes('npm ci --ignore-scripts') && RELEASE.slice(0, PUBLISH_AT).includes('node scripts/release-verify.mjs tag'));
@@ -1005,8 +1014,8 @@ test('things that look similar but are fine stay fine', () => {
     ci(TITLE, "DOGWOOD_TITLE: ${{ format('{0} {1}', github.ref, startsWith(github.ref, 'refs/tags/')) }}"),
     ci(TITLE, 'DOGWOOD_DIR: ${{ runner.temp }}/dogwood'),
     ci('        if: ${{ !cancelled() }}\n', '        if: failure()\n'),
-    ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[0]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[0])}`),
-    ci('          node-version: ${{ matrix.node }}\n          package-manager-cache: false\n', `          node-version: ${NODE_PINS[1]}\n          package-manager-cache: false\n${toolchainStep(NODE_PINS[1])}`),
+    node(toolchainStep(NODE_PINS[0])),
+    node(toolchainStep(NODE_PINS[1])),
     ci('          persist-credentials: false\n', '          persist-credentials: false\n          fetch-depth: 2\n'),
     ci('        if: ${{ !cancelled() }}\n', "        if: ${{ github.event_name == 'push' && !cancelled() }}\n"),
     ci('        if: ${{ !cancelled() }}\n', "        if: github.event_name == 'push' && !cancelled()\n"),
@@ -1026,7 +1035,7 @@ test('names of the workflow, of jobs and of steps are free in release.yml; nothi
 
 test('the rules for the publish job hold even against a regenerated shape file', () => {
   const cases = [
-    release(PUBLISH_SETUP, `      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n${PUBLISH_SETUP}`),
+    publish(PUBLISH_SETUP, `      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n${PUBLISH_SETUP}`),
     release('    environment: npm-publish', '    environment: staging'),
     release('    needs:\n      - build\n      - rebuild\n', '    needs: build\n'),
     release('      id-token: write # the OIDC', '      contents: read\n      id-token: write # the OIDC'),
@@ -1193,15 +1202,18 @@ test('the policy tables are consistent', () => {
     assert.equal(jobDigest(parseYaml(readFileSync(join(workflows, file ?? ''), 'utf8')), job ?? ''), digest, pin);
   }
   // The exact Node pins are the ones release.yml uses.
-  for (const version of NODE_PINS) assert.ok(RELEASE.includes(`node-version: ${version}\n`), version);
+  for (const version of NODE_PINS) assert.ok(RELEASE.includes(`EXPECTED_NODE: v${version}\n`), version);
+  // And no workflow installs a pinned version, or any version outside the matrix, with setup-node.
+  for (const file of Object.keys(WORKFLOWS)) for (const m of readFileSync(join(workflows, file), 'utf8').matchAll(/node-version: (.*)/g)) assert.equal(m[1], '${{ matrix.node }}', file);
   // Every guard job is pinned, and every toolchain has digests of the right form.
   for (const guard of GUARD_JOBS) assert.ok(Object.hasOwn(PINNED_JOBS, guard), guard);
   for (const [version, pins] of Object.entries(TOOLCHAINS)) {
     assert.match(version, /^[0-9]+\.[0-9]+\.[0-9]+$/);
     assert.match(pins.npm, /^[0-9]+\.[0-9]+\.[0-9]+$/);
+    assert.match(pins.archiveSha256, /^[0-9a-f]{64}$/);
     assert.match(pins.nodeSha256, /^[0-9a-f]{64}$/);
     assert.match(pins.npmSha256, /^[0-9a-f]{64}$/);
-    assert.deepEqual(Object.keys(toolchainEnv(version)), ['EXPECTED_NODE', 'EXPECTED_NPM', 'EXPECTED_NODE_SHA256', 'EXPECTED_NPM_SHA256']);
+    assert.deepEqual(Object.keys(toolchainEnv(version)), ['EXPECTED_NODE', 'EXPECTED_NPM', 'NODE_ARCHIVE_SHA256']);
     for (const name of Object.keys(toolchainEnv(version))) assert.ok(ENV_NAMES.has(name), name);
   }
   // The table of action commits: lower-case repositories that are on the action list, versions, full commits;
