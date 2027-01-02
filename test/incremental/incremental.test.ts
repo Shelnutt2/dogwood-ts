@@ -63,6 +63,63 @@ test('the same verdicts from the index as from a rescan on the store fixtures, w
   }
 });
 
+// --- fields of any type ------------------------------------------------------------------------------
+
+test('a keyed field may hold any value an event schema admits: Booleans, unqualified entity types, and a type nothing is known of', () => {
+  const cedar = `namespace T { entity User; entity Doc; action "Mark", "Use" appliesTo { principal: [User], resource: [Doc], context: { input: { flag: Bool, who: String } } }; }`;
+  // `seen` is a Boolean, `owner` an entity type written without its namespace, and `blob` a type
+  // the schema does not declare: every value is an instance of it, sets and records included.
+  const eventSchema = `max_horizon = 1000s
+decision event <A>::request {
+    ...inputs(A),
+    callerPrincipal: principalType(A),
+    seen: Boolean,
+    owner: User,
+    blob: Whatever,
+}`;
+  const A = (name: string) => `T::Action::"${name}"`;
+  const validated = `permit (principal, action, resource);
+forbid (principal, action == ${A('Use')}, resource) when temporal { formerly within 100s ${A('Mark')}::request{ seen: context.input.flag, owner: principal } };`;
+  // The validator lets only a wildcard stand at a field of unknown type, so this one is loaded without it.
+  const loose = `${validated}
+forbid (principal, action == ${A('Use')}, resource) when temporal { formerly within 100s ${A('Mark')}::request{ blob: context.input.who } };`;
+  const long = 'x'.repeat(300);
+  const user = (id: string): Value => ({ k: 'entity', type: 'T::User', id });
+  const blobs: Value[] = [
+    'a', 'b', long, true, false, { k: 'long', v: 1n }, user('a'), { k: 'decimal', v: 10000n },
+    { k: 'set', items: ['a'] }, { k: 'set', items: [] }, { k: 'record', fields: new Map<string, Value>([['a', 'a']]) },
+  ];
+  for (const [policies, load] of [[validated, (o: Options) => new Engine(o)], [loose, (o: Options) => unvalidated(() => new Engine(o))]] as const) {
+    const options: Options = { schema: cedar, eventSchema, policies };
+    const indexed = load(options), rescan = load({ ...options, incremental: false });
+    const plan = indexed.plan();
+    assert.deepEqual(plan.summary, { conditions: policies === loose ? 2 : 1, indexed: policies === loose ? 2 : 1, partial: 0, rescan: 0 });
+    assert.deepEqual(plan.indexes.map((x) => x.keys.map((k) => k.join('.')).join(', ')), policies === loose ? ['owner, seen', 'blob'] : ['owner, seen']);
+    const r = rng(11);
+    let ts = 0, allowed = 0, denied = 0;
+    const kinds = new Set<string>();
+    for (let i = 0; i < 3000; i++) {
+      ts += r.pick([0, 0, 1, 1, 5, 30, 99, 100, 101, 400]);
+      const who = r.pick(['a', 'b', long]), flag = r.int(2) === 0, principal = r.pick(['a', 'b']);
+      const input = (): Value => ({ k: 'record', fields: new Map<string, Value>([['flag', flag], ['who', who]]) });
+      const blob = r.pick(blobs);
+      const ev: Event = {
+        ts, ns: 'T::Action', action: r.int(3) === 0 ? 'Use' : 'Mark', kind: 'request',
+        logged: new Map<string, Value>([['input', input()], ['callerPrincipal', user(principal)], ['seen', r.int(2) === 0], ['owner', user(r.pick(['a', 'b']))], ['blob', blob]]),
+        context: new Map<string, Value>([['input', input()]]), entities: new Map(),
+        principal: { type: 'T::User', id: principal }, resource: { type: 'T::Doc', id: 'd' },
+      };
+      const a = indexed.process(ev), b = rescan.process(ev);
+      assert.deepEqual(a, b, `event ${i}`);
+      assert.equal(a.recorded, true, a.reason);
+      kinds.add(typeof blob === 'object' ? blob.k : typeof blob);
+      if (ev.action === 'Use') { if (a.decision!.allowed) allowed++; else denied++; }
+    }
+    assert.deepEqual([...kinds].sort(), ['boolean', 'decimal', 'entity', 'long', 'record', 'set', 'string']);
+    assert.ok(allowed > 50 && denied > 50, `both verdicts occur: ${allowed} allowed, ${denied} denied`);
+  }
+});
+
 // --- bucket keys ---------------------------------------------------------------------------------
 
 test('bucket keys: two keyable values share a key exactly when they are equal; sets, records and long strings are not keyed', () => {
