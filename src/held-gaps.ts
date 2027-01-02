@@ -24,7 +24,7 @@
  *   many distinct keys, never one event: a key is at most `MAX_KEY_LENGTH`
  *   characters (`partitionKey`), so the keys need no bound of their own.
  */
-import { MAX_GAP_CAUSE_LENGTH, STORE_WIDE, clearsAt, causeFilter, type GapFilter, type HistoryGap, type Retention } from './store.ts';
+import { STORE_WIDE, clearsAt, gapCause, gapQuery, sameGap, type GapFilter, type HistoryGap, type Retention, type SeenGap } from './store.ts';
 
 /** Most partition keys whose gap an engine keeps itself (at most 40 MB of key text, at `MAX_KEY_LENGTH` each). */
 export const MAX_HELD_GAPS = 10_000;
@@ -48,7 +48,7 @@ export class HeldGaps {
 
   /** A history event of `key` was lost: open a gap on it, or add to the one it has. Returns the gap it is now under. */
   open(key: string, cause: string): HistoryGap {
-    const reason = typeof cause !== 'string' ? 'a history event was refused' : cause.length > MAX_GAP_CAUSE_LENGTH ? `${cause.slice(0, MAX_GAP_CAUSE_LENGTH)}...` : cause;
+    const reason = gapCause(cause);
     let under = key;
     if (!this.gaps.has(key)) {
       const keys = this.gaps.size - (this.gaps.has(STORE_WIDE) ? 1 : 0);
@@ -105,20 +105,20 @@ export class HeldGaps {
     return out;
   }
 
-  /** Clear the gap held for `key` (`STORE_WIDE` for the store-wide one). Returns what was cleared, or null. */
-  acknowledge(key: string): HistoryGap | null {
+  /** Clear the gap held for `key` (`STORE_WIDE` for the store-wide one), if it is the one that was `seen`. Returns what was cleared, or null. */
+  acknowledge(key: string, seen?: SeenGap): HistoryGap | null {
     const gap = this.gaps.get(key);
-    if (!gap) return null;
+    if (!gap || (seen && !sameGap(gap, seen))) return null;
     this.drop(key);
     return view(key, gap);
   }
 
   /** Clear every gap `filter` names (all of them, without one), the store-wide one included. Returns how many. */
   acknowledgeAll(filter?: GapFilter): number {
-    const prefix = causeFilter(filter) ?? '';
+    const { names } = gapQuery(filter);
     let cleared = 0;
     for (const [key, gap] of this.gaps) {
-      if (!gap.cause.startsWith(prefix)) continue;
+      if (!names(key, gap)) continue;
       this.drop(key);
       cleared++;
     }

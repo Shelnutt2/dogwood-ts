@@ -87,21 +87,75 @@ export interface HistoryGap {
 }
 /** The `key` of the store-wide gap. No partition key is spelled like this. */
 export const STORE_WIDE = '*';
-/** Which gaps `acknowledgeGaps` clears. Without a filter at all: every one, the store-wide gap included. */
+/**
+ * Which gaps `acknowledgeGaps` clears: those that meet every condition given.
+ * Without a filter at all: every one, the store-wide gap included.
+ */
 export interface GapFilter {
   /** Only gaps whose `cause` (the reason the latest event was refused) begins with this text. */
+  cause?: string;
+  /**
+   * Only these gaps, as `gaps()` listed them, and only those that are still
+   * what was listed (`sameGap`): one that another event has been lost on
+   * since stays, whole.
+   */
+  seen?: readonly HistoryGap[];
+}
+/** What identifies a gap as the one somebody looked at. */
+export interface SeenGap {
+  key: string;
   cause: string;
+  count: number;
+  at: number | undefined;
+  /** One of the Postgres engine's `pendingGaps()`: those say why they could not be written (`error`). */
+  pending: boolean;
+}
+/** The parts of a gap a caller says they saw, each read once. Throws if it is not a gap as `gaps()` lists them. */
+export function seenGap(gap: unknown): SeenGap {
+  const g = typeof gap === 'object' && gap !== null ? (gap as Partial<HistoryGap> & { error?: unknown }) : {};
+  const key = own(g, 'key'), cause = own(g, 'cause'), count = own(g, 'count'), at = own(g, 'at');
+  if (typeof key !== 'string' || typeof cause !== 'string' || typeof count !== 'number' || (at !== undefined && typeof at !== 'number')) throw new DogwoodError('the gap seen is not a gap as `gaps()` lists them');
+  return { key, cause, count, at, pending: typeof own(g, 'error') === 'string' };
 }
 /**
- * The text `filter` asks a gap's cause to begin with; undefined when there is
- * no filter. A filter that names nothing (a misspelt field, a `cause` that
+ * Is the gap as it stands the one that was seen? Every loss adds one to the
+ * count, so a gap with another count has one the viewer has not seen. A gap
+ * that had no date when it was seen may have been given one since; that is
+ * not a loss.
+ */
+export function sameGap(now: { cause: string; count: number; at?: number | undefined }, seen: SeenGap): boolean {
+  return now.count === seen.count && now.cause === seen.cause && (seen.at === undefined || own(now, 'at') === seen.at);
+}
+/** What a filter asks for. */
+export interface GapQuery {
+  cause: string | undefined;
+  seen: SeenGap[] | undefined;
+  /** Does it name this gap, as it stands now? `pending`: one the Postgres store has not written yet. */
+  names: (key: string, gap: { cause: string; count: number; at?: number | undefined }, pending?: boolean) => boolean;
+}
+/**
+ * Read a filter. One that names nothing (a misspelt field, a `cause` that
  * turned out undefined) is an error: it must not clear every gap.
  */
-export function causeFilter(filter: GapFilter | undefined): string | undefined {
-  if (filter === undefined) return undefined;
-  const prefix = typeof filter === 'object' && filter !== null ? own(filter, 'cause') : undefined;
-  if (typeof prefix !== 'string') throw new DogwoodError('acknowledgeGaps: a filter is an object with a string `cause`; pass no filter to clear every gap');
-  return prefix;
+export function gapQuery(filter: GapFilter | undefined): GapQuery {
+  if (filter === undefined) return { cause: undefined, seen: undefined, names: () => true };
+  const given = typeof filter === 'object' && filter !== null ? filter : {};
+  const cause = own(given, 'cause'), listed = own(given, 'seen');
+  if ((cause === undefined && listed === undefined) || (cause !== undefined && typeof cause !== 'string') || (listed !== undefined && !Array.isArray(listed))) {
+    throw new DogwoodError('acknowledgeGaps: a filter is an object with a string `cause`, a list `seen` of gaps, or both; pass no filter to clear every gap');
+  }
+  const seen = listed?.map(seenGap);
+  // A key can be listed twice: a gap in the store, and one the engine holds or has pending.
+  const byKey = new Map<string, SeenGap[]>();
+  for (const g of seen ?? []) {
+    const same = byKey.get(g.key);
+    if (same) same.push(g);
+    else byKey.set(g.key, [g]);
+  }
+  return {
+    cause, seen,
+    names: (key, gap, pending = false) => (cause === undefined || gap.cause.startsWith(cause)) && (seen === undefined || (byKey.get(key)?.some((g) => g.pending === pending && sameGap(gap, g)) ?? false)),
+  };
 }
 
 /**
@@ -137,6 +191,16 @@ export const DEFAULT_MAX_BYTES = 512 * 1024 * 1024;
 export const DEFAULT_MAX_EVENTS = 1_000_000;
 /** Longest reason a gap keeps, in characters: the rest is cut. */
 export const MAX_GAP_CAUSE_LENGTH = 200;
+/**
+ * A gap's cause as a gap keeps it: at most `MAX_GAP_CAUSE_LENGTH` characters
+ * (and `...` when it was cut), in storage of its own. What is cut from a
+ * longer text is otherwise a view of that text, which then lives, whole and
+ * uncounted, for as long as the gap.
+ */
+export function gapCause(cause: unknown): string {
+  if (typeof cause !== 'string') return 'a history event was refused';
+  return detach(cause.length > MAX_GAP_CAUSE_LENGTH ? `${cause.slice(0, MAX_GAP_CAUSE_LENGTH)}...` : cause);
+}
 
 /** How much history is kept. Derived by the engine from its options and event schema. */
 export interface Retention {
@@ -851,7 +915,7 @@ export class MemoryStore implements HistoryStore {
    * added to) and returned instead.
    */
   openGap(key: string, cause: string, at: number | undefined, retention: Retention): HistoryGap {
-    const reason = typeof cause !== 'string' ? 'a history event was refused' : cause.length > MAX_GAP_CAUSE_LENGTH ? `${cause.slice(0, MAX_GAP_CAUSE_LENGTH)}...` : detach(cause);
+    const reason = gapCause(cause);
     checkedKeyLength(key);
     let log = this.logs.get(key);
     const ts = typeof at === 'number' && Number.isSafeInteger(at) ? at : undefined;
@@ -902,14 +966,14 @@ export class MemoryStore implements HistoryStore {
    * refused events on very many keys is usable again after this.
    */
   acknowledgeGaps(filter?: GapFilter): number {
-    const prefix = causeFilter(filter) ?? '';
+    const { names } = gapQuery(filter);
     let cleared = 0;
     for (const [key, log] of this.logs) {
-      if (!log.gap || !log.gap.cause.startsWith(prefix)) continue;
+      if (!log.gap || !names(key, log.gap)) continue;
       this.acknowledged(key, log);
       cleared++;
     }
-    if (this.wide?.cause.startsWith(prefix)) {
+    if (this.wide && names(STORE_WIDE, this.wide)) {
       this.wide = undefined;
       cleared++;
     }

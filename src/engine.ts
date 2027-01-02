@@ -21,8 +21,8 @@ import { checkTemporalValidity } from './temporal-validity.ts';
 import { checkDerivation } from './event-schema.ts';
 import { DEFAULT_EVENT_SCHEMA, conforms, parseEventSchema, namedFieldType, parseSchema, resolve, type ActionDecl, type EventDecl, type EventSchema, type FieldSpec, type Pin, type Schema, type Type } from './schema.ts';
 import { hasOwn, member, own, ownCopy } from './own.ts';
-import { readEvent, snapshot, valueAt, type RawEvent } from './snapshot.ts';
-import { DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_PENDING_BYTES, DEFAULT_MAX_WINDOW_BYTES, MemoryStore, STORE_WIDE, causeFilter, estimateBytes, partitionKey, type GapFilter, type HistoryGap, type HistoryStore, type HistoryWindow, type PruneResult, type RecordResult, type Retention } from './store.ts';
+import { quotable, readTop, snapshot, valueAt, type PartialEvent, type RawEvent } from './snapshot.ts';
+import { DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_PENDING_BYTES, DEFAULT_MAX_WINDOW_BYTES, MemoryStore, STORE_WIDE, MAX_KEY_LENGTH, estimateBytes, gapQuery, partitionKey, sameGap, seenGap, type GapFilter, type HistoryGap, type HistoryStore, type HistoryWindow, type PruneResult, type RecordResult, type Retention } from './store.ts';
 import { assertsIncremental } from './internal/assert-incremental.ts';
 import { validationIsOff } from './internal/unvalidated.ts';
 import { Monitor, field, requestEnv } from './temporal.ts';
@@ -187,6 +187,13 @@ export interface Outcome {
    * alert on the first outcome that carries this.
    */
   storeWideGap?: true;
+  /**
+   * The partition key that lost this refused event, when the loss went into
+   * the store-wide gap (`storeWideGap`), which cannot say it. This is the
+   * only place that does: whoever acknowledges the store-wide gap gives up
+   * these losses, so keep the keys (log the outcome, or act in `onRefused`).
+   */
+  lostKey?: string;
   /**
    * The event was refused because the store as a whole is full (the
    * in-memory store's `maxEvents` or `maxBytes`), not because of its key:
@@ -445,7 +452,7 @@ export class Engine {
    */
   private nonconformance(ev: Event, decl: EventDecl): string | null {
     const action = this.schema.actions.get(uid({ type: ev.ns, id: ev.action }));
-    if (!action) return `unknown action ${ev.ns}::"${ev.action}"`;
+    if (!action) return `unknown action ${quotable(ev.ns)}::"${quotable(ev.action)}"`;
     if (!Number.isSafeInteger(ev.ts)) return 'timestamp is not an integer';
 
     for (const leaf of this.leaves(ev.ns, action, decl.fields)) {
@@ -486,33 +493,39 @@ export class Engine {
   }
 
   /**
-   * The partition key a refused history-only event belongs to, or undefined
-   * when it cannot be attributed to one.
+   * The partition key a refused event that may have been a fact belongs to,
+   * or undefined when it cannot be attributed to one.
    *
    * With no partition pins all history is one key, and every event belongs
-   * to it, whatever is wrong with the event. With pins, an event is
-   * attributed only by what would have keyed it had it been recorded: its
-   * action is declared, and every partition pin is logged, has its declared
-   * type and equals the request side it mirrors. Anything less and the event
-   * could be naming someone else's key, so it opens a gap on none.
+   * to it, whatever is wrong with the event. With pins, an event belongs to
+   * the key its pinned fields name: every one of them must be there, be a
+   * well-formed value, and equal the side of the request it mirrors. Nothing
+   * else about the event matters (its action, its other fields, its size):
+   * whatever made the event unfit for history, this is whose history lacks
+   * it. When a pinned field is absent or cannot be read, or contradicts the
+   * request, the event does not say whose history that is, and believing
+   * half of it could lock someone else's key: no gap, only the report.
+   *
+   * Nor when the key would be longer than a key can be: every request on
+   * such a key is refused by the same bound (`partitionKey`), so no decision
+   * can miss what was lost there.
+   *
+   * Reads as the boundary reads (snapshot.ts): own data properties only,
+   * each once here, at most `MAX_KEY_LENGTH` characters of a pinned value.
+   * Never throws.
    */
-  private attribute(raw: RawEvent, ev: Event | undefined, decl: EventDecl): string | undefined {
+  private attribute(raw: RawEvent | PartialEvent, ev: Event | undefined): string | undefined {
     if (this.partition.length === 0) return ONE_KEY;
     try {
-      const action = this.schema.actions.get(uid({ type: raw.ns, id: raw.action }));
-      if (!action) return undefined;
-      const leaves = this.leaves(raw.ns, action, decl.fields);
       const values: Value[] = [];
       for (const pin of this.partition) {
-        const got = ev ? field(ev, pin.path) : valueAt(raw.logged, pin.path);
+        const got = ev ? field(ev, pin.path) : valueAt(raw.logged, pin.path, MAX_KEY_LENGTH);
         if (got === undefined) return undefined;
         const scope = pin.ref.root === 'context' ? undefined : raw[pin.ref.root];
         const want = pin.ref.root === 'context'
-          ? (ev ? field({ ...ev, logged: ev.context }, pin.ref.path) : valueAt(raw.context, pin.ref.path))
+          ? (ev ? field({ ...ev, logged: ev.context }, pin.ref.path) : valueAt(raw.context, pin.ref.path, MAX_KEY_LENGTH))
           : scope && entity(scope.type, scope.id);
         if (want === undefined || !equals(got, want)) return undefined;
-        const leaf = leaves.find((l) => l.path.length === pin.path.length && l.path.every((p, i) => p === pin.path[i]));
-        if (!leaf || !this.leafConforms(action, leaf.type, got)) return undefined;
         values.push(got);
       }
       return partitionKey(values);
@@ -527,40 +540,56 @@ export class Engine {
    * that is malformed, of an unknown kind, or does not conform, before any
    * store sees it. `stamp` replaces the caller's timestamp (a store that
    * assigns its own passes one).
+   *
+   * One rule for the gap a refusal leaves, whatever the reason: an event
+   * whose kind is known to be a decision kind leaves none (it is denied, and
+   * that is all it was for); any other may have been a fact, and leaves one
+   * on the key it can be attributed to (`attribute`). That includes an event
+   * whose kind is unknown or cannot be read: it is denied as a request and
+   * counted as a loss, because it may have been either.
    */
   private admit(given: unknown, stamp?: number): Admission {
     const deny = (reason: string): Outcome => ({ recorded: false, reason, decision: { allowed: false, rules: [], errors: [reason] } });
-    // An event that is not known to be a decision event may have been a fact. Which key it was a fact of is known
-    // only when there is one key: with no partition pins, it leaves its gap there. (With pins it names no key.)
-    const unknown = (reason: string, at?: number): Admission =>
-      (this.partition.length === 0 ? { refused: deny(reason), gap: { key: ONE_KEY, cause: reason, at } } : { refused: deny(reason) });
+    let raw: RawEvent | PartialEvent | undefined, decl: EventDecl | undefined, ev: Event | undefined;
+    const refuse = (refused: Outcome, cause: string): Admission => {
+      const key = decl?.decision ? undefined : raw ? this.attribute(raw, ev) : this.partition.length === 0 ? ONE_KEY : undefined;
+      return key === undefined ? { refused } : { refused, gap: { key, cause, at: raw && Number.isSafeInteger(raw.ts) ? raw.ts : undefined } };
+    };
     try {
-      let raw: RawEvent;
-      try { raw = readEvent(given); } catch (e) { return unknown(messageOf(e)); }
-      const decl = this.events.kinds.get(raw.kind);
-      if (!decl) return unknown(`unknown event kind '${raw.kind}'`, Number.isSafeInteger(raw.ts) ? raw.ts : undefined);
-      const reject = (reason: string): Outcome => (decl.decision ? deny(reason) : { recorded: false, reason });
+      const top = raw = readTop(given);
+      const declared = decl = top.kind === undefined ? undefined : this.events.kinds.get(top.kind);
+      if (!top.complete) {
+        const reason = messageOf(top.fault);
+        return refuse(deny(reason), reason);
+      }
+      if (!declared) {
+        const reason = `unknown event kind '${quotable(top.kind)}'`;
+        return refuse(deny(reason), reason);
+      }
+      const decision = declared.decision;
+      const reject = (reason: string): Outcome => (decision ? deny(reason) : { recorded: false, reason });
       // A decision event that does not conform is not recorded, and its decision fails closed.
       const nonconforming = (reason: string): Outcome =>
-        decl.decision ? { recorded: false, reason, decision: { allowed: false, rules: [], errors: nonconformingDecisionEvent(raw, reason) } } : reject(reason);
-      let ev: Event | undefined, bytes = 0;
+        decision ? { recorded: false, reason, decision: { allowed: false, rules: [], errors: nonconformingDecisionEvent(top, reason) } } : reject(reason);
+      let bytes = 0;
       let why: string | null = null;
-      try { ({ event: ev, bytes } = snapshot(raw, stamp ?? raw.ts)); } catch (e) { why = messageOf(e); }
+      try { ({ event: ev, bytes } = snapshot(top, stamp ?? top.ts)); } catch (e) { why = messageOf(e); }
       if (ev && why === null) {
-        try { why = this.nonconformance(ev, decl); } catch (e) { why = messageOf(e); }
+        try { why = this.nonconformance(ev, declared); } catch (e) { why = messageOf(e); }
       }
       if (why !== null || !ev) {
         const reason = why ?? 'the event could not be read';
-        // Only a history-only event leaves a gap: a refused decision event is already a deny.
-        const key = decl.decision ? undefined : this.attribute(raw, ev, decl);
-        return { refused: nonconforming(reason), ...(key === undefined ? {} : { gap: { key, cause: reason, at: Number.isSafeInteger(raw.ts) ? raw.ts : undefined } }) };
+        return refuse(nonconforming(reason), reason);
       }
+      const event = ev;
       let key: string;
-      try { key = partitionKey(this.partition.map((pin) => field(ev, pin.path))); } catch (e) { return { refused: nonconforming(messageOf(e)) }; }
+      // No gap: the key is longer than a key can be, and so is that of every request that could ask about it.
+      try { key = partitionKey(this.partition.map((pin) => field(event, pin.path))); } catch (e) { return { refused: nonconforming(messageOf(e)) }; }
       // What a store refuses is either the event's own fault (its timestamp) or the store's.
-      return { key, decision: decl.decision, event: ev, bytes, reject: (reason, eventAtFault = false) => (eventAtFault ? nonconforming(reason) : reject(reason)) };
+      return { key, decision, event, bytes, reject: (reason, eventAtFault = false) => (eventAtFault ? nonconforming(reason) : reject(reason)) };
     } catch (e) {
-      return unknown(messageOf(e));
+      const reason = messageOf(e);
+      return refuse(deny(reason), reason);
     }
   }
 
@@ -576,7 +605,10 @@ export class Engine {
         outcome.gapError = { key: this.held.open(gap.key, gap.cause).key, cause: gap.cause, error: messageOf(e), held: true };
       }
       const opened = own(outcome, 'gap');
-      if ((opened && own(opened, 'storeWide') === true) || own(outcome, 'gapError')?.key === STORE_WIDE) outcome.storeWideGap = true;
+      if ((opened && own(opened, 'storeWide') === true) || own(outcome, 'gapError')?.key === STORE_WIDE) {
+        outcome.storeWideGap = true;
+        outcome.lostKey = gap.key;
+      }
     }
     notifyRefused(this.onRefused, given, outcome);
     return outcome;
@@ -941,9 +973,12 @@ export class Engine {
 
   /** The open gap of one partition key (`keyOf`), or null. */
   gap(key: string): HistoryGap | null {
+    return this.storedGap(key) ?? this.held.get(key);
+  }
+  /** The gap of `key` the store has, or null. */
+  private storedGap(key: string): HistoryGap | null {
     const gap = member(this.store, 'gap'), gaps = member(this.store, 'gaps');
-    const stored = typeof gap === 'function' ? gap.call(this.store, key) : typeof gaps === 'function' ? gaps.call(this.store).find((g) => g.key === key) ?? null : null;
-    return stored ?? this.held.get(key);
+    return typeof gap === 'function' ? gap.call(this.store, key) : typeof gaps === 'function' ? gaps.call(this.store).find((g) => g.key === key) ?? null : null;
   }
 
   /**
@@ -952,18 +987,32 @@ export class Engine {
    * the store's gap and the one this engine holds, if either is there.
    * Returns the gap that was cleared (the store's, when both were), or null
    * when the key had none.
+   *
+   * With `seen`, a gap as `gaps()` or `gap(key)` gave it, only that gap is
+   * cleared: if another event has been lost on the key since, nothing is,
+   * the gap goes on denying and null comes back. Use it whenever somebody
+   * looked first: a plain call also clears the losses they have not seen.
    */
-  acknowledgeGap(key: string): HistoryGap | null {
-    const held = this.held.acknowledge(key);
+  acknowledgeGap(key: string, seen?: HistoryGap): HistoryGap | null {
+    const saw = seen === undefined ? undefined : seenGap(seen);
+    if (saw && saw.key !== key) throw new DogwoodError(`acknowledgeGap: the gap seen is of ${saw.key === STORE_WIDE ? 'the whole store' : 'another partition key'}`);
+    const held = this.held.acknowledge(key, saw);
     const acknowledgeGap = member(this.store, 'acknowledgeGap');
-    return (typeof acknowledgeGap === 'function' ? acknowledgeGap.call(this.store, key) : null) ?? held;
+    if (typeof acknowledgeGap !== 'function') return held;
+    // The store is synchronous: what it lists now is what it clears next.
+    if (saw) {
+      const now = this.storedGap(key);
+      if (!now || !sameGap(now, saw)) return held;
+    }
+    return acknowledgeGap.call(this.store, key) ?? held;
   }
 
   /**
    * Clear every open gap in one call: the operator's word, about all of
    * them at once, that the missing facts do not matter or have been dealt
    * with. With a `filter`, only the gaps it names (`{ cause }`: those whose
-   * latest cause begins with that text). The store-wide gap and the gaps
+   * latest cause begins with that text; `{ seen }`: those of a list `gaps()`
+   * gave that no event has been lost on since). The store-wide gap and the gaps
    * this engine holds itself are included. Returns how many were cleared.
    *
    * This is also the way back from a store that refused history events on so
@@ -973,7 +1022,7 @@ export class Engine {
    * clears: decisions are then made on history that lacks those events.
    */
   acknowledgeGaps(filter?: GapFilter): number {
-    const prefix = causeFilter(filter) ?? '';
+    const { names } = gapQuery(filter);
     let cleared = this.held.acknowledgeAll(filter);
     const all = member(this.store, 'acknowledgeGaps');
     if (typeof all === 'function') return cleared + all.call(this.store, filter);
@@ -981,7 +1030,7 @@ export class Engine {
     const gaps = member(this.store, 'gaps'), one = member(this.store, 'acknowledgeGap');
     if (typeof gaps !== 'function' || typeof one !== 'function') return cleared;
     for (const gap of gaps.call(this.store)) {
-      if (gap.cause.startsWith(prefix) && one.call(this.store, gap.key) !== null) cleared++;
+      if (names(gap.key, gap) && one.call(this.store, gap.key) !== null) cleared++;
     }
     return cleared;
   }

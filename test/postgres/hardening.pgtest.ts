@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { after, test } from 'node:test';
 import { Engine, MemoryStore, estimateBytes, long, type Event, type HistoryGap, type Outcome, type Value } from '../../src/index.ts';
 import { MAX_KEY_LENGTH, encodeEvent, type ClockSkew, type PostgresOutcome } from '../../src/postgres.ts';
+import { ATTRIBUTED, UNATTRIBUTED, ran } from '../lost-events.ts';
 import { approved, base, pay, pinned, rng, schema, threshold, unpinned } from '../store-fixtures.ts';
 import { attach, cleanup, fresh, newPool, sleep, wrapPool } from './helpers.ts';
 
@@ -56,14 +57,14 @@ test('G-02: the event is copied when process is called; what the caller does to 
   assert.equal(stored[1]!['event'], before, 'what was stored is what was admitted');
   assert.equal(stored[1]!['key'], keyOf('a'), 'under the key it was admitted for');
   assert.equal((await engine.history(keyOf('mallory'))).length, 0);
-  // Nothing that is not an event gets as far as the database, and the promise does not reject.
+  // Nothing that is not an event gets into the history, and the promise does not reject. (The last one may have been a fact of a: a gap.)
   const spied = wrapPool(newPool(1));
   const watched = attach(options, prefix, {}, { pool: spied.pool });
   for (const bad of [null, undefined, 7, [], { ...pay(0, 'a', 1), logged: {} }, Object.defineProperty(pay(0, 'a', 1), 'kind', { get: () => 'request' })]) {
     const refused = await watched.process(bad as Event);
     assert.deepEqual([refused.recorded, refused.decision?.allowed ?? false, typeof refused.reason], [false, false, 'string']);
   }
-  assert.equal(spied.log.length, 0);
+  assert.ok(spied.log.every((q) => !/INSERT INTO .*events/.test(q.text)));
 });
 
 // ---------------------------------------------------------------- G-06
@@ -319,7 +320,7 @@ test('G-04: a refused history event opens a gap in the database; every engine on
   delete hooks.at;
   const forged = approved(0, 'mallory');
   forged.logged.set('callerPrincipal', { k: 'entity', type: 'Ops::Agent', id: 'c' });
-  for (const ev of [forged, { ...approved(0, 'c'), kind: 'mystery' }, { ...approved(0, 'c'), action: 'Nope' }]) {
+  for (const ev of [forged, { ...approved(0, 'c'), logged: new Map() }]) {
     const o = await engine.process(ev);
     assert.deepEqual([o.recorded, o.gap, o.gapError], [false, undefined, undefined]);
   }
@@ -623,6 +624,89 @@ test('G-40: the longest keys there are can all be pending: it takes more than ma
   for (let i = 0; i < 2500; i++) assert.equal((await engine.process(malformed(`${String(i).padStart(4, '0')}${tail}`))).storeWideGap, undefined);
   assert.equal(engine.pendingGaps().length, 2500);
   assert.equal((await engine.process(malformed('one more'))).storeWideGap, true);
+});
+
+// ---------------------------------------------------------------- G-46: whose history lacks a refused event
+
+test('G-46: whatever a history event is refused for, it leaves its gap in the database when its principal can be read, and only then', async () => {
+  const { engine, prefix } = await fresh(options);
+  const other = attach(options, prefix);
+  ran.count = 0;
+  let i = 0;
+  for (const { name, make, reason, clock } of ATTRIBUTED) {
+    // The database stamps events: what is wrong with a timestamp alone is not looked at.
+    if (clock) continue;
+    const who = `w${i++}`;
+    const o = await engine.process(make(approved(0, who)) as Event);
+    assert.match(o.reason!, reason, name);
+    assert.deepEqual([o.recorded, o.decision?.allowed ?? false, o.gap?.key, o.gap?.count, o.gapError], [false, false, keyOf(who), 1, undefined], name);
+    assert.equal((await other.process(pay(0, who, 1))).decision!.code, 'history-gap', name);
+    if (/kind/.test(name)) continue;
+    const asked = await engine.process(make(pay(0, `r${i}`, 1)) as Event);
+    assert.deepEqual([asked.recorded, asked.decision!.allowed, asked.gap, asked.gapError], [false, false, undefined, undefined], `a request: ${name}`);
+  }
+  const before = (await other.gaps()).length;
+  assert.equal(before, i);
+  for (const { name, make, reason } of UNATTRIBUTED) {
+    const o = await engine.process(make(approved(0, 'a')) as Event);
+    assert.match(o.reason!, reason, name);
+    assert.deepEqual([o.recorded, o.decision?.allowed ?? false, o.gap, o.gapError, o.storeWideGap], [false, false, undefined, undefined, undefined], name);
+  }
+  assert.equal((await other.gaps()).length, before);
+  assert.deepEqual((await other.process(pay(0, 'a', 1))).decision, ALLOW);
+  assert.equal(ran.count, 0, 'no accessor was run');
+  // A closed engine records nothing. The fact it is handed is lost, and leaves its gap for the other engines.
+  await engine.close();
+  const late = await engine.process(approved(0, 'late')), unread = await engine.process({ ...approved(0, 'late'), ns: 7 } as unknown as Event);
+  for (const [n, o] of [late, unread].entries()) assert.deepEqual([o.recorded, o.reason, o.gap?.key, o.gap?.count], [false, 'the engine is closed', keyOf('late'), n + 1]);
+  const asked = await engine.process(pay(0, 'later', 1));
+  assert.deepEqual([asked.recorded, asked.decision!.allowed, asked.gap, asked.gapError], [false, false, undefined, undefined]);
+  assert.equal((await other.process(pay(0, 'late', 1))).decision!.code, 'history-gap');
+});
+
+// ---------------------------------------------------------------- G-39: acknowledging what was seen
+
+test('G-39: a gap that has grown since it was looked at is not acknowledged by whoever says what they saw, in the database or pending', async () => {
+  const { pool, state } = switchable();
+  const { engine, prefix } = await fresh({ ...options, eventSchema: pinned('') }, { pool, maxPendingGaps: 2 });
+  const other = attach({ ...options, eventSchema: pinned('') }, prefix);
+  for (const who of ['a', 'b', 'c']) await engine.process(malformed(who));
+  const seen = await engine.gaps();
+  const find = (gaps: { key: string }[], who: string) => gaps.find((g) => g.key === (who === '*' ? '*' : keyOf(who))) as never;
+  await engine.process(malformed('a'));
+  assert.equal(await other.acknowledgeGap(keyOf('a'), find(seen, 'a')), null);
+  assert.equal((await other.gap(keyOf('a')))!.count, 2);
+  assert.equal((await other.acknowledgeGap(keyOf('b'), find(seen, 'b')))!.count, 1);
+  assert.equal(await other.acknowledgeGaps({ seen }), 1, 'c; b is gone and a has grown');
+  assert.deepEqual((await other.gaps()).map((g) => [g.key, g.count]), [[keyOf('a'), 2]]);
+  assert.equal(await other.acknowledgeGaps({ seen: [] }), 0);
+  assert.equal(await other.acknowledgeGaps({ seen: await other.gaps(), cause: 'no such cause' }), 0);
+  await assert.rejects(other.acknowledgeGap(keyOf('b'), find(seen, 'a')), /is of another partition key/);
+  await assert.rejects(other.acknowledgeGaps({ seen: [{}] as never }), /is not a gap/);
+
+  // The outage of G-42: two keys are pending, a third loss goes store-wide, and its outcome names the key.
+  state.down = true;
+  await engine.process(malformed('d'));
+  await engine.process(malformed('e'));
+  const u1 = await engine.process(malformed('u1'));
+  assert.deepEqual([u1.storeWideGap, u1.gapError!.key, u1.lostKey], [true, '*', keyOf('u1')]);
+  const pending = engine.pendingGaps();
+  await engine.process(malformed('d'));
+  const u2 = await engine.process(malformed('u2'));
+  assert.equal(u2.lostKey, keyOf('u2'));
+  // While the database cannot be asked nothing is acknowledged, whatever was seen.
+  await assert.rejects(engine.acknowledgeGap(keyOf('e'), find(pending, 'e')));
+  assert.equal(engine.pendingGaps().length, 3);
+  state.down = false;
+  // In the same turn, before the background retry can write anything: what has grown stays pending, `*` with its unseen loss included.
+  assert.equal(await engine.acknowledgeGaps({ seen: pending }), 1, 'e');
+  for (const key of ['*', keyOf('d')]) assert.equal(await engine.acknowledgeGap(key, pending.find((g) => g.key === key)!), null);
+  assert.equal(await until(async () => engine.pendingGaps().length === 0), true);
+  assert.deepEqual((await other.gaps()).map((g) => [g.key, g.count]).sort(), [['*', 2], [keyOf('a'), 2], [keyOf('d'), 2]].sort());
+  assert.equal((await other.process(pay(0, 'u2', 1))).storeWideGap, true);
+  // Seen now, all of it.
+  assert.equal(await other.acknowledgeGaps({ seen: await other.gaps() }), 3);
+  assert.deepEqual((await other.process(pay(0, 'bob', 1))).decision, ALLOW);
 });
 
 // ---------------------------------------------------------------- G-42: recovering from many gaps at once

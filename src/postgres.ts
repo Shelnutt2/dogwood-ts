@@ -282,7 +282,6 @@ export class PostgresEngine {
    */
   async process(ev: Event, options?: ProcessOptions): Promise<PostgresOutcome> {
     const deny = (reason: string): PostgresOutcome => ({ recorded: false, reason, decision: { allowed: false, rules: [], errors: [reason] } });
-    if (this.closed) return this.refused(ev, deny('the engine is closed'));
     let a: Admission;
     try {
       // The client's timestamp takes no part in anything, including the conformance check.
@@ -290,9 +289,11 @@ export class PostgresEngine {
     } catch (e) {
       return deny(messageOf(e));
     }
-    if (hasOwn(a, 'refused')) return this.refused(ev, a.refused, own(a, 'gap'));
+    if (hasOwn(a, 'refused')) return this.refused(ev, this.closed ? deny('the engine is closed') : a.refused, own(a, 'gap'));
     const admitted = a;
     const gap = (cause: string): GapRequest | undefined => (admitted.decision ? undefined : { key: admitted.key, cause, at: undefined });
+    // A closed engine records nothing, and a fact it is still handed is lost: it writes the gap if the pool lets it, and can keep none (`gapError`, without `pending`).
+    if (this.closed) return this.refused(ev, deny('the engine is closed'), gap('the engine is closed'));
     try {
       const idempotencyKey = own(options, 'idempotencyKey');
       // Set when the gap the decision is under is the store-wide one.
@@ -362,7 +363,10 @@ export class PostgresEngine {
           : { key: gap.key, cause: gap.cause, error: messageOf(e) };
       }
       const opened = own(outcome, 'gap');
-      if ((opened && own(opened, 'storeWide') === true) || own(outcome, 'gapError')?.key === STORE_WIDE) outcome.storeWideGap = true;
+      if ((opened && own(opened, 'storeWide') === true) || own(outcome, 'gapError')?.key === STORE_WIDE) {
+        outcome.storeWideGap = true;
+        outcome.lostKey = gap.key;
+      }
     }
     notifyRefused(this.core.onRefused, given, outcome);
     return outcome;
@@ -417,16 +421,25 @@ export class PostgresEngine {
    * or null when the key had none. Rejects if the database cannot be reached.
    * `STORE_WIDE` (`'*'`) names the store-wide gap. What this engine still has
    * pending for the key is cleared with it.
+   *
+   * With `seen`, a gap as `gaps()`, `gap(key)` or `pendingGaps()` gave it,
+   * only that gap is cleared: if another event has been lost on the key
+   * since, nothing is, the gap goes on denying and this resolves with null.
+   * A gap of the database leaves what is pending alone, and the other way
+   * round. Use it whenever somebody looked first: a plain call also clears
+   * the losses they have not seen.
    */
-  acknowledgeGap(key: string): Promise<HistoryGap | null> {
-    return this.store.acknowledgeGap(key, this.core.retention);
+  acknowledgeGap(key: string, seen?: HistoryGap | PendingGap): Promise<HistoryGap | null> {
+    return this.store.acknowledgeGap(key, this.core.retention, seen);
   }
 
   /**
    * Clear every open gap in the store in one call: the operator's word,
    * about all of them at once, that the missing facts do not matter or have
    * been dealt with. With a `filter`, only the gaps it names
-   * (`{ cause }`: those whose latest cause begins with that text). The
+   * (`{ cause }`: those whose latest cause begins with that text; `{ seen }`:
+   * those of a list, from `gaps()` and `pendingGaps()`, that no event has
+   * been lost on since). The
    * store-wide gap is included, and so is what this engine still has
    * pending. Resolves with how many were cleared; rejects if the database
    * cannot be reached, or if a key that was busy could not be locked in time

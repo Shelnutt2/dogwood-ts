@@ -4,7 +4,9 @@
  * shut; the Postgres ones are in test/postgres/hardening.pgtest.ts.
  */
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import { isIn, MAX_HIERARCHY_STEPS } from '../src/cedar.ts';
 import { authorize } from '../src/engine.ts';
 import { CedarEvaluationError, DogwoodError, Engine, EngineLimitError, MemoryStore, estimateBytes, long, parseTraceLine, type Event, type HistoryGap, type HistoryStore, type Options, type Outcome, type Value } from '../src/index.ts';
@@ -15,6 +17,7 @@ import { MAX_EXPANSION_NODES } from '../src/macros.ts';
 import { parse } from '../src/parser.ts';
 import { MAX_EVENT_VALUES, UnreadableValue, readEvent, snapshot } from '../src/snapshot.ts';
 import { MAX_GAP_CAUSE_LENGTH, MAX_KEY_LENGTH, STORE_WIDE, cloneEvent, partitionKey } from '../src/store.ts';
+import { ATTRIBUTED, UNATTRIBUTED, ran } from './lost-events.ts';
 import { approve, approved, base, pay, pinned, plainEvent, randomTrace, rng, schema, threshold, unpinned } from './store-fixtures.ts';
 
 const keyOf = (who: string) => partitionKey([{ k: 'entity', type: 'Ops::Agent', id: who }]);
@@ -432,9 +435,6 @@ test('G-04: an event that cannot be attributed to a key opens no gap on any key'
   delete noScope.principal;
   const cases: Event[] = [
     forged, missing, wrongType, noScope,
-    { ...approved(1, 'alice'), kind: 'mystery' },
-    { ...approved(1, 'alice'), action: 'Nope' },
-    { ...approved(1, 'alice'), ns: 'Other::Action' },
     { ...approved(1, 'alice'), logged: new Map() },
     { ...approved(1, 'alice'), logged: 'garbage' as unknown as Event['logged'] },
   ];
@@ -741,7 +741,7 @@ test('G-32: gaps count against the store\'s limit; with no room for a new key th
   // A reason is cut to a bounded length, and a store with room for the gap but not for the reason keeps the gap.
   const long200 = new Engine({ ...base, policies: threshold(100), maxEventBytes: 3000 });
   const cut = long200.process({ ...approved(1, 'a'), action: 'x'.repeat(5000) });
-  assert.equal(cut.gap, undefined, 'an undeclared action names no key');
+  assert.equal(cut.gap!.cause, `unknown action Ops::Action::"${'x'.repeat(64)}... (5000 characters)"`, 'a caller\'s text is quoted by its beginning');
   const store2 = new MemoryStore({ maxBytes: 4200 });
   const tight = new Engine({ ...base, policies: threshold(100), store: store2 });
   assert.equal(tight.process(approved(1, 'a')).recorded, true);
@@ -961,9 +961,9 @@ test('G-32: with no partition pins every refused event that is not known to be a
     assert.deepEqual([o.recorded, o.decision!.allowed, o.gap], [false, false, undefined]);
   }
   assert.deepEqual(e.gaps(), []);
-  // With pins, the shapes that name no key open no gap (the G-04 test above), and the ones that name theirs do.
+  // With pins, the shapes that name no key open no gap, and the ones that name theirs do (the G-46 tests below).
   const p = new Engine({ ...base, policies: threshold(100) });
-  assert.equal(p.process({ ...approved(5, 'a'), kind: 'mystery' }).gap, undefined);
+  assert.equal(p.process({ ...approved(5, 'b'), kind: 'mystery' }).gap!.key, keyOf('b'));
   assert.equal(p.process(null as unknown as Event).gap, undefined);
   assert.equal(p.process(malformed(5, 'a')).gap!.key, keyOf('a'));
 });
@@ -1228,6 +1228,167 @@ test('G-42: with no pins a call that is not an event at all opens the gap, as an
   const many = new Engine({ ...base, policies: threshold(100) });
   assert.equal(many.process(null as unknown as Event).gap, undefined);
   assert.deepEqual(many.gaps(), []);
+});
+
+// ---------------------------------------------------------------- G-46: whose history lacks a refused event
+
+test('G-46: whatever a history event is refused for, it leaves its gap when its principal can be read, by process and by processAsync', async () => {
+  ran.count = 0;
+  for (const { name, make, reason } of ATTRIBUTED) {
+    for (const how of ['process', 'processAsync'] as const) {
+      const e = new Engine({ ...base, policies: threshold(100) });
+      assert.equal(e.process(pay(5, 'a', 1)).decision!.allowed, true);
+      const o = await e[how](make(approved(5, 'a')) as Event);
+      const what = `${name}, ${how}`;
+      assert.match(o.reason!, reason, what);
+      assert.deepEqual([o.recorded, o.decision?.allowed ?? false, o.gap?.key, o.gap?.count, o.gapError], [false, false, keyOf('a'), 1, undefined], what);
+      assert.equal(e.process(pay(6, 'a', 1)).decision!.code, 'history-gap', what);
+      assert.equal(e.process(pay(6, 'b', 1)).decision!.allowed, true, `${what}: another key`);
+      // The same event under 'report': the report, and nothing else.
+      const r = new Engine({ ...base, policies: threshold(100), onHistoryGap: 'report' });
+      assert.deepEqual([(await r[how](make(approved(5, 'a')) as Event)).gap, r.gaps()], [undefined, []], what);
+    }
+    // The same fault in an event whose kind says it is a decision: its deny is all it leaves, with pins and without.
+    if (/kind/.test(name)) continue;
+    for (const eventSchema of [pinned(), unpinned()]) {
+      const e = new Engine({ ...base, eventSchema, policies: threshold(100) });
+      const o = e.process(make(pay(5, 'a', 1)) as Event);
+      assert.deepEqual([o.recorded, o.decision!.allowed, o.gap, e.gaps()], [false, false, undefined, []], `a request: ${name}`);
+    }
+  }
+  assert.equal(ran.count, 0, 'no accessor was run');
+});
+
+test('G-46: an event that does not say whose history lacks it is only reported, by process and by processAsync', async () => {
+  ran.count = 0;
+  for (const { name, make, reason } of UNATTRIBUTED) {
+    for (const how of ['process', 'processAsync'] as const) {
+      const told: string[] = [];
+      const e = new Engine({ ...base, policies: threshold(100), onRefused: (_, why) => told.push(why) });
+      const o = await e[how](make(approved(5, 'a')) as Event);
+      assert.match(o.reason!, reason, `${name}, ${how}`);
+      assert.deepEqual([o.recorded, o.decision?.allowed ?? false, o.gap, o.gapError, e.gaps(), told], [false, false, undefined, undefined, [], [o.reason]], `${name}, ${how}`);
+      for (const who of ['a', 'other']) assert.equal(e.process(pay(6, who, 1)).decision!.allowed, true, name);
+    }
+    // With no pins there is one key, and every one of them is a loss on it.
+    const one = new Engine({ ...base, eventSchema: unpinned(), policies: threshold(100) });
+    const o = one.process(make(approved(5, 'a')) as Event);
+    if (!o.recorded) assert.equal(o.gap!.key, '[]', name);
+  }
+  assert.equal(ran.count, 0, 'no accessor was run');
+});
+
+/** Two pins: the principal, and the invoice, which is in the context of the request. */
+const TWO_PINS = `
+decision event <A>::request { input: { ...inputs(A), pin invoice: String = context.input.invoice }, pin callerPrincipal: principalType(A) = principal }
+event <A>::response { input: { ...inputs(A), pin invoice: String = context.input.invoice }, pin callerPrincipal: principalType(A) = principal }`;
+test('G-46: with two pins an event is attributed only when both can be read, and a pin of the context is read like any other', () => {
+  const e = new Engine({ ...base, eventSchema: TWO_PINS, policies: threshold(100) });
+  const key = e.keyOf(pay(5, 'a', 1, 'inv1'));
+  const lost = (f: (ev: Event) => void): Event => { const ev = approved(5, 'a', 'inv1'); ev.kind = 'mystery'; f(ev); return ev; };
+  assert.equal(e.process(lost(() => undefined)).gap!.key, key);
+  assert.equal(e.process(lost((ev) => { (ev as { resource: unknown }).resource = 7; })).gap!.key, key);
+  const input = (ev: Event, side: 'logged' | 'context'): Map<string, Value> => (ev[side].get('input') as Extract<Value, { k: 'record' }>).fields;
+  for (const f of [
+    (ev: Event) => input(ev, 'logged').set('invoice', 'inv2'),
+    (ev: Event) => input(ev, 'context').delete('invoice'),
+    (ev: Event) => { (ev as { context: unknown }).context = 7; },
+    (ev: Event) => { for (const side of ['logged', 'context'] as const) input(ev, side).set('invoice', 'x'.repeat(MAX_KEY_LENGTH + 1)); },
+  ]) assert.equal(e.process(lost(f)).gap, undefined);
+  assert.equal(e.gap(key)!.count, 2);
+});
+
+// ---------------------------------------------------------------- G-47: what a gap keeps of a refused event
+
+test('G-47: a gap holds its cut reason and nothing of the text it was cut from; messages quote a caller\'s text by its beginning', async () => {
+  // The reviewer's route: trace text that reads as a decimal and is none.
+  const bad = (who: string, n: number): Event => {
+    const ev = approved(5, who);
+    ev.logged.set('requestId', new UnreadableValue('decimal', `1.${'5'.repeat(n)}`) as unknown as Value);
+    return ev;
+  };
+  const e = new Engine({ ...base, policies: threshold(100) });
+  const o = e.process(bad('a', 4_000_000));
+  assert.match(o.reason!, /^the text `1\.5{62}\.\.\. \(4000002 characters\)` is not a `decimal` Cedar accepts$/);
+  assert.equal(o.gap!.cause, o.reason);
+  // Measured, in a process of its own: a reason that is cut, in the store and in the gaps an engine holds itself.
+  for (const where of ['store', 'held']) {
+    const script = `
+      const { MemoryStore } = await import(${JSON.stringify(new URL('../src/index.ts', import.meta.url).href)});
+      const { HeldGaps } = await import(${JSON.stringify(new URL('../src/held-gaps.ts', import.meta.url).href)});
+      const heap = () => { gc(); gc(); return process.memoryUsage().heapUsed; };
+      const store = new MemoryStore(), held = new HeldGaps(), before = heap();
+      for (let i = 0; i < 40; i++) {
+        const why = 'because of ' + String.fromCharCode(97 + i % 26).repeat(1_000_000) + i;
+        if (${JSON.stringify(where)} === 'store') store.openGap('["k' + i + '"]', why, 1, { historyLimit: 10, monotonicTime: true });
+        else held.open('["k' + i + '"]', why);
+      }
+      console.log(heap() - before, store.byteSize);`;
+    const { stdout } = await promisify(execFile)(process.execPath, ['--expose-gc', '--input-type=module', '-e', script]);
+    const [grown, counted] = stdout.trim().split(' ').map(Number) as [number, number];
+    // The last reason handed in may still be there, and no other.
+    assert.ok(grown < 3_000_000, `${where}: 40 gaps hold ${grown} bytes of heap (the reasons were 40 million characters)`);
+    if (where === 'store') assert.ok(counted >= 40 * 2 * 200, `${counted}`);
+  }
+});
+
+// ---------------------------------------------------------------- G-39: acknowledging what was seen
+
+test('G-39: a gap that has grown since it was looked at is not acknowledged by whoever says what they saw', () => {
+  const inner = new MemoryStore();
+  const stores: [string, () => HistoryStore | undefined][] = [
+    ['the in-memory store', () => undefined],
+    ['a store without gap methods', () => { const m = new MemoryStore(); return { record: (r) => m.record(r) }; }],
+    ['a store that clears one key at a time', () => ({ record: (r) => inner.record(r), openGap: (...a) => inner.openGap(...a), gaps: () => inner.gaps(), acknowledgeGap: (k) => inner.acknowledgeGap(k) })],
+  ];
+  for (const [name, make] of stores) {
+    const store = make();
+    const e = new Engine({ ...base, policies: threshold(100), ...(store ? { store } : {}) });
+    for (const who of ['a', 'b', 'c']) { e.process(pay(5, who, 1)); e.process(malformed(5, who)); }
+    const seen = e.gaps();
+    assert.equal(seen.length, 3, name);
+    e.process(malformed(6, 'a'));
+    const a = seen.find((g) => g.key === keyOf('a'))!, b = seen.find((g) => g.key === keyOf('b'))!;
+    assert.equal(e.acknowledgeGap(a.key, a), null, name);
+    assert.deepEqual([e.gap(a.key)!.count, e.process(pay(7, 'a', 1)).decision!.code], [2, 'history-gap'], name);
+    assert.equal(e.acknowledgeGap(b.key, b)!.count, 1, name);
+    assert.equal(e.process(pay(7, 'b', 1)).decision!.allowed, true, name);
+    // The same for a list: what has grown stays, and so does what is not on it.
+    e.process(malformed(8, 'd'));
+    assert.equal(e.acknowledgeGaps({ seen }), 1, `${name}: c`);
+    assert.deepEqual(e.gaps().map((g) => g.key).sort(), [keyOf('a'), keyOf('d')], name);
+    assert.equal(e.acknowledgeGaps({ seen: e.gaps(), cause: 'something else' }), 0, name);
+    assert.equal(e.acknowledgeGaps({ seen: [] }), 0, name);
+    // Listed again, as JSON: that is what was seen now.
+    assert.equal(e.acknowledgeGaps({ seen: JSON.parse(JSON.stringify(e.gaps())) as HistoryGap[] }), 2, name);
+    assert.deepEqual(e.gaps(), [], name);
+    // A plain call clears what there is.
+    e.process(malformed(9, 'a'));
+    e.process(malformed(9, 'a'));
+    assert.equal(e.acknowledgeGap(keyOf('a'))!.count, 2, name);
+    assert.throws(() => e.acknowledgeGap(keyOf('b'), a), /is of another partition key/);
+    for (const bad of [null, {}, 7, { key: a.key }]) assert.throws(() => e.acknowledgeGap(a.key, bad as never), /is not a gap/);
+    for (const bad of [{ seen: a }, { seen: [{}] }, { sen: [] }]) assert.throws(() => e.acknowledgeGaps(bad as never), /acknowledgeGaps: a filter is|is not a gap/);
+  }
+  // A gap that was given its date since is the same gap.
+  const e = new Engine({ ...base, policies: threshold(100), eventSchema: pinned('1h') });
+  e.process(pay(100, 'a', 1));
+  const undated = e.process(malformed(5, 'a')).gap!;
+  assert.equal(undated.at, undefined);
+  e.process(pay(101, 'a', 1));
+  assert.equal(e.acknowledgeGap(undated.key, undated)!.at, 101);
+});
+
+test('G-42: a loss that goes into the store-wide gap names its key in the outcome, which is the only place that can', () => {
+  const store = new MemoryStore({ maxBytes: 20_000 });
+  const e = new Engine({ ...base, policies: threshold(100), store });
+  let i = 0, o: Outcome;
+  do { o = e.process(malformed(5, `m${i++}`)); assert.equal(o.lostKey, o.storeWideGap ? keyOf(`m${i - 1}`) : undefined); } while (!o.storeWideGap);
+  const wide = e.gap('*')!;
+  const next = e.process(malformed(5, 'later'));
+  assert.equal(next.lostKey, keyOf('later'));
+  assert.equal(e.acknowledgeGap('*', wide), null, 'another event was lost since');
+  assert.equal(e.acknowledgeGap('*', e.gap('*')!)!.count, 2);
 });
 
 // ---------------------------------------------------------------- G-43, G-44

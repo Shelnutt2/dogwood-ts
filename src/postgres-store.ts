@@ -45,7 +45,8 @@ import { LIMIT_CODES, messageOf, type LimitCode } from './errors.ts';
 import { testHooks } from './internal/test-hooks.ts';
 import { DogwoodError } from './lexer.ts';
 import { member, own, ownCopy } from './own.ts';
-import { DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, MAX_GAP_CAUSE_LENGTH, STORE_WIDE, checkedKeyLength, causeFilter, estimateBytes, type AsyncDecideFn, type AsyncHistoryStore, type GapFilter, type HistoryGap, type HistoryWindow, type PruneResult, type RecordRequest, type RecordResult, type Retention } from './store.ts';
+import { detach } from './snapshot.ts';
+import { DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_WINDOW_BYTES, MAX_GAP_CAUSE_LENGTH, STORE_WIDE, checkedKeyLength, estimateBytes, gapQuery, sameGap, seenGap, type AsyncDecideFn, type AsyncHistoryStore, type GapFilter, type HistoryGap, type HistoryWindow, type PruneResult, type RecordRequest, type RecordResult, type Retention } from './store.ts';
 import type { Event } from './trace.ts';
 import { CachedWindow, WindowCache, type WindowCacheOptions, type WindowCacheStats } from './window-cache.ts';
 
@@ -296,8 +297,11 @@ function causeOut(cause: unknown): string {
   const given = typeof cause === 'string' ? cause : messageOf(cause);
   // Cut first: what is cleaned is then bounded, whatever was handed in. The same length as the in-memory store's.
   const s = (given.length > MAX_GAP_CAUSE_LENGTH ? `${given.slice(0, MAX_GAP_CAUSE_LENGTH)}...` : given).replace(/[\u0000-\u001f\u007f\ud800-\udfff]/g, ' ');
-  return s;
+  return detach(s);
 }
+/** Why a pending gap could not be written, as it is kept with the gap: bounded, in storage of its own. */
+const errorKept = (e: string): string => detach(e.length > MAX_ERROR_KEPT ? `${e.slice(0, MAX_ERROR_KEPT)}...` : e);
+const MAX_ERROR_KEPT = 1000;
 /** When a gap at `at` clears by itself: the first key time that is more than `maxHorizon` past it. */
 function gapView(key: string, at: number, count: number, cause: string, maxHorizon: number | undefined): HistoryGap {
   const clearsAt = maxHorizon ? at + maxHorizon + 1 : undefined;
@@ -391,7 +395,7 @@ export class PostgresStore implements AsyncHistoryStore {
   private retry: { timer: ReturnType<typeof setTimeout> | undefined; delay: number; running: Promise<void> | undefined } = { timer: undefined, delay: RETRY_FIRST_MS, running: undefined };
   private closed = false;
   /** Calls of `acknowledgeGaps` in progress. While there is one, the background retry begins no new write. */
-  private acknowledging = 0;
+  private clearing = 0;
 
   constructor(options: PostgresStoreOptions) {
     // Own properties only, read once: nothing inherited can pass for an option.
@@ -930,7 +934,7 @@ export class PostgresStore implements AsyncHistoryStore {
       if (kept === undefined) throw new GapNotRecordedError(error, k, false);
       const p = this.pending.get(kept);
       if (p) {
-        p.error = error;
+        p.error = errorKept(error);
         this.schedule();
         throw new GapNotRecordedError(error, kept, true);
       }
@@ -1039,7 +1043,7 @@ export class PostgresStore implements AsyncHistoryStore {
     }
     entry.total++;
     entry.cause = cause;
-    entry.error = error;
+    entry.error = errorKept(error);
     return { key, entry, n: entry.total };
   }
   /** The losses of `entry` up to number `upTo` are dealt with: off the list with them, and with the entry when nothing later is on it. */
@@ -1088,11 +1092,11 @@ export class PostgresStore implements AsyncHistoryStore {
     const keys = [...this.pending.keys()].sort((a, b) => Number(b === STORE_WIDE) - Number(a === STORE_WIDE));
     for (const key of keys) {
       // An operator is clearing gaps: what was pending is being acknowledged, not written behind that statement's back.
-      if (this.acknowledging > 0) return;
+      if (this.clearing > 0) return;
       const entry = this.pending.get(key);
       if (!entry) continue;
       try { await this.writeNow(key, undefined, 0, false, false); } catch (e) {
-        entry.error = messageOf(e);
+        entry.error = errorKept(messageOf(e));
         // A key that is busy (lock_timeout, SQLSTATE 55P03) says nothing about the next key. Anything else does: stop until the next round.
         if (own(e as { code?: unknown }, 'code') !== '55P03') return;
       }
@@ -1141,8 +1145,10 @@ export class PostgresStore implements AsyncHistoryStore {
    * null when the key had no gap. `STORE_WIDE` (`'*'`) names the store-wide
    * gap. A gap this process still had pending for the key is cleared with it.
    */
-  async acknowledgeGap(key: string, retention: Pick<Retention, 'maxHorizon'> = {}): Promise<HistoryGap | null> {
+  async acknowledgeGap(key: string, retention: Pick<Retention, 'maxHorizon'> = {}, seen?: HistoryGap | PendingGap): Promise<HistoryGap | null> {
     const k = checkedKey(key);
+    const saw = seen === undefined ? undefined : seenGap(seen);
+    if (saw && saw.key !== k) throw new DogwoodError(`acknowledgeGap: the gap seen is of ${saw.key === STORE_WIDE ? 'the whole store' : 'another partition key'}`);
     const { keys } = this.t;
     const lockId = this.lockId(k), keyHash = this.keyHash(k);
     let wrote: Wrote[] = [];
@@ -1151,18 +1157,25 @@ export class PostgresStore implements AsyncHistoryStore {
       await this.lock(client, lockId);
       const bound = one(await client.query(`SELECT ${this.bound}`, []), 'binding');
       this.checkBinding(bound);
-      // What this process still had pending for the key is part of what is acknowledged: written, then cleared with the rest.
       const entry = this.pending.get(k);
-      if (entry) {
+      if (saw?.pending) {
+        // Under the key's lock no write of it is in progress: it is pending as it stands, or has been written or added to, and then stays.
+        if (!entry || !sameGap({ cause: entry.cause, count: outstanding(entry) }, saw)) return null;
+        wrote.push({ key: k, entry, upTo: entry.total });
+        return { key: k, cause: entry.cause, count: outstanding(entry), ...(k === STORE_WIDE ? { storeWide: true as const } : {}) };
+      }
+      // What this process still had pending for the key is part of what is acknowledged: written, then cleared with the rest.
+      if (entry && !saw) {
         const upTo = entry.total;
         await this.writeGap(client, k, entry.cause, outstanding(entry));
         wrote.push({ key: k, entry, upTo });
       }
       const r = await client.query(
-        `WITH old AS (SELECT key_id, gap_at, gap_count, gap_cause FROM ${keys} WHERE key_hash = $1::bigint AND key = $2::text AND gap_at IS NOT NULL FOR UPDATE)
+        `WITH old AS (SELECT key_id, gap_at, gap_count, gap_cause FROM ${keys} WHERE key_hash = $1::bigint AND key = $2::text AND gap_at IS NOT NULL
+                        AND ($3::bigint IS NULL OR (gap_count = $3::bigint AND COALESCE(gap_cause, '') = $4::text AND ($5::bigint IS NULL OR gap_at = $5::bigint))) FOR UPDATE)
          UPDATE ${keys} k SET gap_at = NULL, gap_count = 0, gap_cause = NULL FROM old WHERE k.key_id = old.key_id
          RETURNING old.gap_at::text AS gap_at, old.gap_count::text AS gap_count, old.gap_cause AS gap_cause`,
-        [keyHash, k],
+        [keyHash, k, saw ? String(saw.count) : null, saw ? saw.cause : null, saw?.at === undefined ? null : String(saw.at)],
       );
       if (r.rows.length === 0) return null;
       const row = one(r, 'acknowledge gap');
@@ -1193,13 +1206,16 @@ export class PostgresStore implements AsyncHistoryStore {
    * `pendingGaps()` afterwards.
    */
   async acknowledgeGaps(filter?: GapFilter): Promise<number> {
-    const prefix = causeFilter(filter);
+    const query = gapQuery(filter), { cause } = query;
+    const inDatabase = query.seen?.filter((g) => !g.pending);
     // What is acknowledged of the pending list is what is on it now, before the database is asked.
-    const acknowledged = [...this.pending].filter(([, entry]) => entry.cause.startsWith(prefix ?? '')).map(([key, entry]): Wrote => ({ key, entry, upTo: entry.total }));
+    const acknowledged = [...this.pending].filter(([key, entry]) => query.names(key, { cause: entry.cause, count: outstanding(entry) }, true)).map(([key, entry]): Wrote => ({ key, entry, upTo: entry.total }));
     const { keys } = this.t;
-    const named = 'gap_at IS NOT NULL AND ($1::text IS NULL OR left(gap_cause, char_length($1::text)) = $1::text)';
+    const named = `gap_at IS NOT NULL AND ($1::text IS NULL OR left(gap_cause, char_length($1::text)) = $1::text)
+                         AND ($2::json IS NULL OR (key, gap_at::text, gap_count::text, COALESCE(gap_cause, '')) IN (SELECT s.key, s.at, s.count, s.cause FROM json_to_recordset($2::json) AS s(key text, at text, count text, cause text)))`;
+    const wanted = inDatabase && JSON.stringify(inDatabase.map((g) => ({ key: g.key, at: String(g.at), count: String(g.count), cause: g.cause })));
     const none = 'gap_at = NULL, gap_count = 0, gap_cause = NULL';
-    this.acknowledging++;
+    this.clearing++;
     try {
       const busy: { key: string; at: string; count: string }[] = [];
       let cleared = await this.transaction(async (client) => {
@@ -1212,7 +1228,7 @@ export class PostgresStore implements AsyncHistoryStore {
                 cleared AS (UPDATE ${keys} k SET ${none} FROM free JOIN seen USING (key_id, gap_at, gap_count) WHERE k.key_id = free.key_id RETURNING 1)
            SELECT (SELECT count(*) FROM cleared)::text AS n, b.key, b.gap_at::text AS gap_at, b.gap_count::text AS gap_count FROM (SELECT 1) AS one
              LEFT JOIN (SELECT * FROM seen WHERE NOT EXISTS (SELECT 1 FROM free WHERE free.key_id = seen.key_id)) b ON true`,
-          [prefix ?? null],
+          [cause ?? null, wanted ?? null],
         );
         if (r.rows.length === 0) throw new DogwoodError('acknowledge gaps: the database returned nothing');
         for (const row of r.rows) if (row['key'] !== null && row['key'] !== undefined) busy.push({ key: text(row['key'], 'key'), at: text(row['gap_at'], 'gap_at'), count: text(row['gap_count'], 'gap_count') });
@@ -1233,7 +1249,7 @@ export class PostgresStore implements AsyncHistoryStore {
       }
       return cleared;
     } finally {
-      this.acknowledging--;
+      this.clearing--;
       // Whatever is still pending is the retry's again.
       this.schedule();
     }

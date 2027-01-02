@@ -300,7 +300,7 @@ test('a denied request is recorded, a non-conforming event is not, and the store
   const bad = approved(1, 'a');
   bad.logged.set('callerPrincipal', { k: 'entity', type: 'Ops::Agent', id: 'b' });
   assert.equal(e.process(bad).recorded, false);
-  assert.equal(e.process({ ...approved(1, 'a'), kind: 'mystery' }).decision!.allowed, false);
+  assert.equal(e.process({ ...approved(1, 'z'), kind: 'mystery' }).decision!.allowed, false);
   assert.equal(store.size, 1);
   // Mutating an event after it was recorded does not rewrite history.
   const ev = approved(2, 'a');
