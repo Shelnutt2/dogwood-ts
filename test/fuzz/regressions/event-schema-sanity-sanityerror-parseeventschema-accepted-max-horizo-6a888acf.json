@@ -1,0 +1,7 @@
+{
+  "target": "event-schema",
+  "kind": "sanity",
+  "note": "SanityError: parseEventSchema accepted max_horizon = 778222015609621700000 [parseEventSchema accepted max_horizon = N] (seed 1, iteration 9172)",
+  "input": "max_window=3d\nmax_horizon=199254740993d",
+  "key": "event-schema|sanity|SanityError|parseEventSchema accepted max_horizon = N"
+}

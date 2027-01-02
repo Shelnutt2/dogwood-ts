@@ -9,6 +9,7 @@
  * repeats that.
  */
 import type { Case, Diagnostic } from './types.ts';
+import { TABLE_CASES } from './temporal-table.ts';
 
 const CONTEXT = '{ input: { document: String, n: Long, opt?: Long, ok: Bool, price: decimal, when: datetime, ip: ipaddr, ttl: duration, nums: Set<Long>, times: Set<datetime>, who: User, doc: Doc, color: Color, rec: { a: Long, b?: String }, recT: { t: datetime } }, system: { now: Long, label: String }, top: String }';
 
@@ -97,10 +98,10 @@ export const DIAGNOSTICS: Diagnostic[] = [
 
   // ── Windows and the horizon ──
   { id: 'temporal-types-004', stage: 'temporal validity', ref: `${V}:1636`, meaning: 'a `within` window of zero or less', message: 'temporal window `{w}` must be positive; a zero or negative window matches no events, silently disabling this guard', status: 'fixed',
-    note: 'we accepted a zero window (`within 0s`, in `formerly`, `previous`, `since` and inside an aggregation body): the window was only compared with max_window. A negative window is refused by our parser (`expected an interval such as 1h`), where the reference parses it and refuses it here',
+    note: 'we accepted a zero window (`within 0s`, in `formerly`, `previous`, `since` and inside an aggregation body): the window was only compared with max_window. A negative window was refused by our parser (`expected an interval such as 1h`), where the reference parses it and refuses it here; it is now refused here too (temporal-syntax-095)',
     reject: 'temporal-types: windows: zero', accept: 'temporal-types: windows: one second' },
   { id: 'temporal-types-005', stage: 'temporal validity', ref: `${V}:1648`, meaning: 'a window whose length in seconds overflows a signed 64-bit integer', message: 'temporal window `{w}` is too large; its length in seconds overflows a 64-bit integer. Use a smaller window.', status: 'match',
-    note: 'we refuse it in the parser (`bad time interval`, src/parser.ts:200), at a lower bound: see temporal-types-053',
+    note: 'we refuse it where a condition uses it too (`bad time interval`, src/validate.ts), at a lower bound: see temporal-types-053. In a macro nothing calls, neither looks at it: temporal-syntax-098',
     reject: 'temporal-types: windows: overflows', accept: 'temporal-types: windows: one day' },
   { id: 'temporal-types-006', stage: 'temporal validity', ref: `${V}:1669`, meaning: 'a window longer than `max_window` (declared, or the default) when the event schema declares no `max_horizon` the window also exceeds', message: 'temporal window `{w}` exceeds the maximum allowed window `{max}` set by the event schema\'s `max_window`; shorten this window to at most `{max}`, or raise `max_window` in the event schema', status: 'match',
     reject: 'temporal-types: windows: over declared max_window', accept: 'temporal-types: windows: at declared max_window' },
@@ -231,10 +232,10 @@ export const DIAGNOSTICS: Diagnostic[] = [
 
   // ── Limits ──
   { id: 'temporal-types-053', stage: 'limits', ref: 'dogwood-language/src/extension/temporal/ast.rs:319', meaning: 'the largest window: its length in seconds must fit a signed 64-bit integer (2^63 - 1 = 9223372036854775807 s)', message: 'temporal window `{w}` is too large; its length in seconds overflows a 64-bit integer. Use a smaller window.', status: 'by design', overStrict: true, limit: 2 ** 63,
-    note: 'README, "Deliberate differences": time is a JS number here, so an interval longer than 2^53 - 1 seconds (9007199254740991 s, about 285 million years) is refused, in a window (`bad time interval`, src/parser.ts) and in the event schema\'s caps; the reference reads windows up to 2^63 - 1 s where `max_window` allows them. Refusing is the fail-closed side, and the reference\'s own bound is still enforced: what it refuses, we refuse (`limits: window one day past i64`). At and below 2^53 - 1 s the two agree (`limits: largest window this package reads`). Our own bound is temporal-types-067',
+    note: 'README, "Deliberate differences": time is a JS number here, so an interval longer than 2^53 - 1 seconds (9007199254740991 s, about 285 million years) is refused, in a window a condition uses (`bad time interval`, src/validate.ts) and in the event schema\'s caps; the reference reads windows up to 2^63 - 1 s where `max_window` allows them. Refusing is the fail-closed side, and the reference\'s own bound is still enforced: what it refuses, we refuse (`limits: window one day past i64`). At and below 2^53 - 1 s the two agree (`limits: largest window this package reads`). Our own bound is temporal-types-067',
     reject: 'temporal-types: limits: window one day past i64', accept: 'temporal-types: limits: largest window in days' },
   { id: 'temporal-types-067', stage: 'limits', ref: 'dogwood-language/src/extension/temporal/ast.rs:319', meaning: 'this package\'s own bound on a window, where the reference has none below 2^63 - 1 s: 2^53 - 1 seconds, the largest whole number of seconds a JS number holds exactly', message: '', status: 'by design', overStrict: true, limit: 2 ** 53 - 1,
-    note: 'README, "Deliberate differences": see temporal-types-053. We refuse the accept case, a window of 2^53 s under `max_window = 9223372036854775807s`, at the event schema (the cap itself is longer than 2^53 - 1 s), and would refuse the window in the parser (`bad time interval`, `limits: window of 2^53 seconds, over the cap`); the reference loads it. `limits: largest max_window in days` differs for the same reason',
+    note: 'README, "Deliberate differences": see temporal-types-053. We refuse the accept case, a window of 2^53 s under `max_window = 9223372036854775807s`, at the event schema (the cap itself is longer than 2^53 - 1 s), and would refuse the window where the condition uses it (`bad time interval`, `limits: window of 2^53 seconds, over the cap`); the reference loads it. `limits: largest max_window in days` differs for the same reason',
     accept: 'temporal-types: limits: window of 2^53 seconds' },
   { id: 'temporal-types-056', stage: 'limits', ref: `${V}:1717`, meaning: 'a decimal literal must fit a signed 64-bit integer at four decimal places (at most 922337203685477.5807)', message: '`decimal({text})` does not parse as a `decimal`: …', status: 'match', limit: 922337203685477.5807,
     reject: 'temporal-types: limits: decimal past the largest', accept: 'temporal-types: limits: largest decimal' },
@@ -296,7 +297,7 @@ export const CASES: Record<string, Case[]> = {
     c('zero hours in previous', rule(`previous within 0h ${P}{}`), 'must be positive'),
     c('zero in since', rule(`${P}{} since within 0m ${P}{}`), 'must be positive'),
     c('zero in an aggregation body', rule(`(count for (t: Timepoint). where (formerly within 0s (${P}{} && tp(t)))) > 1`), 'must be positive'),
-    c('negative', rule(`formerly within -1h ${P}{}`), 'expected an interval such as 1h'),
+    c('negative', rule(`formerly within -1h ${P}{}`), 'must be positive'),
     c('one second', rule(`formerly within 1s ${P}{}`), null),
     c('one day', rule(`formerly within 1d ${P}{}`), null),
     c('overflows', rule(`formerly within 9223372036854775807d ${P}{}`), 'bad time interval'),
@@ -882,4 +883,5 @@ export const CASES: Record<string, Case[]> = {
     ['action literals: literal type Action bare, no such action', TWO, 'permit (principal, action == A::Action::"a", resource) when temporal { formerly within 1h (A::Action::"a"::request{} && Action::"a" == A::Action::"a") };', '`Action::"a"` is not a declared action', pinless('zz: Long')],
     ['action literals: variable == action literal', TWO, 'permit (principal, action == A::Action::"a", resource) when temporal { exists (x: A::User). formerly within 1h (A::Action::"a"::request{ input.who: x } && x == A::Action::"a") };', 'equality requires both sides to have the same type, got `A::User` and `A::Action`', pinless('zz: Long')],
   ],
+  ...TABLE_CASES,
 };

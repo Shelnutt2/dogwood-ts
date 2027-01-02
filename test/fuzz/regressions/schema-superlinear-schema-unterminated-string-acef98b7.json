@@ -1,0 +1,15 @@
+{
+  "target": "schema",
+  "kind": "superlinear",
+  "note": "super-linear: 11.36 ms at n=2048, 41.39 ms at 2n, 155.63 ms at 4n: ratio 13.7 [n/2n/4n timing] (family schema-unterminated-string, count 2048)",
+  "recipe": {
+    "prefix": "entity E; type T = \"",
+    "open": "\\\"",
+    "middle": "",
+    "close": "",
+    "suffix": "",
+    "count": 2048
+  },
+  "family": "schema-unterminated-string",
+  "key": "family|schema-unterminated-string|superlinear"
+}

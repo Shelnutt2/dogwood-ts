@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in Cursor.eat@lexer.ts,arith@parser.ts,arithMul@parser.ts,term@parser.ts] (family temporal-parens, count 100000)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when temporal { formerly within 1h ",
+    "open": "(",
+    "middle": "Fz::Action::\"Login\"::request{ input.doc: context.input.doc }",
+    "close": ")",
+    "suffix": " };",
+    "count": 100000
+  },
+  "family": "temporal-parens",
+  "key": "family|temporal-parens|crash"
+}

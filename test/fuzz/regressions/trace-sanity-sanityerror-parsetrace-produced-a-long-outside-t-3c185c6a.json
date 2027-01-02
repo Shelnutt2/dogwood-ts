@@ -1,0 +1,7 @@
+{
+  "target": "trace",
+  "kind": "sanity",
+  "note": "SanityError: parseTrace produced a Long outside the 64-bit range [parseTrace produced a Long outside the N-bit range] (seed 1, iteration 486)",
+  "input": "@1 scope(p:z::\"\",e:x::\"\")n::\"\"::e(n:F::\"\",d:9999999999999999999)",
+  "key": "trace|sanity|SanityError|parseTrace produced a Long outside the N-bit range"
+}

@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in atom@parser.ts] (family temporal-formerly-chain, count 42105)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when temporal { ",
+    "open": "formerly within 1s ",
+    "middle": "Fz::Action::\"Login\"::request{ input.doc: context.input.doc }",
+    "close": "",
+    "suffix": " };",
+    "count": 42105
+  },
+  "family": "temporal-formerly-chain",
+  "key": "family|temporal-formerly-chain|crash"
+}

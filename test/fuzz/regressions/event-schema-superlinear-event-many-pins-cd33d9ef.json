@@ -1,0 +1,15 @@
+{
+  "target": "event-schema",
+  "kind": "superlinear",
+  "note": "super-linear: 12.48 ms at n=128, 39.43 ms at 2n, 142.58 ms at 4n: ratio 11.4 [n/2n/4n timing] (family event-many-pins, count 128) (replayed at n=256, where the growth is unmistakable)",
+  "recipe": {
+    "prefix": "decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), ",
+    "open": "pin p%i%: String = context.input.doc, ",
+    "middle": "z: String",
+    "close": "",
+    "suffix": " }",
+    "count": 256
+  },
+  "family": "event-many-pins",
+  "key": "family|event-many-pins|superlinear"
+}

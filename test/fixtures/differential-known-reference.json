@@ -1,0 +1,38 @@
+{
+ "note": "What the reference CLI does with each case under test/differential/known/ and closed/ (see test/differential/recorded.ts for the encoding). Written by UPDATE=1 node --test test/differential/known.test.ts; do not edit.",
+ "reference": "51a1647ba86f7d6235d7ec6a8dc417de015abbb6",
+ "cases": {
+  "closed/cedar-typecheck": {
+   "digest": "f60eba9824f1964b26286987fa60c12740abdcdf0bc3aca2c3be44d3e007b865",
+   "outcome": "R"
+  },
+  "closed/event-schema-type": {
+   "digest": "3085246a53caa8f07630a78f4cdcb856d19f9b42dfb6d34dc3167b8fe1b7676f",
+   "outcome": "@10+0 @20-"
+  },
+  "closed/relativization-budget": {
+   "digest": "b5b7294cacff5de961c1759ecfffccbc641df4c7fa6078e484700a623c81e3de",
+   "outcome": "R"
+  },
+  "closed/temporal-entity-typing": {
+   "digest": "96ab0106ddacd66681096825f59aa53e375c7dc288b0ddb3f81ea76e18d37ff5",
+   "outcome": "R"
+  },
+  "closed/temporal-optional-read": {
+   "digest": "34a174ecf621981324ec9bd54e75e6401f49c955a5539c484d81e7f29275686c",
+   "outcome": "R"
+  },
+  "closed/temporal-scope-attribute": {
+   "digest": "ff4b46aa24ffdc9985acef31af4951637b82cd52e6b6deddbde3db01f6e28d16",
+   "outcome": "R"
+  },
+  "closed/temporal-scope-typing": {
+   "digest": "335a50d8a151c8dfe1eb64d408309e9ad4f2c1c57b879cfde483513dc1cce87a",
+   "outcome": "R"
+  },
+  "known/non-monotone-positional": {
+   "digest": "d2e084047beb43165a77ded602d3ab68f34508e446c43c964ca6a6cf3542b0b7",
+   "outcome": "@30+0 @20+0"
+  }
+ }
+}

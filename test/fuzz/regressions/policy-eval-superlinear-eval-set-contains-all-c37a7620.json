@@ -1,0 +1,15 @@
+{
+  "target": "policy-eval",
+  "kind": "superlinear",
+  "note": "super-linear (quadratic); recorded by the campaign as: slow: 3283 ms for 257869 characters at count 20000 (bound 2679 ms) [over the time bound] (family eval-set-contains-all, count 20000) (replayed at n=4096, where the growth is unmistakable)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when { [",
+    "open": "%i%, ",
+    "middle": "0].containsAll([",
+    "close": "%i%, ",
+    "suffix": "0]) };",
+    "count": 4096
+  },
+  "family": "eval-set-contains-all",
+  "key": "family|eval-set-contains-all|superlinear"
+}

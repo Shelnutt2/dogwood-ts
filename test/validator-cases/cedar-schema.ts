@@ -54,6 +54,9 @@ const FED_GROUP = (shared: string, providers = 'providers: DP') => `action g; na
 
 const sets = (depth: number) => `entity U = { x: ${'Set<'.repeat(depth)}Long${'>'.repeat(depth)} };${A}`;
 const records = (depth: number) => `${'{ y: '.repeat(depth)}Long${' }'.repeat(depth)}`;
+/** `a0`, then each action in the one before; only the last applies to anything. */
+const actionChain = (length: number) => `entity U; action a0; ${Array.from({ length }, (_, i) => `action a${i + 1} in [a${i}]${i + 1 === length ? ' appliesTo { principal: [U], resource: [U] }' : ''};`).join(' ')}`;
+const namedGroups = (count: number) => Array.from({ length: count }, (_, i) => `permit (principal, action in [Action::"a${i}"], resource);`).join('\n');
 const aliases = (length: number, last: string) => Array.from({ length }, (_, i) => `type T${i} = ${i === length - 1 ? last : `T${i + 1}`};`).join(' ');
 const recordChain = (length: number, last: string) => Array.from({ length }, (_, i) => `type R${i} = { x: ${i === length - 1 ? last : `R${i + 1}`} };`).join(' ');
 const wide = (n: number) => `{ ${Array.from({ length: n }, (_, i) => `f${i}: Long`).join(', ')} }`;
@@ -66,7 +69,7 @@ export const DIAGNOSTICS: Diagnostic[] = [
   { id: 'cedar-schema-001', stage: 'limits', ref: `${DW}policy_schema.rs:61`, limit: 64,
     meaning: 'more than 64 of `(`, `[`, `{`, `<` open at once in the schema text (strings and `//` comments skipped), checked before Cedar parses it',
     message: 'action schema: nested too deeply at byte {i}: more than 64 records, `Set<…>` types or brackets open at once',
-    status: 'open', note: 'workstream F implements nesting limits. Ours: `MAX_DEPTH = 200` type levels in src/cedar-schema.ts, counted per type, not per open bracket (the entity and namespace braces count in the reference).',
+    status: 'fixed', note: 'we counted type levels only (`MAX_DEPTH = 200` in src/cedar-schema.ts, per type, through common types: cedar-schema-116). The reference\'s scan of the text now runs first (src/limits.ts `checkSchemaNesting`): open brackets, the entity and namespace braces included.',
     reject: 'cedar-schema: limits: 65 open at once', accept: 'cedar-schema: limits: 64 open at once' },
   { id: 'cedar-schema-002', stage: 'Cedar schema', ref: `${DW}policy_schema.rs:99`,
     meaning: 'one leading byte-order mark is stripped; any other U+FEFF is not whitespace to Cedar (Rust `\\s`) and is an invalid token',
@@ -475,6 +478,10 @@ export const DIAGNOSTICS: Diagnostic[] = [
     meaning: 'a type may nest records and sets through common types to any depth in the reference (5,000 tried): its text limit of 64 is per declaration, and resolution does not recurse',
     message: '', status: 'by design', note: 'we refuse a type more than 200 levels deep, counted through the common types it names ("type nesting is too deep"). The type checker and the run-time conformance check walk a type recursively, so an unbounded depth is a stack overflow (before this audit 5,000 sets chained through common types crashed the load with a RangeError, or were refused at about 100 levels, depending on the order of the declarations). Reaching 200 takes at least four declarations chained at the reference\'s own 64-level text limit.',
     accept: 'cedar-schema: limits: records 199 deep through common types' },
+  { id: 'cedar-schema-117', stage: 'limits', ref: `${CEDAR}schema.rs:911`, overStrict: true, limit: 1000000,
+    meaning: 'the reference computes the transitive closure of the entity and action hierarchies whole, whatever their size (measured: a chain of 2,000 action groups takes it 3 seconds, one of 4,000 more than 4 GiB)',
+    message: '', status: 'by design', note: 'the members of a group are found when a scope first names it, and one policy set may take at most 1,000,000 steps down the hierarchies of its schema (`schema: the entity and action hierarchies the policies name are too large to follow`, code `hierarchy-budget`, the number the run-time walk of an entity hierarchy already had). Building the closure whole, as the reference does, took 31 seconds for a chain of 8,000 action groups and memory quadratic in its length. A chain of any length loads while the policies name few of its groups; reaching the limit takes a policy set that names, one scope each, some 1,400 groups of one chain.',
+    accept: 'cedar-schema: limits: every group of a chain of 1450 actions named' },
   { id: 'cedar-schema-115', stage: 'limits', ref: 'dogwood-ops/src/bounds.rs:44', limit: 4194304,
     meaning: 'an MCP manifest is at most 4 MiB and 128 levels deep',
     message: '{bounds error}',
@@ -852,9 +859,10 @@ export const CASES: Record<string, Case[]> = {
     ['65 records open at once', `entity U = { x: ${records(64)} };${A}`, P, 'nested too deeply'],
     ['64 records open at once', `entity U = { x: ${records(63)} };${A}`, P, null],
     ['the namespace brace counts', `namespace N { ${sets(63)} }`, P, 'nested too deeply'],
-    ['200 sets', sets(200), P, 'type nesting is too deep'],
+    ['200 sets', sets(200), P, 'nested too deeply'],
     ['openers in strings and comments do not count', `// ${'{'.repeat(100)}\n@a("${'['.repeat(100)}") entity U = { "${'<'.repeat(100)}": Long };${A}`, P, null],
-    ['never closed', `entity U = { x: ${'Set<'.repeat(70)}Long };${A}`, P, `expected '>'`],
+    ['never closed', `entity U = { x: ${'Set<'.repeat(70)}Long };${A}`, P, 'nested too deeply'],
+    ['never closed, within the limit', `entity U = { x: ${'Set<'.repeat(60)}Long };${A}`, P, `expected '>'`],
     ['context through 64 aliases', `${aliases(64, `{ ${IN} }`)} ${ctx('T0')}`, P, null],
     ['context through 65 aliases', `${aliases(65, `{ ${IN} }`)} ${ctx('T0')}`, P, 'aliases through more than 64 common types'],
     ['input through 65 aliases', `${aliases(65, '{ n: Long }')} ${ctx('{ input: T0 }')}`, P, 'aliases through more than 64 common types'],
@@ -870,6 +878,8 @@ export const CASES: Record<string, Case[]> = {
     ['attribute through 200 aliases', `${aliases(200, 'Long')} ${ty('T0')}`, when('principal.x == 1'), null],
     ['attribute through 201 aliases', `${aliases(201, 'Long')} ${ty('T0')}`, when('principal.x == 1'), null],
     ['attribute through 5000 aliases', `${aliases(5000, 'Long')} ${ty('T0')}`, when('principal.x == 1'), null],
+    ['the first 100 groups of a chain of 1450 actions named', actionChain(1450), namedGroups(100), null],
+    ['every group of a chain of 1450 actions named', actionChain(1450), namedGroups(1450), null],
     ['records 198 deep through common types', `${recordChain(198, 'Long')} ${ty('R0')}`, P, null],
     ['records 199 deep through common types', `${recordChain(199, 'Long')} ${ty('R0')}`, P, null],
     ['records 199 deep through common types, innermost declared first', `${Array.from({ length: 199 }, (_, i) => `type R${198 - i} = { x: ${i === 0 ? 'Long' : `R${199 - i}`} };`).join(' ')} ${ty('R0')}`, P, null],

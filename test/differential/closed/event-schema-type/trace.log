@@ -1,0 +1,2 @@
+@10 scope(principal: Ops::Agent::"a", resource: Ops::Gateway::"g") request_context(input: { amount: 5 }) Ops::Action::"Pay"::request(input: { amount: 5 }, callerPrincipal: Ops::Agent::"a", ticket: "T-1")
+@20 scope(principal: Ops::Agent::"a", resource: Ops::Gateway::"g") request_context(input: { amount: 500 }) Ops::Action::"Pay"::request(input: { amount: 500 }, callerPrincipal: Ops::Agent::"a", ticket: 7)

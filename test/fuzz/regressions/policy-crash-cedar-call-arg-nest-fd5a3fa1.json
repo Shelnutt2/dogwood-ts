@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in add@parser.ts,and@parser.ts,args@parser.ts,expr@parser.ts,member@parser.ts,mult@parser.ts,primary@parser.ts] (family cedar-call-arg-nest, count 57142)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when { ",
+    "open": "[1].contains(",
+    "middle": "1",
+    "close": ")",
+    "suffix": " };",
+    "count": 57142
+  },
+  "family": "cedar-call-arg-nest",
+  "key": "family|cedar-call-arg-nest|crash"
+}

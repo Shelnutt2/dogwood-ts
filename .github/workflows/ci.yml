@@ -116,6 +116,23 @@ jobs:
       - name: Incremental against rescanning evaluation, on generated policies and traces (fixed seed)
         run: node test/incremental/equivalence.ts --seed 1 --decisions 50000
 
+      # The reference implementation is not built here: what it answers for
+      # 1,000 generated cases is recorded in the repository
+      # (test/fixtures/differential-reference.json), and the unit tests above
+      # have compared every decision with it. This compares them again with
+      # every decision also reached by the rescan.
+      - name: Generated differential against the recorded reference verdicts, with the incremental assertion
+        env:
+          DOGWOOD_ASSERT_INCREMENTAL: '1'
+        run: node --test test/differential/recorded.test.ts
+
+      # Crashes, hangs and super-linear parsing: any finding fails the job.
+      # The reference corpora are read as seeds, as data.
+      - name: Fuzz every parser for 60 seconds (fixed seed)
+        env:
+          DOGWOOD_REPO: ${{ runner.temp }}/dogwood
+        run: npm run fuzz
+
   floor:
     name: Compiled package on the oldest supported Node
     runs-on: ubuntu-24.04

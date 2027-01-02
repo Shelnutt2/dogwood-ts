@@ -18,6 +18,8 @@ Then read README.md for current status and limits.
     DOGWOOD_REPO=../dogwood npm run conformance
     DOGWOOD_REPO=../dogwood DOGWOOD_BIN=../dogwood/target/release/dogwood node test/validator-parity.ts
     DOGWOOD_BIN=../dogwood/target/release/dogwood node test/validator-gen/run.ts --seed 1 --cases 3000
+    DOGWOOD_REPO=../dogwood DOGWOOD_BIN=../dogwood/target/release/dogwood npm run differential -- --seed 1 --cases 5000 --mode gen
+    DOGWOOD_REPO=../dogwood npm run fuzz   # 60 s over every parser; 0 findings
 
 Conformance must stay at zero wrong verdicts. `SHOW=100` prints every case.
 
@@ -49,6 +51,7 @@ binaries installed; no Docker):
 - src/own.ts: own-property reads; options and records are never read through the prototype chain
 - src/snapshot.ts: the boundary: the caller's event is read once into a detached copy, payloads are
   checked, and the reference's bounds on one event are applied
+- src/limits.ts: the reference's nesting limits (32; 64 in a Cedar schema), as ports of its text scans and tree measure
 - src/cedar.ts: Cedar expression evaluator
 - src/temporal.ts: past-time evaluation over one partition key's history array by rescanning
   (`Monitor`): the definition, the fallback, and the oracle for incremental.ts
@@ -99,6 +102,20 @@ binaries installed; no Docker):
 - test/incremental/: incremental against rescanning evaluation: `equivalence.ts` (`--corpora`,
   `--postgres`, `--seed N --decisions M`), the generator, `measure.ts`, and the unit tests
 - test/budget.test.ts: what the step budget charges, and that the worst decisions are denied promptly
+- test/differential/: generated and mutated cases through the reference CLI and this engine, every
+  verdict compared (docs/testing.md): `run.ts` (`npm run differential`), the generators (`gen*.ts`,
+  `mutate.ts`), `compare.ts`, `minimize.ts`, `known/` and `closed/` (one reproducer per documented
+  and per closed difference), `recorded.test.ts` with test/fixtures/differential-reference.json (the
+  reference's answers for 1,000 generated cases, replayed by `npm test`), the optional wasm oracle
+- test/fuzz/: the parser fuzzer (`npm run fuzz`), its repeated-construct families, and
+  `regressions/`, the fixtures `npm test` replays
+- test/property/: properties of the engine on generated cases
+- test/reference-agreement.test.ts: regression tests for what the differential found, each checked
+  against the reference's recorded answer (test/fixtures/reference-agreement.json; `UPDATE=1` with
+  `DOGWOOD_BIN` records again) and against the reference when it is there. No test is skipped
+  without the CLI: CI fails on a skipped unit test
+- test/depth-limits.test.ts, test/depth-shapes.ts: nesting 100,000 deep of every kind, the limits at
+  the reference's numbers, and the linear-time guarantees
 - scripts/pg-test-cluster.sh: a throwaway local PostgreSQL cluster for them
 
 ## Known gaps in this prototype (BRIEF.md has the full scope)
@@ -131,6 +148,14 @@ binaries installed; no Docker):
   (dogwood-language/src/interpreter/eval.rs); check there before changing them.
 - The rescanning evaluator is the oracle; a change to the incremental evaluator is checked with
   test/incremental/equivalence.ts.
+- A verdict is the reference's verdict. A change to evaluation is checked with `npm run differential`
+  (`--mode gen` and `--mode mutate`; again with `DOGWOOD_ASSERT_INCREMENTAL=1`), and a change to the
+  generator with `--record`. A disagreement is fixed from the reference's source with a case in the
+  homes above, or listed by name in docs/testing.md with its README entry; it is never made to go
+  away by not generating the shape.
+- Every parser and walk is linear and bounded: a change to lexer.ts, parser.ts, macros.ts,
+  cedar-schema.ts, schema.ts or trace.ts is checked with `npm run fuzz`, and a finding becomes a
+  fixture in test/fuzz/regressions/.
 - The core (everything `src/index.ts` reaches) imports nothing: no package and
   no Node built-in. Only `src/postgres.ts` and `src/postgres-store.ts` may use
   Node (`node:crypto`), and nothing may import `pg`: the caller hands in a pool.

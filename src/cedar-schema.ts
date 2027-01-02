@@ -12,7 +12,9 @@
  * Not modelled, and rejected by name instead of being skipped: `external`
  * declarations (RFC 116) and the JSON schema format.
  */
+import { EngineLimitError } from './errors.ts';
 import { DogwoodError, lex } from './lexer.ts';
+import { MAX_SCHEMA_NESTING, schemaNestingViolation } from './limits.ts';
 
 /** A Cedar validator type. `bool.v` is the singleton `True`/`False` type when set. */
 export type Ty =
@@ -25,13 +27,18 @@ export type Ty =
 export type ExtName = 'ipaddr' | 'decimal' | 'datetime' | 'duration';
 export interface Attr { ty: Ty; required: boolean }
 
+/** The transitive members of one node of a hierarchy: what is read of a `Set`, which is one. */
+export interface Descendants extends Iterable<string> {
+  has(name: string): boolean;
+  readonly size: number;
+}
 export interface EntityTypeInfo {
   name: string;
   attrs: Map<string, Attr>;
   /** The entity types its `in` list names, resolved. Absent for a type added after parsing. */
   parents?: string[];
   /** Every entity type that can be a member (transitively) of this one. */
-  descendants: Set<string>;
+  descendants: Descendants;
   tags?: Ty;
   /** The permitted ids, for an enumerated entity type. */
   enum?: string[];
@@ -50,7 +57,7 @@ export interface ActionInfo {
   /** Uids of the actions its `in` list names, resolved. */
   parents: string[];
   /** Uids of every action that is (transitively) `in` this one. */
-  descendants: Set<string>;
+  descendants: Descendants;
 }
 export interface CedarSchema {
   entityTypes: Map<string, EntityTypeInfo>;
@@ -339,6 +346,9 @@ class Parser {
 const qualify = (ns: string, name: string): string => (ns ? `${ns}::${name}` : name);
 
 export function parseCedarSchema(src: string): CedarSchema {
+  // As the reference scans the text before Cedar parses it: at most 64 brackets open at once, `<` included.
+  const tooDeep = schemaNestingViolation(src);
+  if (tooDeep >= 0) fail(`nested too deeply at offset ${tooDeep}: more than ${MAX_SCHEMA_NESTING} records, \`Set<...>\` types or brackets open at once`);
   const p = new Parser(src);
   p.parse();
 
@@ -478,10 +488,11 @@ export function parseCedarSchema(src: string): CedarSchema {
     },
   };
   const parents = new Map<string, string[]>();
+  const entitiesUnder = descendantsIn(parents);
   for (const [q, e] of entityDecls) {
     const attrs = type(e.attrs, e.ns, 1);
     if (attrs.k !== 'record') return fail(`the shape of \`${q}\` is not a record`);
-    const info: EntityTypeInfo = { name: q, attrs: attrs.attrs, descendants: new Set() };
+    const info: EntityTypeInfo = { name: q, attrs: attrs.attrs, descendants: entitiesUnder(q) };
     if (e.tags) info.tags = type(e.tags, e.ns, 1);
     if (e.enum) {
       info.enum = e.enum;
@@ -490,15 +501,15 @@ export function parseCedarSchema(src: string): CedarSchema {
     info.parents = e.memberOf.map((m) => entityRef(m, e.ns));
     parents.set(q, info.parents);
   }
-  closeDescendants(parents, (q) => s.entityTypes.get(q)!.descendants);
 
   const actionParents = new Map<string, string[]>();
+  const actionsUnder = descendantsIn(actionParents);
   const declared = new Set(p.actions.map((a) => actionUid(qualify(a.ns, 'Action'), a.id)));
   if (declared.size !== p.actions.length) fail('an action is declared twice');
   for (const a of p.actions) {
     const type_ = qualify(a.ns, 'Action');
     const uid = actionUid(type_, a.id);
-    const info: ActionInfo = { uid, type: type_, id: a.id, principals: [], resources: [], context: { k: 'record', attrs: new Map(), open: false }, declaresContext: false, parents: [], descendants: new Set() };
+    const info: ActionInfo = { uid, type: type_, id: a.id, principals: [], resources: [], context: { k: 'record', attrs: new Map(), open: false }, declaresContext: false, parents: [], descendants: actionsUnder(uid) };
     if (a.applies) {
       info.principals = [...new Set(a.applies.principals.map((x) => entityRef(x, a.ns)))];
       info.resources = [...new Set(a.applies.resources.map((x) => entityRef(x, a.ns)))];
@@ -519,23 +530,52 @@ export function parseCedarSchema(src: string): CedarSchema {
     }));
   }
   if (hasCycle(actionParents)) fail('cycle in action hierarchy');
-  closeDescendants(actionParents, (u) => s.actions.get(u)!.descendants);
   return s;
 }
 
-/** Fill each node's set of transitive descendants from a child -> parents map. */
-function closeDescendants(parents: Map<string, string[]>, descendants: (node: string) => Set<string>): void {
-  for (const child of parents.keys()) {
+/**
+ * How many steps down its hierarchies one schema may take before it is refused. The members of a node
+ * are found when a policy first needs them, so a chain of 100,000 action groups costs nothing until a
+ * scope names one; what is bounded is the sets a policy set makes us build (naming every group of a
+ * chain of n builds n^2 / 2 members).
+ */
+export const MAX_SCHEMA_HIERARCHY_STEPS = 1_000_000;
+/**
+ * The transitive descendants of each node of a hierarchy given as child -> parents (`parents` may
+ * still be filled in after this call). A node is not its own descendant, even on a cycle of entity types.
+ */
+export function descendantsIn(parents: Map<string, string[]>): (node: string) => Descendants {
+  let children: Map<string, string[]> | undefined;
+  let steps = 0;
+  const below = (node: string): Set<string> => {
+    if (!children) {
+      children = new Map();
+      for (const [child, above] of parents) {
+        for (const parent of above) {
+          const list = children.get(parent);
+          if (list) list.push(child); else children.set(parent, [child]);
+        }
+      }
+    }
     const seen = new Set<string>();
-    const todo = [...parents.get(child)!];
+    const todo = [...(children.get(node) ?? [])];
     while (todo.length) {
+      if (++steps > MAX_SCHEMA_HIERARCHY_STEPS) {
+        throw new EngineLimitError('hierarchy-budget', `schema: the entity and action hierarchies the policies name are too large to follow: more than ${MAX_SCHEMA_HIERARCHY_STEPS} steps`);
+      }
       const x = todo.pop()!;
       if (seen.has(x)) continue;
       seen.add(x);
-      if (x !== child) descendants(x).add(child);
-      for (const y of parents.get(x) ?? []) todo.push(y);
+      for (const y of children.get(x) ?? []) todo.push(y);
     }
-  }
+    seen.delete(node);
+    return seen;
+  };
+  return (node) => {
+    let found: Set<string> | undefined;
+    const all = () => (found ??= below(node));
+    return { has: (name) => all().has(name), get size() { return all().size; }, [Symbol.iterator]: () => all()[Symbol.iterator]() };
+  };
 }
 function hasCycle(parents: Map<string, string[]>): boolean {
   const state = new Map<string, 1 | 2>();
@@ -555,19 +595,31 @@ function hasCycle(parents: Map<string, string[]>): boolean {
 }
 
 /** A type as Cedar prints it in diagnostics. */
+/**
+ * How many nodes of a type are printed before the rest is `<truncated>` (Cedar's `DISPLAY_NODE_BUDGET`).
+ * A type built from common types that each name the one before twice is exponentially larger than its
+ * declarations, and only a budget that runs through the whole walk bounds the text.
+ */
+const DISPLAY_NODE_BUDGET = 1000;
 export function showType(t: Ty): string {
-  switch (t.k) {
-    case 'never': return '__cedar::internal::Never';
-    case 'bool': return t.v === undefined ? 'Bool' : t.v ? '__cedar::internal::True' : '__cedar::internal::False';
-    case 'long': return 'Long';
-    case 'string': return 'String';
-    case 'anyEntity': return '__cedar::internal::AnyEntity';
-    case 'entity': return t.name;
-    case 'set': return t.of ? `Set<${showType(t.of)}>` : 'Set<__cedar::internal::Any>';
-    case 'record': {
-      const keys = [...t.attrs.keys()].sort();
-      return `${t.open ? '__cedar::internal::OpenRecord' : ''}{${keys.map((k) => `${k}${t.attrs.get(k)!.required ? '' : '?'}: ${showType(t.attrs.get(k)!.ty)},`).join('')}}`;
+  let budget = DISPLAY_NODE_BUDGET;
+  const show = (t: Ty): string => {
+    if (budget === 0) return '<truncated>';
+    budget--;
+    switch (t.k) {
+      case 'never': return '__cedar::internal::Never';
+      case 'bool': return t.v === undefined ? 'Bool' : t.v ? '__cedar::internal::True' : '__cedar::internal::False';
+      case 'long': return 'Long';
+      case 'string': return 'String';
+      case 'anyEntity': return '__cedar::internal::AnyEntity';
+      case 'entity': return t.name;
+      case 'set': return t.of ? `Set<${show(t.of)}>` : 'Set<__cedar::internal::Any>';
+      case 'record': {
+        const keys = [...t.attrs.keys()].sort();
+        return `${t.open ? '__cedar::internal::OpenRecord' : ''}{${keys.map((k) => `${k}${t.attrs.get(k)!.required ? '' : '?'}: ${show(t.attrs.get(k)!.ty)},`).join('')}}`;
+      }
+      case 'ext': return t.name;
     }
-    case 'ext': return t.name;
-  }
+  };
+  return show(t);
 }

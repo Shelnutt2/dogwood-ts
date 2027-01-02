@@ -1,0 +1,15 @@
+{
+  "target": "policy-eval",
+  "kind": "superlinear",
+  "note": "super-linear: 12.80 ms at n=512, 43.39 ms at 2n, 164.36 ms at 4n: ratio 12.8 [n/2n/4n timing] (family like-eval-literal-tail, count 512) (replayed at n=1024, where the growth is unmistakable)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when { context.input.s like \"*",
+    "open": "a",
+    "middle": "b",
+    "close": "",
+    "suffix": "\" };",
+    "count": 1024
+  },
+  "family": "like-eval-literal-tail",
+  "key": "family|like-eval-literal-tail|superlinear"
+}

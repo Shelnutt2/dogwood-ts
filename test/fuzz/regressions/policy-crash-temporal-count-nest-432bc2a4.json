@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in arith@parser.ts,arithMul@parser.ts,atom@parser.ts,attempt@parser.ts,comparison@parser.ts,condition@parser.t] (family temporal-count-nest, count 14285)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when temporal { ",
+    "open": "(count for (t%i%: Timepoint). where (tp(t%i%) && ",
+    "middle": "Fz::Action::\"Login\"::request{ input.doc: context.input.doc }",
+    "close": ")) >= 0",
+    "suffix": " };",
+    "count": 14285
+  },
+  "family": "temporal-count-nest",
+  "key": "family|temporal-count-nest|crash"
+}

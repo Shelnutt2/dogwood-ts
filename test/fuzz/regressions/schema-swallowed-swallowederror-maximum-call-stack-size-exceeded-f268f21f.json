@@ -1,0 +1,7 @@
+{
+  "target": "schema",
+  "kind": "swallowed",
+  "note": "SwallowedError: Maximum call stack size exceeded [Maximum call stack size exceeded] (seed 1, iteration 1022)",
+  "input": "entity E;\ntype T0 = { v: Long, next?: T24 };\ntype T1 = { v: Long, next?: T0 };\ntype T2 = { v: Long, next?: T1 };\ntype T3 = { v: Long, next?: T2 };\ntype T4 = { vnext?: T3 };\ntype T5 = { v: Long, next?: T4 };\ntype T6 = { v: Long, next?: T5 };\ntype T7 = { v: Long, next?: T6 };\ntype T8 = { v: Long, next?: T7 };\ntype T9 = { v: Long, next?: T8 };\ntype T10 = { v: Long, next?: T9 };\ntype T11 = { v: Long, next?: T10 };\ntype T12 = { v: Long, next?: T11 };\ntype T13 = { v: Long, next?: T12 };\ntype T14 = { v: Long, next?: T13 };\ntype T15 = { v: Long, next?: T14 };\ntype T16 = { v: Long, next?: T15 };\ntype T17 = { v: Long, next?: T16 };\ntype T18 = { v: Long, next?: T17 };\ntype T19 = { v: Long, next?: T18 };\ntype T20 = { v: Long, next?: T19 };\ntype T21 = { v: Long, next?: T20 };\ntype T22 = { v: Long, next?: T21 };\ntype T23 = { v: Long, next?: T22 };\ntype T24 = { v: Long, next?: T23 };\naction \"f\" appliesTo {context: { input: T0 } };",
+  "key": "schema|swallowed|SwallowedError|Maximum call stack size exceeded"
+}

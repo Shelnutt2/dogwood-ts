@@ -1,0 +1,15 @@
+{
+  "target": "event-schema",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in Cursor.expect@lexer.ts,fields@schema.ts] (family event-pin-nest, count 72727)",
+  "recipe": {
+    "prefix": "decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), ",
+    "open": "pin f: { ",
+    "middle": "x: String",
+    "close": " }",
+    "suffix": " }",
+    "count": 72727
+  },
+  "family": "event-pin-nest",
+  "key": "family|event-pin-nest|crash"
+}

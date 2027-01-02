@@ -1,0 +1,7 @@
+{
+  "target": "policy",
+  "kind": "hang",
+  "note": "hang: no progress for 2000 ms on an input of 283 characters [repeats \"f (\"] (seed 1, iteration 19)",
+  "input": "def temporal f(?x) { ?x };\npermit (principal, action == Fz::Action::\"Read\", resource) when temporal { formerly within 1h f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(f(Fz::Action::\"Login\"::request{ input.doc: context.input.doc }))))))))))))))))))))))))))))))))) };",
+  "key": "policy|hang|repeats \"f (\""
+}

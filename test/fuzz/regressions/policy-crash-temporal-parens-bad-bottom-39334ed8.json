@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in arith@parser.ts,arithMul@parser.ts,term@parser.ts] (family temporal-parens-bad-bottom, count 100000)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when temporal { formerly within 1h ",
+    "open": "(",
+    "middle": ";",
+    "close": ")",
+    "suffix": " };",
+    "count": 100000
+  },
+  "family": "temporal-parens-bad-bottom",
+  "key": "family|temporal-parens-bad-bottom|crash"
+}

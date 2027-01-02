@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in cond@macros.ts] (family temporal-refine-chain, count 44444)",
+  "recipe": {
+    "prefix": "def temporal r(?p) { formerly within 1h ?p",
+    "open": "{ input.doc: \"x\" }",
+    "middle": "",
+    "close": "",
+    "suffix": " };\npermit (principal, action == Fz::Action::\"Read\", resource) when temporal { r(Fz::Action::\"Login\"::request{}) };",
+    "count": 44444
+  },
+  "family": "temporal-refine-chain",
+  "key": "family|temporal-refine-chain|crash"
+}

@@ -1,0 +1,6 @@
+namespace Ops {
+  entity Agent { name: String };
+  entity Gateway;
+  action "Approve" appliesTo { principal: [Agent], resource: [Gateway], context: { input: { invoice: String } } };
+  action "Pay" appliesTo { principal: [Agent], resource: [Gateway], context: { input: { invoice: String, amount: Long, note?: String } } };
+}

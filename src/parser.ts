@@ -1,6 +1,7 @@
 import { Cursor, DogwoodError, lex } from './lexer.ts';
 import type { ActionScope, Binder, Cond, EntityScope, Expr, Macro, MacroArg, NamedArg, Policy, PolicyFile, Term, Window } from './ast.ts';
 import { entity, extension, likeMatcher, long } from './values.ts';
+import { POLICY_KEYWORDS, TEMPORAL_KEYWORDS, checkNesting, checkTreeDepth } from './limits.ts';
 
 const UNITS: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 };
 const I64_MIN = -(2n ** 63n);
@@ -144,13 +145,15 @@ function primary(c: Cursor): Expr {
   }
   if (c.eat('{')) {
     const fields: [string, Expr][] = [];
+    const keys = new Set<string>();
     if (c.is(',') && c.is('}', 1)) c.next();
     while (!c.eat('}')) {
       // A key is a name or a string; `true` and `false` are literals, not names.
       if ((c.peek().k !== 'string' && c.peek().k !== 'ident') || c.is('true') || c.is('false')) c.fail('record keys must be identifiers or string literals');
       const k = c.peek().k === 'string' ? str(c) : c.ident();
       c.expect(':');
-      if (fields.some(([n]) => n === k)) c.fail(`duplicate record key ${k}`);
+      if (keys.has(k)) c.fail(`duplicate record key ${k}`);
+      keys.add(k);
       fields.push([k, expr(c)]);
       if (!c.is('}')) c.expect(',');
     }
@@ -159,8 +162,10 @@ function primary(c: Cursor): Expr {
   if (t.k !== 'ident') c.fail('expected an expression');
   if (t.v === 'temporal' && c.is('{', 1)) {
     c.next(); c.expect('{');
+    temporalNesting(c);
     const body = condition(c);
     c.expect('}');
+    checkTreeDepth(body, 'cond', 'temporal expression');
     return { t: 'temporal', cond: body };
   }
   if (t.v === 'true' || t.v === 'false') { c.next(); return { t: 'lit', v: t.v === 'true' }; }
@@ -205,8 +210,29 @@ export function condition(c: Cursor): Cond {
   return l;
 }
 function negated(c: Cursor): Cond {
-  if (c.eat('!')) return { c: 'not', e: negated(c) };
-  return atom(c);
+  // A run of `!` is read by a loop: the tree it builds is measured once the block is whole.
+  let n = 0;
+  while (c.eat('!')) n++;
+  let e = atom(c);
+  for (; n > 0; n--) e = { c: 'not', e };
+  return e;
+}
+/**
+ * Bound the nesting of the temporal text that starts at the cursor (a block or a `def temporal` body, just
+ * after its `{`) before anything recurses into it. The text is what the reference hands its temporal parser:
+ * everything up to the brace that closes the block.
+ */
+function temporalNesting(c: Cursor): void {
+  const from = c.i > 0 ? c.toks[c.i - 1]!.pos + 1 : 0;
+  let open = 0;
+  let end = c.src.length;
+  for (let i = c.i; i < c.toks.length; i++) {
+    const t = c.toks[i]!;
+    if (t.k !== 'punct') continue;
+    if (t.v === '{') open++;
+    else if (t.v === '}' && open-- === 0) { end = t.pos; break; }
+  }
+  checkNesting(c.src.slice(from, end), TEMPORAL_KEYWORDS, from);
 }
 function sinceExpr(c: Cursor): Cond {
   const left = negated(c);
@@ -219,9 +245,17 @@ function within(c: Cursor): Window {
   if (c.peek().k === 'param') return { param: c.next().v };
   return interval(c);
 }
+/** A minus sign written against the digits of an interval: the reference's `integer` token takes one. */
+const signedInterval = (c: Cursor): boolean => c.is('-') && c.peek(1).k === 'int' && c.peek(1).pos === c.peek().pos + 1;
 function interval(c: Cursor): { seconds: number } {
+  // The grammar reads any amount a signed 64-bit integer holds, and validation refuses the window where a
+  // condition uses it: a negative one (`must be positive`) and one too long to count in seconds (`bad time
+  // interval`). In the body of a macro nothing calls, it is never looked at, as in the reference.
+  const negative = signedInterval(c);
+  if (negative) c.next();
   if (c.peek().k !== 'int') c.fail('expected an interval such as 1h');
-  const n = Number(c.next().v);
+  const digits = c.next().v.replace(/^0+(?=.)/, '');
+  const n = Number(digits);
   // The unit is one letter and needs no word boundary after it (`1hApp::…` is `1h`, then `App::…`):
   // split it off the identifier it was read with.
   const u = c.peek();
@@ -229,8 +263,15 @@ function interval(c: Cursor): { seconds: number } {
     c.toks.splice(c.i, 1, { k: 'ident', v: u.v[0]!, pos: u.pos }, ...lex(u.v.slice(1)).slice(0, -1).map((x) => ({ ...x, pos: x.pos + u.pos + 1 })));
   }
   const unit = c.ident();
-  const mult = UNITS[unit];
-  if (!mult || !Number.isSafeInteger(n * mult)) c.fail('bad time interval');
+  // A unit is one of the four letters: `constructor` and the like are names `UNITS` has only by inheritance.
+  if (!Object.hasOwn(UNITS, unit)) c.fail('bad time interval');
+  const mult = UNITS[unit]!;
+  // Only a count the reference's 64-bit integer cannot hold is refused here, as it refuses it
+  // (`integer literal ... is out of range`).
+  if (digits.length > 19 || BigInt(digits) > (negative ? 2n ** 63n : 2n ** 63n - 1n)) c.fail('bad time interval');
+  // No negative window is usable, so how negative it is does not matter. A positive one too long for a JS
+  // number to count in seconds stays a number that is no safe integer, which is how validation knows it.
+  if (negative) return { seconds: -Math.min(n * mult, Number.MAX_SAFE_INTEGER) };
   return { seconds: n * mult };
 }
 function slot(c: Cursor): { name: string; sigil?: '?' | '$' } {
@@ -412,7 +453,8 @@ function macroArgsOnce(c: Cursor): MacroArg[] {
   c.expect('(');
   const ends = () => c.is(',') || c.is(')');
   while (!c.eat(')')) {
-    if (c.peek().k === 'int' && c.peek(1).k === 'ident' && c.peek(1).v in UNITS) out.push({ window: interval(c) });
+    const int = signedInterval(c) ? 1 : 0;
+    if (c.peek(int).k === 'int' && c.peek(int + 1).k === 'ident' && c.peek(int + 1).v in UNITS) out.push({ window: interval(c) });
     else {
       const far: Farthest = { at: c.i };
       const cond = alternative(c, far, () => { const x = condition(c); if (!ends()) c.fail(`expected ',' or ')'`); return x; });
@@ -550,7 +592,7 @@ function scopeVariable(c: Cursor, scope: Scope, late: DogwoodError[]): void {
   }
   const op = SCOPE_OPS.find((o) => c.is(o));
   let operand: Expr | undefined;
-  if (op) { c.next(); operand = expr(c); }
+  if (op) { c.next(); operand = expr(c); checkTreeDepth(operand, 'expr'); }
   if (is !== undefined && op && op !== 'in') scopeError(`\`is Type ${op} ...\` is not valid; only \`is Type in ...\` is allowed`, at);
   if (op === '=') scopeError('`=` is not a valid operator in this scope; did you mean `==`?', at);
   if (op && op !== '==' && op !== 'in') scopeError(`scope only allows \`==\` or \`in\`, found \`${op}\``, at);
@@ -608,6 +650,7 @@ function policy(c: Cursor, late: DogwoodError[]): Policy {
       e = expr(c);
       c.expect('}');
     }
+    checkTreeDepth(e, 'expr');
     conditions.push({ unless: kw === 'unless', expr: e });
   }
   return { annotations, effect, principal, action, resource, conditions };
@@ -630,8 +673,10 @@ function macro(c: Cursor): Macro {
   if (dialect === 'temporal') {
     // As the reference reads a body: a value when all of it is arithmetic over at least one aggregation
     // (a macro call is one), else a condition; a value with no aggregation that is no condition either is refused.
+    temporalNesting(c);
     const start = c.i;
     const value = attempt(c, () => { const x = arith(c); if (!c.is('}')) c.fail('}'); return x; });
+    if (value) checkTreeDepth(value, 'term', 'temporal expression');
     const aggregates = (x: Term): boolean => x.t === 'count' || x.t === 'sum' || x.t === 'aggcall' || (x.t === 'arith' && (aggregates(x.l) || aggregates(x.r)));
     if (value && aggregates(value)) m.expr = { t: 'temporal', cond: { c: 'cmp', op: '==', l: value, r: { t: 'wild' } } };
     else if (value) {
@@ -639,15 +684,18 @@ function macro(c: Cursor): Macro {
       m.cond = attempt(c, () => { const x = condition(c); if (!c.is('}')) c.fail('}'); return x; }) ?? undefined;
       if (!m.cond) c.fail('a `def temporal` body must be a temporal condition, an aggregation, or arithmetic over aggregations (a value body needs at least one `count`/`sum`)');
     } else m.cond = condition(c);
+    if (m.cond) checkTreeDepth(m.cond, 'cond', 'temporal expression');
   }
-  if (dialect === 'cedar') m.expr = expr(c);
+  if (dialect === 'cedar') { m.expr = expr(c); checkTreeDepth(m.expr, 'expr'); }
   c.expect('}');
   c.expect(';');
   return m;
 }
 
 export function parse(source: string): PolicyFile {
-  const c = new Cursor(lex(source));
+  // Before anything recurses: brackets and `if`s open at once, as the reference scans its source.
+  checkNesting(source, POLICY_KEYWORDS);
+  const c = new Cursor(lex(source), source);
   const out: PolicyFile = { macros: [], policies: [] };
   // Refusals the reference makes after parsing (a template slot in a scope): the first is thrown once the file has parsed.
   const late: DogwoodError[] = [];

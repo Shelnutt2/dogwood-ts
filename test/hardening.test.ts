@@ -583,7 +583,10 @@ test('G-13: macro expansion is charged for what it would build, as the reference
   // The reference loads 17 levels (786,443 nodes charged) and refuses 18 (1,572,876); recorded from its CLI.
   assert.doesNotThrow(() => new Engine({ policies: policies(17), schema: s }));
   const started = performance.now();
-  for (const k of [18, 19, 30, 60]) assert.throws(() => new Engine({ policies: policies(k), schema: s }), /macro expansion exceeds the node budget of 1000000/, `${k} levels`);
+  for (const k of [18, 19, 30]) assert.throws(() => new Engine({ policies: policies(k), schema: s }), /macro expansion exceeds the node budget of 1000000/, `${k} levels`);
+  // Deeper than that the text itself is refused, as the reference refuses it (recorded from its CLI): 31 calls by the tree they parse to, 32 by their brackets.
+  assert.throws(() => new Engine({ policies: policies(31), schema: s }), /expression nested deeper than the limit of 32/, '31 levels');
+  for (const k of [32, 60]) assert.throws(() => new Engine({ policies: policies(k), schema: s }), /nesting exceeds the maximum depth of 32/, `${k} levels`);
   assert.ok(performance.now() - started < 2000, 'refused before the tree is built');
   // The budget is one for the policy set, not one per condition, and temporal macros are charged the same way.
   const eight = Array.from({ length: 8 }, () => `permit (principal, action, resource) when { ${nest(15)} };`).join('\n');

@@ -19,6 +19,7 @@
  */
 import type { ActionScope, EntityScope, Expr, Policy } from './ast.ts';
 import { BOOL, LONG, STRING, actionUid, isActionType, showType, type ActionInfo, type Attr, type CedarSchema, type ExtName, type Ty, type WrittenSchema } from './cedar-schema.ts';
+import { EngineLimitError } from './errors.ts';
 import { DogwoodError } from './lexer.ts';
 import { extension } from './values.ts';
 
@@ -278,8 +279,33 @@ const SET_OF_ENTITIES: Ty = { k: 'set', of: ANY_ENTITY };
 const isTrue = (t: Ty | null): boolean => t?.k === 'bool' && t.v === true;
 const isFalse = (t: Ty | null): boolean => t?.k === 'bool' && t.v === false;
 
+/**
+ * Answers about a pair of set or record types, kept by identity. A type built from common types is a
+ * graph whose nodes are shared (forty declarations that each name the one before twice are forty
+ * records), and a comparison that walked it as a tree would take 2^40 steps: each pair is compared once.
+ */
+class Pairs<R> {
+  private readonly seen = new WeakMap<Ty, WeakMap<Ty, R>>();
+  get(a: Ty, b: Ty): R | undefined { return this.seen.get(a)?.get(b); }
+  set(a: Ty, b: Ty, r: R): R {
+    let of = this.seen.get(a);
+    if (!of) this.seen.set(a, (of = new WeakMap()));
+    of.set(b, r);
+    return r;
+  }
+}
+const compound = (a: Ty, b: Ty): boolean => (a.k === 'record' || a.k === 'set') && (b.k === 'record' || b.k === 'set');
+const equalPairs = new Pairs<boolean>();
+const subtypePairs = [new Pairs<boolean>(), new Pairs<boolean>()] as const;
+const orderPairs = new Pairs<number>();
+
 export function typeEquals(a: Ty, b: Ty): boolean {
+  if (a === b) return true;
   if (a.k !== b.k) return false;
+  if (!compound(a, b)) return typeEqualsOnce(a, b);
+  return equalPairs.get(a, b) ?? equalPairs.set(a, b, typeEqualsOnce(a, b));
+}
+function typeEqualsOnce(a: Ty, b: Ty): boolean {
   switch (a.k) {
     case 'bool': return a.v === (b as typeof a).v;
     case 'entity': case 'ext': return a.name === (b as typeof a).name;
@@ -295,6 +321,12 @@ export function typeEquals(a: Ty, b: Ty): boolean {
 }
 /** Cedar's `Type::is_subtype`; `strict` selects strict or permissive mode. */
 export function isSubtype(a: Ty, b: Ty, strict: boolean): boolean {
+  if (a === b) return true;
+  if (!compound(a, b)) return isSubtypeOnce(a, b, strict);
+  const pairs = subtypePairs[strict ? 1 : 0];
+  return pairs.get(a, b) ?? pairs.set(a, b, isSubtypeOnce(a, b, strict));
+}
+function isSubtypeOnce(a: Ty, b: Ty, strict: boolean): boolean {
   switch (a.k) {
     case 'never': return true;
     case 'bool': return b.k === 'bool' && (b.v === undefined || a.v === b.v);
@@ -345,6 +377,11 @@ const compareNames = (x: string, y: string): number => {
 };
 /** Cedar's ordering of types (the derived `Ord` of its `Type`): the order diagnostics list them in. */
 function compareTypes(a: Ty, b: Ty): number {
+  if (a === b) return 0;
+  if (!compound(a, b)) return compareTypesOnce(a, b);
+  return orderPairs.get(a, b) ?? orderPairs.set(a, b, compareTypesOnce(a, b));
+}
+function compareTypesOnce(a: Ty, b: Ty): number {
   const rank = (t: Ty) => ['never', 'bool', 'long', 'string', 'anyEntity', 'entity', 'set', 'record', 'ext'].indexOf(t.k);
   const name = compareNames;
   if (a.k !== b.k) return rank(a) - rank(b);
@@ -941,7 +978,7 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
       }
       return { lower, body: level[0] ?? lower.lit(true) };
     } catch (e) {
-      if (!(e instanceof DogwoodError)) throw e;
+      if (!(e instanceof DogwoodError) || e instanceof EngineLimitError) throw e;
       return { lower, error: e.message };
     }
   });
@@ -992,7 +1029,8 @@ export function typecheckPolicies(policies: Policy[], schema: CedarSchema, optio
       }
       if (impossible) report('policy is impossible: the policy expression evaluates to false for all valid requests', 'promoted');
     } catch (e) {
-      if (!(e instanceof DogwoodError)) throw e;
+      // A limit of ours is no finding about one policy: the set is refused for it, once.
+      if (!(e instanceof DogwoodError) || e instanceof EngineLimitError) throw e;
       report(e.message, 'syntax');
     }
     for (const [message, kind] of found) out.push({ policy: index, kind, message });

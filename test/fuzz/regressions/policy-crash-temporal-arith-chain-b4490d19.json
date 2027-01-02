@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in term@macros.ts] (family temporal-arith-chain, count 100000)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when temporal { formerly within 1h (Fz::Action::\"Login\"::request{ input.doc: context.input.doc } && ",
+    "open": "1 + ",
+    "middle": "1",
+    "close": "",
+    "suffix": " == 1) };",
+    "count": 100000
+  },
+  "family": "temporal-arith-chain",
+  "key": "family|temporal-arith-chain|crash"
+}

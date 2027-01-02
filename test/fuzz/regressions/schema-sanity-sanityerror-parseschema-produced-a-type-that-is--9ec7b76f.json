@@ -1,0 +1,7 @@
+{
+  "target": "schema",
+  "kind": "sanity",
+  "note": "SanityError: parseSchema produced a type that is not a Type (object) [parseSchema produced a type that is not a Type (object)] (seed 1, iteration 1880)",
+  "input": "namespace F{type T={a:g};type T1={a:__proto__,b:T};type T={};entity E;action\"\"appliesTo{principal:[],context:{i:T}};}",
+  "key": "schema|sanity|SanityError|parseSchema produced a type that is not a Type (object)"
+}

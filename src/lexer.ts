@@ -89,7 +89,9 @@ export function lex(src: string): Tok[] {
 export class Cursor {
   i = 0;
   toks: Tok[];
-  constructor(toks: Tok[]) { this.toks = toks; }
+  /** The text the tokens were read from, when the parser needs a stretch of it verbatim. */
+  src: string;
+  constructor(toks: Tok[], src = '') { this.toks = toks; this.src = src; }
   peek(o = 0): Tok { return this.toks[Math.min(this.i + o, this.toks.length - 1)]!; }
   next(): Tok { const t = this.peek(); this.i++; return t; }
   is(v: string, o = 0): boolean { const t = this.peek(o); return (t.k === 'punct' || t.k === 'ident') && t.v === v; }

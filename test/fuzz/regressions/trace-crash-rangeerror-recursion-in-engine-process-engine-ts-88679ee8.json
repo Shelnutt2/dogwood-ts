@@ -1,0 +1,14 @@
+{
+  "target": "trace",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in Engine.process@engine.ts] (seed 1, iteration 8771)",
+  "recipe": {
+    "prefix": "@1 scope(principal: Fz::User::\"u1\", resource: Fz::Box::\"b1\") Fz::Action::\"Login\"::response(input: { doc: \"d\" }, callerPrincipal: Fz::User::\"u1\", callerResource: Fz::Box::\"b1\",estId: \"r\", sestra: ",
+    "open": "[",
+    "count": 2214,
+    "middle": "1",
+    "close": "]",
+    "suffix": ")"
+  },
+  "key": "trace|crash|RangeError|recursion in Engine.process@engine.ts"
+}

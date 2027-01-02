@@ -1,0 +1,14 @@
+{
+  "target": "event-schema",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in eventType@schema.ts] (seed 1, iteration 36954)",
+  "recipe": {
+    "prefix": "decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A),",
+    "open": " f: {",
+    "count": 4531,
+    "middle": " x: String",
+    "close": " }",
+    "suffix": " }"
+  },
+  "key": "event-schema|crash|RangeError|recursion in eventType@schema.ts"
+}

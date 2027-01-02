@@ -1,0 +1,15 @@
+{
+  "target": "event-schema",
+  "kind": "superlinear",
+  "note": "super-linear: 10.41 ms at n=512, 37.61 ms at 2n, 187.38 ms at 4n: ratio 18.0 [n/2n/4n timing] (family event-record-nest, count 512)",
+  "recipe": {
+    "prefix": "decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), ",
+    "open": "f: { ",
+    "middle": "x: String",
+    "close": " }",
+    "suffix": " }",
+    "count": 512
+  },
+  "family": "event-record-nest",
+  "key": "family|event-record-nest|superlinear"
+}

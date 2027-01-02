@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in cond@macros.ts] (family temporal-and-chain, count 12500)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when temporal { formerly within 1h (",
+    "open": "Fz::Action::\"Login\"::request{ input.doc: context.input.doc } && ",
+    "middle": "Fz::Action::\"Login\"::request{ input.doc: context.input.doc }",
+    "close": "",
+    "suffix": ") };",
+    "count": 12500
+  },
+  "family": "temporal-and-chain",
+  "key": "family|temporal-and-chain|crash"
+}

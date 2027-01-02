@@ -1,0 +1,15 @@
+{
+  "target": "policy",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in add@parser.ts,and@parser.ts,expr@parser.ts,mult@parser.ts,primary@parser.ts,rel@parser.ts,unary@parser.ts] (family cedar-parens-bad-bottom, count 100000)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when { ",
+    "open": "(",
+    "middle": ";",
+    "close": ")",
+    "suffix": " };",
+    "count": 100000
+  },
+  "family": "cedar-parens-bad-bottom",
+  "key": "family|cedar-parens-bad-bottom|crash"
+}

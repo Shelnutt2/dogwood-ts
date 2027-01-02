@@ -233,7 +233,7 @@ export const DIAGNOSTICS: Diagnostic[] = [
   // ── limits ─────────────────────────────────────────────────────────────
   { id: 'event-schema-053', stage: 'limits', ref: `${PARSE}:42`, meaning: 'brackets of an event schema nested deeper than 32 (the declaration body is level 1, so 31 record types inside one another is the most)',
     message: 'event schema parse error: nesting exceeds the maximum depth of {max_depth}', limit: 32,
-    status: 'open', note: 'workstream F implements nesting limits', reject: 'event-schema: limits: 32 nested records', accept: 'event-schema: limits: 31 nested records' },
+    status: 'fixed', note: 'nothing bounded nesting before: the scan of syntax-119, with no keywords, now runs over the event schema text before it is lexed (src/schema.ts `parseEventSchema`)', reject: 'event-schema: limits: 32 nested records', accept: 'event-schema: limits: 31 nested records' },
   { id: 'event-schema-054', stage: 'limits', ref: `${PARSE}:139`, meaning: 'a directive amount that does not fit a signed 64-bit integer', message: '{name} amount `{}` is out of range', limit: 2 ** 63 - 1,
     status: 'fixed', note: 'before: accepted (the amount became a JavaScript number). Now src/schema.ts:parseEventSchema compares the digits as a BigInt with 2^63 - 1, before the zero and overflow checks as in the reference. The accept case is the longest interval this package takes (event-schema-064)',
     reject: 'event-schema: limits: amount of 2^63 seconds', accept: 'event-schema: limits: amount of 2^53 - 1 seconds' },

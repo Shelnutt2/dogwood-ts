@@ -1,0 +1,14 @@
+{
+  "target": "policy",
+  "kind": "hang",
+  "note": "hang: no progress for 2000 ms on an input of 1726 characters [repeats \"( t\"] (seed 1, iteration 940)",
+  "recipe": {
+    "prefix": "permit (\n    principal,\n    action == Drupe::Action::\"Read\",\n    resource\n)\nwhen temporal {\n    Drupe::Action::\"Read\"::request{ input.user: context",
+    "open": "(count for (t: Timepoint). where (tp(t) && ",
+    "count": 16,
+    "middle": "(count for (t Timepoint). where (tp(t) && (count for (t: Timepoint). where (tp(t) && (count for (t: Timepoint). where (tp(t) && (count for (t: Timepoint). where ( .lessThan(decimal(\"1.0\")) tp(t) && (count for (t: Timepoint). where (tp(t) && (count for (t: Timepoint). where (tp(t) && (count for (t: Timepoint). where (tp(t) && (count for (t: Timepoint). where (tp(t) && (count for (t: Timepoint). where (tp(t) && (count for (t: Timepoint). where (tp(t) && (count for (t: Timepoint). where (tp(t) && (count for (t: Timepoint). where (tp(t) && (count for (t: Timepoint). where (tp(t) && .input.user",
+    "close": ")) >= 0",
+    "suffix": ")) >= 0)) >= 0)) >= 0)) >= 0)) >= 0)) >= 0)) >= 0)) >= 0)) >= 0)) >= 0)) >= 0)) >= 0)) >= 0 }\n    since within 1h Drupe::Action::\"Login\"::request{ input.user: context.input.user }\n};\n"
+  },
+  "key": "policy|hang|repeats \"( t\""
+}

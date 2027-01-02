@@ -1,0 +1,7 @@
+{
+  "target": "schema",
+  "kind": "sanity",
+  "note": "SanityError: parseSchema produced a type that is not a Type (function) [parseSchema produced a type that is not a Type (function)] (seed 1, iteration 410)",
+  "input": "namespace r{type d={r:r};type R={w:d};entity G{d:S}tags g;entity r;action\"\"in[n::\"\"]appliesTo{principal:[],context:{t:A}};action\"l\"in[]appliesTo{principal:[],resource:[],context:{m:valueOf}};action\"\"appliesTo{principal:[],context:{}};action\"\"in[]appliesTo{principal:[],resource:[],context:{p:{}}};action\"\"in[n::\"\"]appliesTo{principal:[],context:{m:t}};action\"\"in[n::\"\"]appliesTo{principal:[],resource:[],context:{t:t,m:S}};action\"\"appliesTo{principal:[],context:{m:S}};action\"\"in[]appliesTo{principal:[],context:{t:a}};action\"\"in[n::\"\"]appliesTo{principal:[],resource:[],context:{t:R}};action\"\"in[n::\"\"]appliesTo{principal:[],context:{m:S}};}",
+  "key": "schema|sanity|SanityError|parseSchema produced a type that is not a Type (function)"
+}

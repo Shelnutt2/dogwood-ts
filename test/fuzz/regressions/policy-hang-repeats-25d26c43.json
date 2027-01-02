@@ -1,0 +1,14 @@
+{
+  "target": "policy",
+  "kind": "hang",
+  "note": "hang: no progress for 2000 ms on an input of 2392 characters [repeats \"( (\"] (seed 1, iteration 3219)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when temporal { (count for (t0: Timepoint). where (tp(t0) && (count for (t1: Timepoint). where (tp(t1) && (count for (t2: Timepoint). where (tp(t2) && (count for (t3: Timepoint). where (tp(t3) && ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((W",
+    "open": "(",
+    "count": 1525,
+    "middle": "",
+    "close": "",
+    "suffix": "count for (t4: Timepoint). where (tp(t4) && (count for (t5: Timepoint). where (tp(t5) && ;)) >= 0)) >= 0)) >= 0)) >= 0)) >= 0)) >= 0 };"
+  },
+  "key": "policy|hang|repeats \"( (\""
+}

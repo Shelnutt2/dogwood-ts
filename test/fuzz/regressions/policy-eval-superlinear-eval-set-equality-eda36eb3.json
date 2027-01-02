@@ -1,0 +1,15 @@
+{
+  "target": "policy-eval",
+  "kind": "superlinear",
+  "note": "super-linear (quadratic); recorded by the campaign as: hang: no progress for 8000 ms at count 20000 [watchdog] (family eval-set-equality) (replayed at n=4096, where the growth is unmistakable)",
+  "recipe": {
+    "prefix": "permit (principal, action == Fz::Action::\"Read\", resource) when { [",
+    "open": "%i%, ",
+    "middle": "0] == [",
+    "close": "%i%, ",
+    "suffix": "0] };",
+    "count": 4096
+  },
+  "family": "eval-set-equality",
+  "key": "family|eval-set-equality|superlinear"
+}

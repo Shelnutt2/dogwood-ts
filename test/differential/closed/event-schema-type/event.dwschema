@@ -1,0 +1,7 @@
+// `Ticket` names no built-in type, entity type or common type. The reference loads this and accepts any
+// value in `ticket`; dogwood-ts refuses the event schema.
+decision event <A>::request {
+    ...inputs(A),
+    callerPrincipal: principalType(A),
+    ticket: Ticket,
+}

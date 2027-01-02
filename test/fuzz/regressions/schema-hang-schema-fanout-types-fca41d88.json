@@ -1,0 +1,15 @@
+{
+  "target": "schema",
+  "kind": "hang",
+  "note": "slow: 589 ms for 651 characters at count 18 (bound 113 ms) [over the time bound] (family schema-fanout-types, count 18)",
+  "recipe": {
+    "prefix": "entity E;\ntype T0 = { a: Long, b: Long };\n",
+    "open": "type T%j% = { a: T%i%, b: T%i% };\n",
+    "middle": "action \"f\" appliesTo { principal: [E], resource: [E], context: { input: T%n% } };",
+    "close": "",
+    "suffix": "",
+    "count": 18
+  },
+  "family": "schema-fanout-types",
+  "key": "family|schema-fanout-types|hang"
+}

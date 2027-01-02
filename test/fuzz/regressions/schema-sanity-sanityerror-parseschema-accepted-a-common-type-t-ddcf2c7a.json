@@ -1,0 +1,7 @@
+{
+  "target": "schema",
+  "kind": "sanity",
+  "note": "SanityError: parseSchema accepted a common type that never resolves (an alias cycle, or a chain longer than resolve follows); it is treated as an entity type [parseSchema accepted a common type that never resolves (an alias cycle, or a cha] (seed 1, iteration 1118)",
+  "input": "type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;type T=T;action\"\"appliesTo{principal:[],resource:[],context:{t:{a:T}}};",
+  "key": "schema|sanity|SanityError|parseSchema accepted a common type that never resolves (an alias cycle, or a cha"
+}

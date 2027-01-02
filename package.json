@@ -57,6 +57,8 @@
     "test": "node --test \"test/**/*.test.ts\"",
     "test:postgres": "node --test --test-concurrency=1 \"test/postgres/*.pgtest.ts\"",
     "conformance": "node test/conformance.ts \"$DOGWOOD_REPO\" && node test/cedar-corpus.ts \"$DOGWOOD_REPO\" && node test/provider-rejects.ts \"$DOGWOOD_REPO\" --summary",
+    "differential": "node test/differential/run.ts",
+    "fuzz": "node test/fuzz/run.ts --target all --seconds 60 --seed 1 --time-factor 3 --no-save",
     "pack:check": "node scripts/pack-check.mjs",
     "lint:workflows": "node scripts/check-workflows.mjs && node scripts/check-lockfile.mjs && node --test --test-reporter=spec scripts/check-workflows.test.mjs scripts/check-lockfile.test.mjs scripts/release-verify.test.mjs scripts/check-repo-settings.test.mjs scripts/check-agent-credential.test.mjs scripts/check-release-path.test.mjs scripts/verify-published.test.mjs",
     "check:settings": "node scripts/check-repo-settings.mjs",

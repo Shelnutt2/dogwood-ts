@@ -1,0 +1,15 @@
+{
+  "target": "event-schema",
+  "kind": "crash",
+  "note": "RangeError: Maximum call stack size exceeded [recursion in path@schema.ts,type@schema.ts] (family event-set-nest, count 100000)",
+  "recipe": {
+    "prefix": "decision event <A>::request { ...inputs(A), callerPrincipal: principalType(A), f: ",
+    "open": "Set<",
+    "middle": "String",
+    "close": ">",
+    "suffix": " }",
+    "count": 100000
+  },
+  "family": "event-set-nest",
+  "key": "family|event-set-nest|crash"
+}

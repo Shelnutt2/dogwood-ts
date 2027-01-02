@@ -1,0 +1,15 @@
+{
+  "target": "trace",
+  "kind": "superlinear",
+  "note": "super-linear: 4.63 ms at n=1024, 17.64 ms at 2n, 70.50 ms at 4n: ratio 15.2 [n/2n/4n timing] (family trace-space-run-inside-number, count 1024)",
+  "recipe": {
+    "prefix": "@1 scope(principal: Fz::User::\"u1\", resource: Fz::Box::\"b1\") Fz::Action::\"Login\"::response(input: { doc: \"d\" }, callerPrincipal: Fz::User::\"u1\", callerResource: Fz::Box::\"b1\", requestId: \"r\", sessionId: \"s\", extra: 1",
+    "open": " ",
+    "middle": "1",
+    "close": "",
+    "suffix": ")",
+    "count": 1024
+  },
+  "family": "trace-space-run-inside-number",
+  "key": "family|trace-space-run-inside-number|superlinear"
+}

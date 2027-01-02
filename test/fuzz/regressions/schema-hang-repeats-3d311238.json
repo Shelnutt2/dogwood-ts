@@ -1,0 +1,7 @@
+{
+  "target": "schema",
+  "kind": "hang",
+  "note": "hang: no progress for 2000 ms on an input of 1085 characters [repeats \"} ;\"] (seed 1, iteration 1848)",
+  "input": "entity E;\ntype T0 = { a: Long, b: Long };\ntype T1 = { a: T0, b: T0 };\ntype T2 = { a: T1, b: T1 };\ntype T3 = { a: T2, b: T2 };\ntype T4 = { a: T3, b: T3 };\ntype T5 = { a: T4, b: T4 };\ntype T6 = { a: T5, b: T5 };\ntype T7 = { a: T6, b: T6 };\ntype T8 = { a: T7, b: T7 };\ntype T9 = { a: T8, b: T8 };\ntype T10 = { a: T9, b: T9 };\ntype T11 = { a: T10, b: T10 };\ntype T12 = { a: T11, b: T11 };\ntype T13 = { a: T12, b: T12 };\ntype T14 = { a: T13, b: T13 };\ntype T15 = { a: T14, b: T14 };\ntype T16 = { a: T15, b: T15 };\ntype T17 = { a: T16, b: T16 };\ntype T18 = { a: T17, b: T17 };\ntype T19 = { a: T18, b: T18 };\ntype T20 = { a: T19, b: T19 };\ntype T21 = { a: T20, b: T20 };\ntype T22 = { a: T21, b: T21 };\ntype T23 = { a: T22, b: T22 };\ntype T24 = { a: T23, b: T23 };\ntype T25 = { a: T24, b: T24 };\ntype T26 = { a: T25, b: T25 };\ntype T27 = { a: T26, b: T26 };\ntype T28 = { a: T27, b: T27 };\ntype T29 = { a: T28, b: T28 };\ntype T30 = { a: T29, b: T29 };\ntype T31 = { a: T30, b: T30 };\ntype T32 = { a: T31, b: T31 };\naction \"f\" appliesTo { principal: [E], resource: [E], context: { input: T32 } };",
+  "key": "schema|hang|repeats \"} ;\""
+}

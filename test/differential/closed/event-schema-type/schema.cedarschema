@@ -1,0 +1,4 @@
+namespace Ops {
+  entity Agent; entity Gateway;
+  action "Pay" appliesTo { principal: [Agent], resource: [Gateway], context: { input: { amount: Long } } };
+}
