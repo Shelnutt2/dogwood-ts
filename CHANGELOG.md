@@ -156,8 +156,9 @@ Nothing has been published to npm yet.
 - The store-wide gap: `STORE_WIDE` (`'*'`), `HistoryGap.storeWide`, and
   `acknowledgeGap('*')` on both engines; `MAX_GAP_CAUSE_LENGTH` (200);
   `engine.acknowledgeGaps(filter?)` on both engines and, optionally, on
-  `HistoryStore`, with the `GapFilter` type: every gap, or those with a given
-  cause, in one call; `Outcome.storeWideGap` and `Outcome.storeFull`;
+  `HistoryStore`, with the `GapFilter` type: every gap, those with a given
+  cause, or those of a list, in one call; `acknowledgeGap(key, seen)`;
+  `Outcome.storeWideGap`, `Outcome.lostKey` and `Outcome.storeFull`;
   `PruneResult.gaps` and `PruneResult.gapOnlyKeys`;
   `MemoryStore.keysHeld`; optional `HistoryIndex.bytes`.
 - `MAX_KEY_LENGTH` (4,096): the longest partition key, in characters of its
@@ -217,6 +218,21 @@ review (`docs/security-review.md`). Each changes what is decided for some
 input; none changes a verdict of the reference corpora under the reference's
 own behaviour (`onHistoryGap: 'report'`).
 
+- **Every refused event that may have been a fact leaves its gap** (G-46; a
+  wrong allow). With partition pins, a history event whose top level could not
+  be read (no `ns`, a resource that is not a plain uid, an accessor, an id
+  over 16 Mi characters), or of an undeclared kind or action, was reported and
+  left no gap, so a `forbid` that needed it did not fire. Now only what names
+  the key has to be readable. An event of an unknown or unreadable kind leaves
+  a gap too, and one whose kind is known to be a decision kind never does,
+  also with no pins when it cannot be read.
+- **A gap does not hold on to the text it was cut from** (G-47). A reason cut
+  to 200 characters was a view of the whole refused text, which stayed in
+  memory uncounted: 100 gaps held 380 MiB. Causes are copied, and messages
+  quote at most 64 characters of a caller's text.
+- **Acknowledging says what was seen** (G-39). `acknowledgeGap(key, gap)` and
+  `acknowledgeGaps({ seen })` leave a gap alone when another event has been
+  lost on its key since.
 - **One refused event costs at most its own key** (G-40). A refused response
   whose principal id was very long filled the room for gaps by itself, and the
   store-wide gap then denied every key on every engine of a Postgres store. A

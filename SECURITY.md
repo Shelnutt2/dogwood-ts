@@ -122,16 +122,21 @@ The engine fails closed on what it is given. Three things are the caller's:
   operator acknowledges it. The procedure: find the gap (`engine.gaps()`; the
   refused event and the reason went to `onRefused`), establish what the lost
   event was, replay it if it can be corrected, and then call
-  `engine.acknowledgeGap(key)`. Acknowledging without replaying means
+  `engine.acknowledgeGap(key, gap)` with the gap you looked at, which leaves it
+  alone if another event was lost since. Acknowledging without replaying means
   accepting decisions on history that lacks the event. With partition pins,
-  an event that cannot be attributed to a key opens no gap and is only
-  reported: alert on it. (With no pins there is one key, and every refused
+  an event whose pinned field, or the principal it mirrors, is missing,
+  unreadable or contradictory cannot be attributed to a key: it opens no gap
+  and is only reported, so alert on every refused event that was
+  not a request and has neither `gap` nor `gapError`. (With no pins there is one key, and every refused
   event that is not a request opens the gap on it.) When there is no room to
   record which key lost an event, the gap is store-wide (`key: '*'`) and
   denies more than one key until it is acknowledged or ages out. Alert on the
   first outcome with `storeWideGap` or `storeFull`: keys that lost nothing are
   then being denied. `engine.acknowledgeGaps()` clears every gap in one call,
-  and recovers a store that is full of them without a restart.
+  and recovers a store that is full of them without a restart. A store-wide
+  gap stands for losses whose keys only their outcomes say
+  (`outcome.lostKey`): log them, and settle them before acknowledging `*`.
 - **Know what someone who can get history events refused can do.** One such
   event denies its own key. With no partition pins that is everyone, and one
   malformed event, or one `process(null)`, is enough: declare pins. With pins,

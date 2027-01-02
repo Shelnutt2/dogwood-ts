@@ -91,16 +91,14 @@ export const STORE_WIDE = '*';
  * Which gaps `acknowledgeGaps` clears: those that meet every condition given.
  * Without a filter at all: every one, the store-wide gap included.
  */
-export interface GapFilter {
-  /** Only gaps whose `cause` (the reason the latest event was refused) begins with this text. */
-  cause?: string;
-  /**
-   * Only these gaps, as `gaps()` listed them, and only those that are still
-   * what was listed (`sameGap`): one that another event has been lost on
-   * since stays, whole.
-   */
-  seen?: readonly HistoryGap[];
-}
+export type GapFilter = GapsByCause & Partial<GapsSeen> | GapsSeen & Partial<GapsByCause>;
+/** Only gaps whose `cause` (the reason the latest event was refused) begins with this text. */
+export interface GapsByCause { cause: string }
+/**
+ * Only these gaps, as `gaps()` listed them, and only those that are still
+ * what was listed: one that another event has been lost on since stays, whole.
+ */
+export interface GapsSeen { seen: readonly HistoryGap[] }
 /** What identifies a gap as the one somebody looked at. */
 export interface SeenGap {
   key: string;
@@ -139,12 +137,12 @@ export interface GapQuery {
  */
 export function gapQuery(filter: GapFilter | undefined): GapQuery {
   if (filter === undefined) return { cause: undefined, seen: undefined, names: () => true };
-  const given = typeof filter === 'object' && filter !== null ? filter : {};
+  const given: { cause?: unknown; seen?: unknown } = typeof filter === 'object' && filter !== null ? filter : {};
   const cause = own(given, 'cause'), listed = own(given, 'seen');
   if ((cause === undefined && listed === undefined) || (cause !== undefined && typeof cause !== 'string') || (listed !== undefined && !Array.isArray(listed))) {
     throw new DogwoodError('acknowledgeGaps: a filter is an object with a string `cause`, a list `seen` of gaps, or both; pass no filter to clear every gap');
   }
-  const seen = listed?.map(seenGap);
+  const seen = listed?.map((gap: unknown) => seenGap(gap));
   // A key can be listed twice: a gap in the store, and one the engine holds or has pending.
   const byKey = new Map<string, SeenGap[]>();
   for (const g of seen ?? []) {

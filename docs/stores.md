@@ -73,7 +73,7 @@ interface HistoryStore {
   // Optional: how a store takes part in gap tracking and in pruning quiet keys.
   openGap?(key: string, cause: string, at: number | undefined, retention: Retention): HistoryGap;
   acknowledgeGap?(key: string): HistoryGap | null;
-  acknowledgeGaps?(filter?: { cause: string }): number;      // without it, the engine acknowledges what gaps() lists, one by one
+  acknowledgeGaps?(filter?: GapFilter): number;      // { cause }, { seen } or both; without it, the engine acknowledges what gaps() lists, one by one
   gaps?(): HistoryGap[];
   gap?(key: string): HistoryGap | null;
   prune?(now: number, retention: Retention, options?: { dropEmptyKeys?: boolean }): PruneResult;
@@ -292,21 +292,29 @@ the store's side of it.
 large, a store that threw, a commit whose outcome is unknown), provided the
 event can be attributed. There are two cases.
 
-- *The event schema has partition pins.* The event is attributed when its
-  action is declared, its kind is a history-only kind, and every partition
-  pin is logged, of the pinned type and equal to the request side. The key is
-  derived from those values alone, read from the caller's object one path at
-  a time, so an event that is malformed or oversized elsewhere is still
-  attributed. An event that cannot be attributed (it cannot be read, its kind
-  or action is not declared, a pin is missing or does not mirror the request)
-  opens nothing, under either setting: it does not say whose history it
-  belongs to, and believing it would let anyone lock anyone's key.
+- *The event schema has partition pins.* The event is attributed when every
+  partition pin is logged, can be read, and equals the request side, which can
+  be read too. The key is derived from those values alone, so an event that is
+  malformed, oversized, undeclared or unreadable anywhere else is still
+  attributed (security review G-46). They are read as everything at the
+  boundary is: own data properties only, no accessor run, nothing inherited,
+  and no value longer than a key can be. An event that cannot be attributed
+  (a pin, or what it mirrors, is missing, cannot be read or is not a
+  well-formed value, or the two differ) opens nothing, under either setting:
+  it does not say whose history it belongs to, and believing it would let
+  anyone lock anyone's key. So does one whose key would be too long
+  ([Partition keys](#partition-keys)).
 - *The event schema has no partition pins.* All history is the one key `[]`,
   and nothing needs attributing. Every refused event opens the gap on `[]`,
   unless it is known to be a decision event: an event that cannot be read at
   all, one of an undeclared kind or action, a malformed history event.
 
-A refused decision event opens nothing in either case: it is already denied.
+A refused event whose kind is known to be a decision kind opens nothing in
+either case: it is already denied. One whose kind is unknown or cannot be read
+is denied and opens a gap: it may have been a request, and it may have been a
+fact. A host that misspells a kind therefore locks the keys it does it on,
+which shows at once; the alternative is a fact lost under a misspelt kind and
+a later allow.
 
 **Where it lives.** With the key, in the store: the in-memory store's per-key
 state, or the key's row in Postgres. It has the history's lifetime and every
@@ -408,18 +416,24 @@ in memory and denies on its account, and no other engine on the store does.
    order, do that. Then `engine.acknowledgeGap(key)`, which returns what it
    cleared. Acknowledging without replaying is a statement that decisions on
    that key may be made without the event. It is an operator's action, not
-   something to call from the request path: it clears whatever gap the key
-   has when it runs, so compare what it returns (its `count` and `at`) with
-   what you looked at, since a second event lost in between is cleared with
-   the first (security review G-39).
+   something to call from the request path. Hand it the gap you looked at,
+   `engine.acknowledgeGap(key, gap)`: if another event has been lost on the
+   key since, nothing is cleared, the gap goes on denying and the call
+   answers null (security review G-39). Without it the call clears whatever
+   the key has when it runs, a loss nobody has seen included. A gap is the
+   one you saw when its `count` and `cause` are the same, and its `at` if it
+   had one; a gap cleared and opened again with all of them the same is not
+   told apart.
 4. Or wait: with `max_horizon` the key unlocks by itself once the lost event
    would have expired.
 5. When there are too many to look at one by one, `engine.acknowledgeGaps()`
    clears them all and returns how many, and `engine.acknowledgeGaps({ cause })`
    those whose latest cause begins with a text (the misconfigured tool whose
-   output was refused, say). All that was said of `acknowledgeGap` holds for
-   every gap it clears. A filter without a string `cause` is an error, so that
-   a slip does not read as "every gap".
+   output was refused, say). `engine.acknowledgeGaps({ seen: gaps })` clears
+   those of a list from `gaps()` that are still what was listed, and no
+   other: list, look (or log), then acknowledge that. All that was said of
+   `acknowledgeGap` holds for every gap it clears. A filter with neither is an
+   error, so that a slip does not read as "every gap".
 6. Alert on the first outcome with `storeWideGap` or `storeFull`, and on
    `gapOnlyKeys` in what `prune` returns. They say that keys which lost
    nothing are being denied, or soon will be.
@@ -454,6 +468,18 @@ The bounds are where they are for memory. 10,000 held or pending keys are at
 most 40 MB of key text, and the byte budget for gaps is the store's own. A
 larger bound costs memory and makes the last step rarer; past any bound the
 choice is to deny everyone or to forget a loss, and the engine denies.
+
+**An outage of the database does this without anybody meaning to.** With more
+than `maxPendingGaps` keys losing events while it lasts, the losses past that
+become the store-wide gap, and everyone is denied when it is back. That gap
+stands for real losses: acknowledging `*` gives them up, and decisions on
+those keys are then made without them. Each of those events said its key when
+it was refused (`outcome.lostKey`, also in `onRefused`), which is the only
+record of it. So log `lostKey`, and before acknowledging `*` replay those
+events or settle that they do not matter; pass the gap you saw, so that a loss
+added since keeps it open. Raise `maxPendingGaps` if that many keys are
+written to in the longest outage you plan for (about 9 KB of memory a key at
+the most).
 
 `process(null)` opens the gap when there are no pins, like any other event that
 cannot be read. The engine cannot tell a host's bug on the way to recording a
@@ -1092,7 +1118,10 @@ every engine on the store sees it.
 - **Clearing all of them.** `await engine.acknowledgeGaps(filter?)` clears the
   gaps of every key no transaction is writing to with one statement, which
   waits for nobody, and then each of the few it passed over under its key's
-  lock; the gaps this engine has pending are cleared with them. It resolves
+  lock; the gaps this engine has pending are cleared with them (with `seen`,
+  those of them that came from `pendingGaps()` and are still the same: gaps of
+  the database and pending ones are never taken for each other, and
+  `acknowledgeGap` tells them apart the same way). It resolves
   with the number cleared. What happens meanwhile: a history event lost once
   that statement has begun stays pending or is added to its key's gap, which
   then stands, earlier losses included, and denies; a pending gap
@@ -1152,7 +1181,8 @@ does not let go of it.
   the row `*`, dated at the latest clock of any key, where every engine on
   the store honours it for every key until it is acknowledged
   (`acknowledgeGap('*')`) or has aged out. `outcome.storeWideGap` marks the
-  event that did it and every decision it denies.
+  event that did it, with its key in `outcome.lostKey`, and every decision it
+  denies.
 - **`await engine.close()`** stops the retry, makes one more attempt, and
   resolves with the gaps that are still pending: the ones the process is
   about to forget. After it the engine refuses every call.
@@ -1287,8 +1317,8 @@ calls do reject when they fail: `migrate`, `prune`, `history`, `gaps`, `gap`,
 
 For a history-only event, every refusal in this table also opens a gap on the
 event's key under the default `onHistoryGap: 'deny'`, unless the event could
-not be attributed to a key or its key would be too long. If the gap cannot be written either, the outcome
-reports `gapError` with `pending: true` and the engine keeps it
+not be attributed to a key or its key would be too long. If the gap cannot be
+written either, the outcome reports `gapError` with `pending: true` and the engine keeps it
 ([A gap that cannot be written](#a-gap-that-cannot-be-written)).
 
 | What happened | Caller is told | In the database |
@@ -1511,8 +1541,10 @@ The test files are named `*.pgtest.ts` so that `npm test` (every
   the key and by the background retry, bounded, turned into the store-wide
   gap when there is no room, and reported by `close()`; both stores refusing
   the same generated events near each limit; a store from before events
-  carried their size failing closed; the no-pins attribution; and `process`
-  not rejecting.
+  carried their size failing closed; the no-pins attribution; every way an
+  event is refused and whether it leaves a gap (`test/lost-events.ts`);
+  clearing many gaps at once against losses, decisions and the retry; and
+  `process` not rejecting.
 - `test/postgres/providers.pgtest.ts`: guarantee 9. Synchronous and
   asynchronous providers, a failing, a rejecting and a timed-out one compared
   with the in-memory engine, the key held while a provider is awaited, and a

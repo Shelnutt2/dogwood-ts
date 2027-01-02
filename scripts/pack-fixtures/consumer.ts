@@ -54,8 +54,11 @@ const open: HistoryGap[] = guarded.gaps();
 const one: HistoryGap | null = guarded.gap(key ?? '');
 const cleared: HistoryGap | null = guarded.acknowledgeGap(key ?? '');
 const byCause: GapFilter = { cause: 'field ' };
+const sameOne: HistoryGap | null = one && guarded.acknowledgeGap(one.key, one);
+const sameOnes: number = guarded.acknowledgeGaps({ seen: open });
+const lostKey: string | undefined = outcome.lostKey;
 const several: number = guarded.acknowledgeGaps(byCause) + guarded.acknowledgeGaps();
-// @ts-expect-error -- a filter names a cause: one that names nothing would read as every gap.
+// @ts-expect-error -- a filter names a cause or the gaps seen: one that names nothing would read as every gap.
 const nothing: GapFilter = {};
 const alarming: boolean = outcome.storeWideGap === true || outcome.storeFull === true;
 const clearsAt: number | undefined = cleared?.clearsAt;
@@ -74,4 +77,4 @@ const narrow: Value = long(1);
 // @ts-expect-error -- `policies` must be a string; the declarations are strict enough to say so.
 const bad: Options = { policies: 1, schema: '' };
 
-export { alarming, allowed, bad, clearsAt, error, events, everyKey, lockedOut, longKey, longestLine, gapDenied, ignoring, later, limit, narrow, nothing, one, open, opened, principal, pruned, several, size, skippable, unrecorded, values, warnings, wrong };
+export { alarming, allowed, bad, clearsAt, error, events, everyKey, lockedOut, longKey, longestLine, lostKey, sameOne, sameOnes, gapDenied, ignoring, later, limit, narrow, nothing, one, open, opened, principal, pruned, several, size, skippable, unrecorded, values, warnings, wrong };

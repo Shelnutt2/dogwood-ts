@@ -99,14 +99,17 @@ would exceed a limit (below), when its partition key would be longer than
 
 ### History gaps
 
-`onHistoryGap: 'deny'` is the default. A refused event opens a gap on a
-partition key when it can be attributed to that key, which means exactly
-this:
+`onHistoryGap: 'deny'` is the default. Every refused event that may have been
+a fact opens a gap, whatever it was refused for: all but those whose kind is
+known to be a decision kind. An event of an unknown kind, or whose kind
+cannot be read, counts as one. The gap is on the partition key the event can
+be attributed to, which means exactly this:
 
-- **With partition pins** (the default event schema has them): the event is a
-  plain, readable event of a declared history-only kind and action, and every
-  pinned field is logged, of the pinned type, and equal to the request side,
-  as for an event that is recorded. The gap is on the key those fields name.
+- **With partition pins** (the default event schema has them): every pinned
+  field can be read, and equals the side of the request it mirrors, which can
+  be read too. The gap is on the key those fields name. Nothing else about
+  the event matters: its namespace, action or resource may be missing,
+  undeclared or unreadable.
 - **With no partition pins**, all history is one key (`[]`), so there is
   nothing to attribute: every refused event opens the gap on that key unless
   it is known to be a decision event. That includes an event that could not
@@ -133,9 +136,14 @@ itself. The other way out is yours:
 engine.gaps();                            // every open gap: { key, cause, at?, clearsAt?, count, storeWide? }
 engine.gap(engine.keyOf(event));          // the gap that bears on one key, or null
 engine.acknowledgeGap(key);               // clears it and returns what was cleared, or null
+engine.acknowledgeGap(key, gap);          // only if it is still the gap you looked at: nothing lost on the key since
 engine.acknowledgeGaps();                 // clears every gap there is, and returns how many
 engine.acknowledgeGaps({ cause: 'field input.' });   // only those whose cause begins with this
+engine.acknowledgeGaps({ seen: gaps });   // only these, from gaps(), and only those nothing was lost on since
 ```
+
+Say what you saw whenever somebody looked first. A plain call clears whatever
+is there when it runs, a loss that arrived a moment before included.
 
 `acknowledgeGaps` is for an operator who has looked at what was lost, or has
 decided that serving matters more: every decision afterwards is made on
@@ -167,7 +175,9 @@ dropped: it becomes the **store-wide gap** (`key: '*'`, `storeWide: true`;
 hold when it opened, since a key it did hold has its own gap. In Postgres it
 denies every key, on every engine. It clears like any gap: `prune` once it
 has aged out, or `acknowledgeGap('*')`. No single event can open it: it takes
-as many distinct keys as there is room for.
+as many distinct keys as there is room for. It stands for real losses whose
+keys it cannot say, and acknowledging it gives those up: each refused event
+that went into it says its key in `outcome.lostKey`, so log that.
 
 **Alert on two fields of the outcome.** `outcome.storeWideGap` is set on the
 refused event that opens the store-wide gap (or adds to it) and on every
@@ -197,9 +207,10 @@ engine then only reports (`recorded: false`, `reason`, `onRefused`), which is
 what the reference does.
 
 With partition pins, an event that cannot be attributed opens no gap under
-either setting: one that cannot be read, an unknown kind or action, a pinned
-field that is missing, of the wrong type, or different from the request side.
-Such an event does not say whose history it belongs to, and believing what it
+either setting: one whose pinned field, or the principal (or other part of
+the request) it mirrors, is missing or cannot be read, and one where the two
+differ. An accessor, an inherited property and a value that is not well
+formed cannot be read. Such an event does not say whose history it belongs to, and believing what it
 claims would let anyone lock anyone else's key. It is reported, and only
 reported. A refused request never opens a gap, with pins or without: it is
 already denied. A history event whose partition key would be too long opens

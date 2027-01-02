@@ -25,6 +25,7 @@ import { Engine, MAX_KEY_LENGTH, MemoryStore, STORE_WIDE, estimateBytes, long, p
 import { assertsIncremental } from '../../src/internal/assert-incremental.ts';
 import type { PostgresOutcome } from '../../src/postgres.ts';
 import { CASES, compare, recorded } from '../reference-differential.ts';
+import { ATTRIBUTED, UNATTRIBUTED } from '../lost-events.ts';
 import { approve, approved, base, pay, pinned, schema, threshold, unpinned } from '../store-fixtures.ts';
 
 /** `byDesign`: the behaviour the reviewer saw stands, recorded against the reference with the reason; `ok` is then that the record holds. */
@@ -616,6 +617,50 @@ const secondPass: Finding[] = [
       return { ok: allowed >= 1 && full >= 1 && allowed + full === done.length, now: `with maxPendingBytes 2,500,000, of 6 decisions each waiting on about a million bytes that then expire, ${allowed} wait and are decided and ${full} are recorded and denied at once (queue-full)` };
     },
   },
+  {
+    id: 'G-46',
+    observed: 'a response without `ns`, whose resource was not a readable uid, or whose resource id was 16,777,217 characters long was refused with no gap although its kind and principal were readable, and the Write that a forbid should have stopped was ALLOWed',
+    async replay() {
+      const wrong: string[] = [];
+      for (const how of ['process', 'processAsync'] as const) {
+        for (const { name, make } of ATTRIBUTED) {
+          const e = new Engine(guarded);
+          const o = await e[how](make(approved(5, 'a')) as Event);
+          const write = e.process(pay(6, 'a', 1));
+          if (o.recorded || o.gap?.key !== keyOf('a') || write.decision?.code !== 'history-gap') wrong.push(`${name} (${how}): ${verdict(write)}`);
+        }
+        for (const { name, make } of UNATTRIBUTED) {
+          const e = new Engine(guarded);
+          const o = await e[how](make(approved(5, 'a')) as Event);
+          if (o.recorded || e.gaps().length > 0) wrong.push(`${name} (${how}): a gap on ${e.gaps()[0]?.key}`);
+        }
+      }
+      return { ok: wrong.length === 0, now: wrong.length ? `still wrong: ${wrong.join('; ')}` : `each of ${ATTRIBUTED.length} ways an event is refused with its principal readable leaves the gap, and the Pay after it is denied; each of ${UNATTRIBUTED.length} that do not say whose history it was leaves none` };
+    },
+  },
+  {
+    id: 'G-47',
+    observed: '100 gaps held 380 MiB of heap while the store counted 107 KiB: a gap\'s shortened cause was a slice of the whole refused text',
+    async replay() {
+      const url = (file: string) => JSON.stringify(pathToFileURL(join(import.meta.dirname, '../../src', file)).href);
+      const script = `
+        const { MemoryStore } = await import(${url('index.ts')}), { HeldGaps } = await import(${url('held-gaps.ts')});
+        const heap = () => { gc(); gc(); return process.memoryUsage().heapUsed; };
+        const out = [];
+        for (const gaps of [new MemoryStore(), new HeldGaps()]) {
+          const open = (gaps.openGap ?? gaps.open).bind(gaps), before = heap();
+          for (let i = 0; i < 100; i++) open('["k' + i + '"]', 'because of ' + String.fromCharCode(97 + i % 26).repeat(4_000_000) + i, 1, { historyLimit: 10, monotonicTime: true });
+          out.push((heap() - before) / 2 ** 20);
+        }
+        console.log(JSON.stringify(out));`;
+      const grown = await new Promise<number[]>((done, fail) => {
+        execFile(process.execPath, ['--expose-gc', '--input-type=module', '-e', script], (err, stdout) => { if (err) fail(err); else done(JSON.parse(stdout) as number[]); });
+      });
+      const quoted = new Engine(guarded).process({ ...approved(5, 'a'), kind: 'k'.repeat(1_000_000) }).reason!;
+      // The last text handed in may still be there (4 MB), and no other.
+      return { ok: grown.every((n) => n < 10) && quoted.length < 200, now: `100 gaps whose reasons were 4,000,000 characters each hold ${grown.map((n) => n.toFixed(1)).join(' and ')} MiB (the store's, the engine's own); a kind of a million characters is quoted in ${quoted.length}` };
+    },
+  },
 ];
 const keyOf = (who: string) => `[{"entity":["Ops::Agent","${who}"]}]`;
 
@@ -948,6 +993,24 @@ async function postgres(): Promise<Finding[]> {
         return { ok, now: `30 keys with a gap leave bob ${verdict(own)}; with the database unreachable and maxPendingGaps 20, event ${n} is the first marked storeWideGap, and bob is then ${verdict(denied)}, marked too; one acknowledgeGaps() clears ${cleared}, leaves ${left}, and bob on another engine is ${verdict(after)}` };
       },
     },
+    {
+      id: 'G-46 (Postgres)',
+      observed: 'the same through PostgresEngine: a resource id of 16,777,217 characters left no gap',
+      async replay() {
+        const { engine, prefix } = await fresh(guarded);
+        const other = attach(guarded, prefix);
+        const wrong: string[] = [];
+        let i = 0;
+        for (const { name, make, clock } of ATTRIBUTED) {
+          if (clock) continue;
+          const who = `w${i++}`;
+          const o = await engine.process(make(approved(0, who)) as Event);
+          const write = await other.process(pay(0, who, 1));
+          if (o.recorded || o.gap?.key !== keyOf(who) || write.decision?.code !== 'history-gap') wrong.push(`${name}: ${verdict(write)}`);
+        }
+        return { ok: wrong.length === 0, now: wrong.length ? `still wrong: ${wrong.join('; ')}` : `each of ${i} ways leaves the gap in the database, and another engine denies the Pay after it` };
+      },
+    },
     { id: 'cleanup', observed: '', async replay() { await cleanup(); await admin.end().catch(() => undefined); return { ok: true, now: '' }; } },
   ];
 }
@@ -962,7 +1025,7 @@ if (process.env['DOGWOOD_PG_URL']) {
   finish = store.pop();
   all.push(...store);
 } else {
-  for (const id of ['G-02', 'G-06', 'G-08 (Postgres)', 'G-16', 'G-17', 'G-04 (Postgres)', 'G-24/G-25', 'G-27', 'G-31', 'G-32 (Postgres)', 'G-30 (Postgres)', 'G-39 (Postgres)', 'G-40 (Postgres)', 'G-42 (Postgres)']) notRun.push(`${id}: NOT RUN (DOGWOOD_PG_URL is not set: start a cluster with \`scripts/pg-test-cluster.sh start\`)`);
+  for (const id of ['G-02', 'G-06', 'G-08 (Postgres)', 'G-16', 'G-17', 'G-04 (Postgres)', 'G-24/G-25', 'G-27', 'G-31', 'G-32 (Postgres)', 'G-30 (Postgres)', 'G-39 (Postgres)', 'G-40 (Postgres)', 'G-42 (Postgres)', 'G-46 (Postgres)']) notRun.push(`${id}: NOT RUN (DOGWOOD_PG_URL is not set: start a cluster with \`scripts/pg-test-cluster.sh start\`)`);
 }
 
 let stillOpen = 0, byDesign = 0;
