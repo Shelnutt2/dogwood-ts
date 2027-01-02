@@ -1,4 +1,5 @@
-# Quick and partial runs are for local use; only full-matrix baselines are committed.
+# Quick and partial runs are for local use. What is committed is the full-matrix baseline and the
+# runs docs/performance.md names, each written under its own name with --out.
 *-quick.json
 *-quick.md
 *-subset.json

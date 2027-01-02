@@ -1,0 +1,546 @@
+{
+ "format": "dogwood-ts-bench/1",
+ "workload": 2,
+ "mode": "full",
+ "machine": {
+  "cpu": "AMD Ryzen 5 3600X 6-Core Processor",
+  "cores": 12,
+  "ramGB": 31.2,
+  "freeRamGB": 15.5,
+  "os": "Linux 6.17.9-gentoo x64",
+  "node": "v22.19.0",
+  "v8": "12.4.254.21-node.29",
+  "commit": "8c9e91168f12",
+  "dirty": false,
+  "date": "2027-01-02T04:27:08.243Z",
+  "loadAverage": [
+   8.47,
+   10.36,
+   9.15
+  ]
+ },
+ "loadAverageEnd": [
+  6.78,
+  9.43,
+  9.24
+ ],
+ "wallSeconds": 357,
+ "notRun": [
+  "every scenario whose id does not contain one of: probe-rescan-read, probe-load-actions, probe-aggregate-rules (--only was given; 135 scenarios left out)"
+ ],
+ "results": [
+  {
+   "id": "probe-rescan-read",
+   "group": "6. Worst cases",
+   "title": "What the rescanning evaluator pays for each stored event",
+   "kind": "probe",
+   "params": {
+    "probe": "rescan-read",
+    "quick": false
+   },
+   "status": "ok",
+   "notes": [
+    "at 100,000 events a decision with one `formerly within 1m` rule takes 8.043 ms by the rescanning evaluator against 0.04 ms with no temporal rule: 80 ns for each stored event, where the control reads a field of a prototype-less object in 29.9 ns and of a plain one in 1.4 ns"
+   ],
+   "wallMs": 155022,
+   "budgetMs": 300000,
+   "tables": [
+    {
+     "title": "Rescanning evaluator (`incremental: false`, step budget lifted), one key, every window one minute (60 events): one decision",
+     "columns": [
+      "events on the key",
+      "rules",
+      "decision p50 ms",
+      "max ms",
+      "ns per stored event (p50 / events)",
+      "first verdict"
+     ],
+     "rows": [
+      [
+       10000,
+       "one plain Cedar rule (no temporal condition)",
+       0.071,
+       1.793,
+       7,
+       "deny"
+      ],
+      [
+       10000,
+       "that rule and one `formerly within`",
+       0.308,
+       2.976,
+       31,
+       "allow"
+      ],
+      [
+       10000,
+       "that rule and one `count`",
+       0.384,
+       1.862,
+       38,
+       "deny"
+      ],
+      [
+       10000,
+       "that rule and one `since`",
+       0.259,
+       1.227,
+       26,
+       "deny"
+      ],
+      [
+       10000,
+       "the typical ten-rule set",
+       0.775,
+       2.15,
+       78,
+       "deny"
+      ],
+      [
+       100000,
+       "one plain Cedar rule (no temporal condition)",
+       0.04,
+       0.163,
+       0,
+       "deny"
+      ],
+      [
+       100000,
+       "that rule and one `formerly within`",
+       8.043,
+       11.295,
+       80,
+       "allow"
+      ],
+      [
+       100000,
+       "that rule and one `count`",
+       10.298,
+       13.173,
+       103,
+       "deny"
+      ],
+      [
+       100000,
+       "that rule and one `since`",
+       8.772,
+       11.13,
+       88,
+       "deny"
+      ],
+      [
+       100000,
+       "the typical ten-rule set",
+       10.94,
+       13.319,
+       109,
+       "deny"
+      ],
+      [
+       1000000,
+       "one plain Cedar rule (no temporal condition)",
+       0.062,
+       0.195,
+       0,
+       "deny"
+      ],
+      [
+       1000000,
+       "that rule and one `formerly within`",
+       114.277,
+       116.339,
+       114,
+       "allow"
+      ],
+      [
+       1000000,
+       "that rule and one `count`",
+       133.263,
+       142.764,
+       133,
+       "deny"
+      ],
+      [
+       1000000,
+       "that rule and one `since`",
+       122.943,
+       148.225,
+       123,
+       "deny"
+      ],
+      [
+       1000000,
+       "the typical ten-rule set",
+       77.435,
+       86.66,
+       77,
+       "allow"
+      ]
+     ]
+    },
+    {
+     "title": "Control, no engine code: reading `ts` from every object of an array, built as a plain object and as `{ __proto__: null, ... }` with the same nine fields",
+     "columns": [
+      "objects",
+      "plain: ns per object (min of 7 passes)",
+      "no prototype: ns per object",
+      "no prototype / plain"
+     ],
+     "rows": [
+      [
+       100000,
+       1.4,
+       29.9,
+       "22.0x"
+      ],
+      [
+       1000000,
+       10,
+       29,
+       "2.9x"
+      ]
+     ]
+    }
+   ],
+   "metrics": {
+    "formerlyDecisionMs@10000": 0.308,
+    "tenRulesDecisionMs@10000": 0.775,
+    "formerlyDecisionMs@100000": 8.043,
+    "tenRulesDecisionMs@100000": 10.94,
+    "formerlyDecisionMs@1000000": 114.277,
+    "tenRulesDecisionMs@1000000": 77.435,
+    "plainNsPerObject@100000": 1.4,
+    "noPrototypeNsPerObject@100000": 29.9,
+    "plainNsPerObject@1000000": 10,
+    "noPrototypeNsPerObject@1000000": 29
+   }
+  },
+  {
+   "id": "probe-load-actions",
+   "group": "6. Worst cases",
+   "title": "Policy load time against the number of actions",
+   "kind": "probe",
+   "params": {
+    "probe": "load-actions",
+    "quick": false
+   },
+   "status": "ok",
+   "notes": [
+    "with 10,000 rules, load time grows like (number of actions)^1.09 over the largest three action counts",
+    "ten rules load in 2.5 ms under a schema of one action and in 54.6 ms under one that declares 1,000: the schema's actions cost time on their own"
+   ],
+   "wallMs": 90808,
+   "budgetMs": 300000,
+   "tables": [
+    {
+     "title": "Policy load time (`new Engine`) against the number of actions in the Cedar schema",
+     "columns": [
+      "rules",
+      "actions declared",
+      "rules per action",
+      "policy text KB",
+      "schema text KB",
+      "load ms (min of 3)",
+      "x previous row"
+     ],
+     "rows": [
+      [
+       10000,
+       10,
+       1000,
+       1994,
+       2,
+       1001.2,
+       ""
+      ],
+      [
+       10000,
+       50,
+       200,
+       2004,
+       8,
+       1367.1,
+       "1.4x"
+      ],
+      [
+       10000,
+       200,
+       50,
+       2012,
+       28,
+       2723.7,
+       "2.0x"
+      ],
+      [
+       10000,
+       500,
+       20,
+       2016,
+       70,
+       5876.7,
+       "2.2x"
+      ],
+      [
+       10000,
+       1000,
+       10,
+       2018,
+       139,
+       16125,
+       "2.7x"
+      ],
+      [
+       10,
+       1,
+       10,
+       2,
+       1,
+       2.5,
+       ""
+      ],
+      [
+       10,
+       1000,
+       "ten on one action, the rest unused",
+       2,
+       139,
+       54.6,
+       ""
+      ]
+     ]
+    }
+   ],
+   "metrics": {
+    "loadMs@10000rules/10actions": 1001.2,
+    "loadMs@10000rules/50actions": 1367.1,
+    "loadMs@10000rules/200actions": 2723.7,
+    "loadMs@10000rules/500actions": 5876.7,
+    "loadMs@10000rules/1000actions": 16125,
+    "loadMs@10rules/1actions": 2.5,
+    "loadMs@10rules/1000actions": 54.6,
+    "actionsExponent": 1.09
+   }
+  },
+  {
+   "id": "probe-aggregate-rules",
+   "group": "6. Worst cases",
+   "title": "The aggregation rules one at a time, against the size of the key",
+   "kind": "probe",
+   "params": {
+    "probe": "aggregate-rules",
+    "quick": false
+   },
+   "status": "ok",
+   "notes": [
+    "a window of 1m holds 60 events, of 1h 3,600 and of 1d 86,400 once the key is that long; before that it holds the whole key"
+   ],
+   "wallMs": 109093,
+   "budgetMs": 420000,
+   "tables": [
+    {
+     "title": "Default evaluator: one plain permit and one aggregation rule, decision p50 ms by the number of events on the key (one a second, so a window holds at most its length in seconds)",
+     "columns": [
+      "aggregate",
+      "window",
+      "plan",
+      "1,000 events",
+      "10,000 events",
+      "100,000 events",
+      "300,000 events",
+      "p99 at 300,000",
+      "largest / smallest p50",
+      "last step (300,000 / 100,000)",
+      "denied with an error, of all decisions"
+     ],
+     "rows": [
+      [
+       "none: the permit alone",
+       "",
+       "no temporal condition",
+       0.08,
+       0.071,
+       0.053,
+       0.056,
+       0.228,
+       "1.5x",
+       "1.1x",
+       "0 of 1200"
+      ],
+      [
+       "count of calls",
+       "1m",
+       "indexed",
+       0.055,
+       0.045,
+       0.047,
+       0.048,
+       0.115,
+       "1.2x",
+       "1.0x",
+       "0 of 1200"
+      ],
+      [
+       "count of calls",
+       "1h",
+       "indexed",
+       0.046,
+       0.029,
+       0.029,
+       0.029,
+       0.055,
+       "1.6x",
+       "1.0x",
+       "0 of 1200"
+      ],
+      [
+       "count of calls",
+       "1d",
+       "indexed",
+       0.026,
+       0.044,
+       0.028,
+       0.028,
+       0.085,
+       "1.7x",
+       "1.0x",
+       "0 of 1200"
+      ],
+      [
+       "count of approvals",
+       "1h",
+       "indexed",
+       0.038,
+       0.025,
+       0.025,
+       0.028,
+       0.052,
+       "1.5x",
+       "1.1x",
+       "0 of 1200"
+      ],
+      [
+       "count of approvals",
+       "1d",
+       "indexed",
+       0.026,
+       0.024,
+       0.024,
+       0.024,
+       0.046,
+       "1.1x",
+       "1.0x",
+       "0 of 1200"
+      ],
+      [
+       "sum of an amount",
+       "1h",
+       "indexed",
+       0.028,
+       0.028,
+       0.031,
+       0.031,
+       0.068,
+       "1.1x",
+       "1.0x",
+       "0 of 1200"
+      ],
+      [
+       "sum of an amount",
+       "1d",
+       "indexed",
+       0.026,
+       0.025,
+       0.025,
+       0.028,
+       0.056,
+       "1.1x",
+       "1.1x",
+       "0 of 1200"
+      ],
+      [
+       "count of distinct invoices",
+       "1m",
+       "indexed",
+       0.05,
+       0.044,
+       0.05,
+       0.043,
+       0.092,
+       "1.2x",
+       "0.9x",
+       "0 of 1200"
+      ],
+      [
+       "count of distinct invoices",
+       "1h",
+       "indexed",
+       0.214,
+       0.846,
+       0.632,
+       1.049,
+       6.272,
+       "4.9x",
+       "1.7x",
+       "0 of 1200"
+      ],
+      [
+       "count of distinct invoices (the 1h rule with its window changed)",
+       "1d",
+       "indexed",
+       0.282,
+       3.438,
+       32.585,
+       36.153,
+       75.832,
+       "128.0x",
+       "1.1x",
+       "0 of 1200"
+      ]
+     ]
+    }
+   ],
+   "metrics": {
+    "count of calls 1m@1000": 0.055,
+    "count of calls 1m@10000": 0.045,
+    "count of calls 1m@100000": 0.047,
+    "count of calls 1m@300000": 0.048,
+    "count of calls 1h@1000": 0.046,
+    "count of calls 1h@10000": 0.029,
+    "count of calls 1h@100000": 0.029,
+    "count of calls 1h@300000": 0.029,
+    "count of calls 1d@1000": 0.026,
+    "count of calls 1d@10000": 0.044,
+    "count of calls 1d@100000": 0.028,
+    "count of calls 1d@300000": 0.028,
+    "count of approvals 1h@1000": 0.038,
+    "count of approvals 1h@10000": 0.025,
+    "count of approvals 1h@100000": 0.025,
+    "count of approvals 1h@300000": 0.028,
+    "count of approvals 1d@1000": 0.026,
+    "count of approvals 1d@10000": 0.024,
+    "count of approvals 1d@100000": 0.024,
+    "count of approvals 1d@300000": 0.024,
+    "sum of an amount 1h@1000": 0.028,
+    "sum of an amount 1h@10000": 0.028,
+    "sum of an amount 1h@100000": 0.031,
+    "sum of an amount 1h@300000": 0.031,
+    "sum of an amount 1d@1000": 0.026,
+    "sum of an amount 1d@10000": 0.025,
+    "sum of an amount 1d@100000": 0.025,
+    "sum of an amount 1d@300000": 0.028,
+    "count of distinct invoices 1m@1000": 0.05,
+    "count of distinct invoices 1m@10000": 0.044,
+    "count of distinct invoices 1m@100000": 0.05,
+    "count of distinct invoices 1m@300000": 0.043,
+    "count of distinct invoices 1h@1000": 0.214,
+    "count of distinct invoices 1h@10000": 0.846,
+    "count of distinct invoices 1h@100000": 0.632,
+    "count of distinct invoices 1h@300000": 1.049,
+    "count of distinct invoices 1d@1000": 0.282,
+    "count of distinct invoices 1d@10000": 3.438,
+    "count of distinct invoices 1d@100000": 32.585,
+    "count of distinct invoices 1d@300000": 36.153
+   }
+  }
+ ]
+}

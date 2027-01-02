@@ -12,8 +12,8 @@ Every figure on this page comes from the committed result file named in
 written beside it. The targets at the end are proposals for Seth to accept or
 change; the column beside each says what was measured.
 
-    npm run bench:quick     # about 80 to 90 seconds: a cut-down pass over the same code paths
-    npm run bench           # the full matrix, 40 minutes on the machine below
+    npm run bench:quick     # about 90 to 100 seconds: a cut-down pass over the same code paths
+    npm run bench           # the full matrix, about 45 minutes on the machine below
     npm run bench:ci        # the quick pass, then the scaling-shape check CI runs
     node bench/compare.ts <before.json> <after.json>                  # two runs side by side
     node bench/compare.ts --shape bench/shape-baseline.json <run.json>   # the scaling-shape check on a run
@@ -29,16 +29,17 @@ change; the column beside each says what was measured.
   ran both, on every request both decided, and every scenario decides both
   ways (the allow / forbid / no permit / error counts are in each table). No
   decision in a measured scenario was denied with an error.
-- **The aggregation-heavy set is the exception.** Its cost still grows with
-  the key: p50 0.10 ms at 100 events, 1.1 ms at 10,000 and 1.6 ms at
-  1,000,000, where p99 is 7.7 ms. The plan reports all nine of its conditions
-  as indexed, so the plan report does not show this.
+- **The aggregation-heavy set is the exception**: p50 0.10 ms at 100 events,
+  1.1 ms at 10,000 and 1.6 ms at 1,000,000, where p99 is 7.7 ms. The cost is
+  in one shape of rule, a count of distinct values, which visits what its
+  window holds; the plan reports all nine conditions of the set as indexed
+  ([Open](#open), 1).
 - **Rule count**: with ten rules in scope of a request, p50 is 0.11 to 0.14 ms
   from 10 to 10,000 rules; with 200 in scope, 0.92 ms (p99 2.7 ms); with 1,000
   in scope, 6.5 ms (p99 9.3 ms).
 - **Policy load time follows the number of actions, not only the number of
   rules**: 10,000 rules load in 1.9 s over 50 actions and in 12.5 s over
-  1,000 actions.
+  1,000 actions ([Open](#open), 3).
 - **Other keys cost nothing**: p50 0.08 to 0.10 ms on a small key among 100
   to 20,000 keys, and 0.22 ms among 10,000 keys holding 1,000,000 events
   between them.
@@ -50,7 +51,7 @@ change; the column beside each says what was measured.
   120 s.
 - **A decision that runs out of steps is denied after 99 to 262 ms** (the
   slowest decision of each case) by the default evaluator: the proposed 50 ms
-  is not met.
+  is not met, and the time grows with the key ([Open](#open), 4).
 - **Postgres, on a local test cluster whose commits wait for no disk**: one
   caller's decision takes 0.77 to 1.02 ms (p50) and at most 2.2 ms (p99) on a
   key of 100 to 100,000 events with the window cache; without it 6.4 ms at
@@ -60,10 +61,13 @@ change; the column beside each says what was measured.
   from the cache: 233 events a second.
 - **The reference's verdicts matched** on all 520 decisions replayed through
   its CLI and all 504 made by its wasm build, determining rules included.
-- **Still open**, each with its table below: the budget deny above; `like`
-  with a pathological pattern (3.0 s for one decision, inside the budget);
-  deeply nested policy text overflows the stack; policy load against the
-  number of actions; a key stops recording at 86,591 of these events under
+- **Still open.** Four have a section each under [Open](#open): a count of
+  distinct values costs what its window holds; the rescanning evaluator reads
+  every event of the key on each decision; policy load time is proportional
+  to rules times actions; a budget deny takes longer on a longer key. Three
+  more have their tables in section 6: `like` with a pathological pattern
+  (3.0 s for one decision, inside the budget); deeply nested policy text
+  overflows the stack; a key stops recording at 86,591 of these events under
   the default limits.
 
 ## How it is measured
@@ -119,7 +123,7 @@ change; the column beside each says what was measured.
 | | |
 | --- | --- |
 | Result file | `bench/results/2027-01-02-10a3425-full.json`, with every generated table in the `.md` beside it |
-| Commit | `10a3425` (main at `352b268`, which has incremental evaluation, plus this suite), clean tree |
+| Measured on | main at `352b268`, which has incremental evaluation, plus this suite (`10a3425` in the file's name), clean tree |
 | Machine | AMD Ryzen 5 3600X, 6 cores / 12 threads, 31.2 GB RAM, Linux 6.17.9 x64 |
 | Runtime | Node v22.19.0 (V8 12.4), TypeScript run by type stripping |
 | Load average (1 / 5 / 15 min) | 5.3 / 5.6 / 7.0 at the start, 13.6 / 10.9 / 9.4 at the end |
@@ -128,9 +132,23 @@ change; the column beside each says what was measured.
 | Postgres | PostgreSQL 16.13 from `scripts/pg-test-cluster.sh`, over a unix socket, with that script's test settings (see [Postgres store](#8-postgres-store)) |
 | Reference | `dogwood` 1.3.0 built from `51a1647`, and `@aws/dogwood-wasm` 1.2.0 |
 
-`bench/results/import-commit-49e7131/` holds the first full run, on the
-prototype as imported and with version 1 of the workload. It is kept for the
-record and is quoted below only where it says what main has changed.
+Which commit each committed file was measured on. The commit in a result
+file's name is the commit of this suite's branch at the time, which rebasing
+and merging have since replaced; what identifies the engine measured is the
+main it was based on:
+
+| File | Measured on |
+| --- | --- |
+| `bench/results/2027-01-02-10a3425-full.json` and `.md` | main at `352b268` plus this suite: the run on this page |
+| `bench/results/2027-01-02-8c9e911-open-findings.json` and `.md` | main at `888b1e7` plus this suite: the three probes of [Open](#open), written after the full run |
+| `bench/shape-baseline.json` | twelve quick runs on main at `352b268` plus this suite (`5ea5ee7` in its `recorded` field): what [the CI check](#the-ci-check) compares with |
+| `bench/results/import-commit-49e7131/` | the prototype as imported, with version 1 of the workload: the first full run, kept for the record and quoted below only where it says what main has changed |
+
+Nothing under `src/` differs between `352b268` and `888b1e7`
+(`git diff 352b268 888b1e7 -- src` prints nothing), so the full run was not
+made again. The scenarios it ran are unchanged in the suite since; the
+three probes take about six minutes more (357 s in the run that wrote their
+file).
 
 ## 1. History size, one key
 
@@ -174,9 +192,10 @@ temporal rule.
   9 for the aggregation-heavy set): the "Plan" column of the generated table.
 - The indexed figures are flat within noise for every set but the
   aggregation-heavy one, which grows about sixteenfold from 100 to 1,000,000
-  events.
+  events ([Open](#open), 1).
 - A one-minute window does not bound the rescanning evaluator: 8.4 ms at
-  100,000 events and 105 ms at 1,000,000 with every window at one minute.
+  100,000 events and 105 ms at 1,000,000 with every window at one minute
+  ([Open](#open), 2).
 - The rescanning rows at 100,000 and 1,000,000 events have 30 and 5 samples;
   their p99 is close to, or is, the maximum.
 - With no temporal rule the two evaluators differ only in the policy index,
@@ -246,7 +265,8 @@ the actions took four times as long (3.1 s for 5,000 rules over 500 actions,
 loaded in 1.9 s (2.0 s the second time). The import commit loaded its
 10,000-rule set over 1,000 actions in 2.8 s
 (`bench/results/import-commit-49e7131/`), before the type checker and the
-validator audit.
+validator audit. [Open](#open), 3 has the same rules over 10 to 1,000
+actions.
 
 **How many temporal rules a pinned event schema admits.** The reference
 rewrites every temporal condition to a key-local form when the event schema
@@ -643,6 +663,243 @@ thread gives it, and latency there is queueing; a p99 target belongs with an
 offered load below saturation, which these closed-loop scenarios do not
 measure.
 
+## Open
+
+Four costs that are not what they should be, each with the command that
+shows it. The tables of 1 to 3 are from
+`bench/results/2027-01-02-8c9e911-open-findings.md`, written by
+
+    node --expose-gc bench/run.ts --only probe-rescan-read,probe-load-actions,probe-aggregate-rules
+
+on main at `888b1e7` plus this suite, on the machine above, with a load
+average of 8.5 / 10.4 / 9.2 at the start and 6.8 / 9.4 / 9.2 at the end. The other
+figures are from the run on this page.
+
+### 1. A count of distinct values costs what its window holds
+
+`node --expose-gc bench/run.ts --only history-aggregate`, and rule by rule
+`node --expose-gc bench/run.ts --only probe-aggregate-rules`
+
+The aggregation-heavy set is the one family whose decisions cost more on a
+larger key with the default evaluator. In the run on this page:
+
+| Scenario | Size | Indexed p50 ms | Indexed p99 ms | Rescan p50 ms |
+| --- | --- | --- | --- | --- |
+| history-aggregate-100 | 100 x 1 | 0.103 | 0.341 | 0.602 |
+| history-aggregate-1k | 1,000 x 1 | 0.306 | 1.542 | 4.428 |
+| history-aggregate-10k | 10,000 x 1 | 1.077 | 3.314 | 54.68 |
+| history-aggregate-100k | 100,000 x 1 | 1.212 | 3.379 | 388.8 |
+| history-aggregate-1M | 1,000,000 x 1 | 1.622 | 7.668 | 431.6 |
+
+Rule by rule, each aggregation rule of that set beside one plain permit, and
+its count of distinct values over a day as well:
+
+**Default evaluator: one plain permit and one aggregation rule, decision p50 ms by the number of events on the key (one a second, so a window holds at most its length in seconds)**
+
+| aggregate | window | plan | 1,000 events | 10,000 events | 100,000 events | 300,000 events | p99 at 300,000 | largest / smallest p50 | last step (300,000 / 100,000) | denied with an error, of all decisions |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| none: the permit alone |  | no temporal condition | 0.080 | 0.071 | 0.053 | 0.056 | 0.228 | 1.5x | 1.1x | 0 of 1200 |
+| count of calls | 1m | indexed | 0.055 | 0.045 | 0.047 | 0.048 | 0.115 | 1.2x | 1.0x | 0 of 1200 |
+| count of calls | 1h | indexed | 0.046 | 0.029 | 0.029 | 0.029 | 0.055 | 1.6x | 1.0x | 0 of 1200 |
+| count of calls | 1d | indexed | 0.026 | 0.044 | 0.028 | 0.028 | 0.085 | 1.7x | 1.0x | 0 of 1200 |
+| count of approvals | 1h | indexed | 0.038 | 0.025 | 0.025 | 0.028 | 0.052 | 1.5x | 1.1x | 0 of 1200 |
+| count of approvals | 1d | indexed | 0.026 | 0.024 | 0.024 | 0.024 | 0.046 | 1.1x | 1.0x | 0 of 1200 |
+| sum of an amount | 1h | indexed | 0.028 | 0.028 | 0.031 | 0.031 | 0.068 | 1.1x | 1.0x | 0 of 1200 |
+| sum of an amount | 1d | indexed | 0.026 | 0.025 | 0.025 | 0.028 | 0.056 | 1.1x | 1.1x | 0 of 1200 |
+| count of distinct invoices | 1m | indexed | 0.050 | 0.044 | 0.050 | 0.043 | 0.092 | 1.2x | 0.9x | 0 of 1200 |
+| count of distinct invoices | 1h | indexed | 0.214 | 0.846 | 0.632 | 1.049 | 6.272 | 4.9x | 1.7x | 0 of 1200 |
+| count of distinct invoices (the 1h rule with its window changed) | 1d | indexed | 0.282 | 3.438 | 32.59 | 36.15 | 75.83 | 128.0x | 1.1x | 0 of 1200 |
+
+- **Counts of timepoints and sums do not grow**: 0.024 to 0.055 ms at every size
+  and window. They are answered from the index without visiting events
+  (`range-count` and `prefix-sum` in [docs/incremental.md](incremental.md)).
+- **A count of distinct values visits every event in its window that matches
+  its pattern** (`count for (inv: String). where (formerly within W
+  P{ input.invoice: inv, callerPrincipal: principal })`). On a key of 100,000
+  events a decision costs 0.050 ms with a window of a minute, 0.632 ms with an
+  hour and 32.6 ms with a day, which by then holds 86,400 events; at 300,000
+  events the day costs 36.2 ms at p50 and 75.8 ms at p99.
+- **It follows the window, not the key.** The hour is 0.846, 0.632 and 1.05 ms at
+  10,000, 100,000 and 300,000 events, and the day 32.6 and 36.2 ms at 100,000 and
+  300,000: once the key is longer than the window, the cost no longer follows
+  the key. That is the growth of the `history-aggregate` rows from
+  100 to 10,000 events: the set's widest distinct count is over an hour,
+  which is full at 3,600. The smaller rise after that, from 1.1 ms at 10,000
+  events to 1.6 ms at 1,000,000, is not explained by this probe, which stops
+  at 300,000.
+- **The plan report does not show it.** `engine.plan()` calls these
+  conditions indexed, which is what they are by its meaning (the loop visits
+  only the events its driver names) and says nothing of how many those are.
+- No decision of the probe was denied with an error: the day-long count is
+  inside the default step budget at these sizes.
+- **What a fix would move**: the last two rows of this table, and the
+  `aggregate-10k-over-100` ratio of [the CI check](#the-ci-check) (recorded
+  at 11.7x), whose baseline would then be recorded again.
+
+### 2. The rescanning evaluator reads every event of the key on each decision, and a stored event is slow to read
+
+`node --expose-gc bench/run.ts --only probe-rescan-read`, and against another
+commit `node bench/rescan-ab.ts <that commit's src> src`
+
+With `incremental: false`, a decision that has any temporal condition costs a
+fixed amount for each event stored on the key, whatever its windows hold. One
+key, every window one minute (60 events):
+
+**Rescanning evaluator (`incremental: false`, step budget lifted), one key, every window one minute (60 events): one decision**
+
+| events on the key | rules | decision p50 ms | max ms | ns per stored event (p50 / events) | first verdict |
+| --- | --- | --- | --- | --- | --- |
+| 10,000 | one plain Cedar rule (no temporal condition) | 0.071 | 1.793 | 7 | deny |
+| 10,000 | that rule and one `formerly within` | 0.308 | 2.976 | 31 | allow |
+| 10,000 | that rule and one `count` | 0.384 | 1.862 | 38 | deny |
+| 10,000 | that rule and one `since` | 0.259 | 1.227 | 26 | deny |
+| 10,000 | the typical ten-rule set | 0.775 | 2.150 | 78 | deny |
+| 100,000 | one plain Cedar rule (no temporal condition) | 0.040 | 0.163 | 0 | deny |
+| 100,000 | that rule and one `formerly within` | 8.043 | 11.29 | 80 | allow |
+| 100,000 | that rule and one `count` | 10.30 | 13.17 | 103 | deny |
+| 100,000 | that rule and one `since` | 8.772 | 11.13 | 88 | deny |
+| 100,000 | the typical ten-rule set | 10.94 | 13.32 | 109 | deny |
+| 1,000,000 | one plain Cedar rule (no temporal condition) | 0.062 | 0.195 | 0 | deny |
+| 1,000,000 | that rule and one `formerly within` | 114.3 | 116.3 | 114 | allow |
+| 1,000,000 | that rule and one `count` | 133.3 | 142.8 | 133 | deny |
+| 1,000,000 | that rule and one `since` | 122.9 | 148.2 | 123 | deny |
+| 1,000,000 | the typical ten-rule set | 77.44 | 86.66 | 77 | allow |
+
+- **At 100,000 events every rule set with a temporal condition costs 8.04 to
+  10.9 ms a decision**, one rule or ten, and 0.040 ms with none: 80 to 109 ns for
+  each stored event. At 1,000,000 events, 77.4 to 133 ms.
+- **It is one pass over the key.** Before it evaluates a window the
+  rescanning evaluator establishes that the key's timestamps are in order,
+  by reading `ts` of every event and the one before it (`Monitor.ordered` in
+  `src/temporal.ts`; the key's index tells the default evaluator instead).
+  Windows are then found by bisection, which is why ten rules cost what one
+  does.
+- **A stored event is slow to read.** Since the engine hardening a stored
+  event is an object without a prototype (`{ __proto__: null, ... }` in
+  `src/snapshot.ts`). The control below reads one field of every object of
+  an array, with no engine code:
+
+**Control, no engine code: reading `ts` from every object of an array, built as a plain object and as `{ __proto__: null, ... }` with the same nine fields**
+
+| objects | plain: ns per object (min of 7 passes) | no prototype: ns per object | no prototype / plain |
+| --- | --- | --- | --- |
+| 100,000 | 1.400 | 29.90 | 22.0x |
+| 1,000,000 | 10 | 29 | 2.9x |
+
+On 100,000 objects a field of an object without a prototype takes 29.9 ns to
+read against 1.4 ns for a plain object's (22.0x); on 1,000,000, where memory
+dominates both, 29.0 against 10.0 ns. The pass makes two such reads for each
+event.
+
+**Against the commits before.** The suite is bound to this tree's API, so
+`bench/rescan-ab.ts` times the same key through the rescanning evaluator of
+other source trees:
+
+    git worktree add /tmp/before-hardening 501904c
+    git worktree add /tmp/after-hardening 53320c4
+    node bench/rescan-ab.ts /tmp/before-hardening/src /tmp/after-hardening/src src
+    node bench/rescan-ab.ts --windows mixed /tmp/before-hardening/src /tmp/after-hardening/src src
+
+Decision p50 in ms over 21 decisions, one key of 100,000 events (load average
+6.78 / 9.43 / 9.24 when the two began and 6.83 / 8.98 / 9.09 when they ended;
+single runs, good to about a factor of two).
+
+Every window one minute:
+
+| rules | before the engine hardening (`501904c`) | after it, before incremental evaluation (`53320c4`) | this tree | this tree / before |
+| --- | --- | --- | --- | --- |
+| one plain Cedar rule (no temporal condition) | 0.043 | 0.072 | 0.087 | 2.0x |
+| that rule and one `formerly within` | 1.287 | 12.8 | 9.736 | 7.6x |
+| that rule and one `count` | 0.741 | 12.5 | 7.921 | 10.7x |
+| that rule and one `since` | 0.901 | 12.3 | 7.708 | 8.6x |
+| the typical ten-rule set | 2.042 | 50.2 | 8.703 | 4.3x |
+
+Windows of one minute to 24 hours, as in the typical set:
+
+| rules | before the engine hardening (`501904c`) | after it, before incremental evaluation (`53320c4`) | this tree | this tree / before |
+| --- | --- | --- | --- | --- |
+| one plain Cedar rule (no temporal condition) | 0.045 | 0.074 | 0.087 | 1.9x |
+| that rule and one `formerly within` | 2.534 | 13.9 | 10.6 | 4.2x |
+| that rule and one `count` | 4.955 | 16.9 | 10.9 | 2.2x |
+| that rule and one `since` | 9.913 | 20.9 | 18.1 | 1.8x |
+| the typical ten-rule set | 125 | 179 | 151 | 1.2x |
+
+- The engine hardening (`6fd2318`, between the first two columns) made one
+  rule over a one-minute window 10 to 17 times as slow, and the ten rules
+  together 25 times (2.042 ms to 50.2 ms): each rule made its own pass over the
+  key, and each read became slower.
+- Incremental evaluation (`352b268`) replaced those passes with the one
+  above, so the ten rules now cost what one does: 8.703 ms, 4.3 times what they
+  cost before the hardening, and one rule 8 to 11 times.
+- With the typical set's own windows the ten rules together cost 125, 179 and
+  151 ms on the three trees: 1.2 times now what they cost before the
+  hardening, which single runs on this machine cannot tell from no change.
+  There the time goes to evaluating what is in the windows; each rule alone
+  carries the same pass as above.
+- **What a fix would move**: the first table of this section (a decision near
+  its "no temporal condition" row at every size), and with it the `@rescan`
+  rows of `history-short-*` in section 1.
+- **Whom it costs**: an engine built with `incremental: false`. The default
+  evaluator is told the order by the key's index and makes no such pass
+  (`history-short-*`: flat).
+
+### 3. Policy load time is proportional to rules times actions
+
+`node --expose-gc bench/run.ts --only probe-load-actions`
+
+The same 10,000 rules, spread over more and more actions; and ten rules under
+a schema that declares many actions:
+
+**Policy load time (`new Engine`) against the number of actions in the Cedar schema**
+
+| rules | actions declared | rules per action | policy text KB | schema text KB | load ms (min of 3) | x previous row |
+| --- | --- | --- | --- | --- | --- | --- |
+| 10,000 | 10 | 1,000 | 1,994 | 2 | 1,001 |  |
+| 10,000 | 50 | 200 | 2,004 | 8 | 1,367 | 1.4x |
+| 10,000 | 200 | 50 | 2,012 | 28 | 2,724 | 2.0x |
+| 10,000 | 500 | 20 | 2,016 | 70 | 5,877 | 2.2x |
+| 10,000 | 1,000 | 10 | 2,018 | 139 | 16,125 | 2.7x |
+| 10 | 1 | 10 | 2 | 1 | 2.500 |  |
+| 10 | 1,000 | ten on one action, the rest unused | 2 | 139 | 54.60 |  |
+
+- **With the rules fixed, load time grows in proportion to the number of
+  actions, or a little faster**: 1.0 s over 10 actions, 2.7 s over 200, 5.9 s
+  over 500 and 16.1 s over 1,000, which is 15.3 ms for each action more, or 1.5
+  microseconds for each rule and action (an exponent of 1.09 over the last
+  three rows). The last of these sets is
+  `rules-wide-10k`, which loaded in 12.5 s in the run on this page: the
+  figure at 1,000 actions moves by that much between runs on this machine.
+- **It is not the schema alone.** Ten rules under a schema that declares
+  1,000 actions load in 54.6 ms, against 2.5 ms under one action: a declared
+  action costs about 0.05 ms by itself, and the rest is paid for each rule.
+- **So a policy set whose actions grow with its rules loads in quadratic
+  time.** The `rules-wide` sets of section 2 put ten rules on each action:
+  258 ms for 1,000 rules over 100 actions, 3.1 s for 5,000 over 500 and
+  12.5 s for 10,000 over 1,000. The import commit loaded that last set in 2.8 s, before
+  the type checker.
+- **What a fix would move**: the "x previous row" column towards 1, and the
+  load times of `rules-wide-5k` and `rules-wide-10k`. The proposed target is
+  10,000 rules in 2 s; over 1,000 actions it is missed by a factor of 6 to
+  8.
+
+### 4. A decision that runs out of steps takes longer on a longer history
+
+`node --expose-gc bench/run.ts --only probe-step-budget`
+
+The step budget is a count of steps (500,000 by default), and a decision
+that exhausts it should take the same time whatever the key holds. It does
+not: in the table of [section 6](#a-decision-that-runs-out-of-steps), three
+nested 24-hour windows over logins from seven devices are denied for budget
+after 89 ms (p50) on a key of 3,000 events and after 242 ms on one of 30,000
+by the default evaluator, and the slowest such decision took 262 ms. The
+same rule over logins from one device is denied after 152 and 147 ms, and
+the rescanning evaluator denies all four cases in 78 to 83 ms. So some of
+what the default evaluator does for this rule on a longer key is not charged
+as steps, or is charged less than it costs. The proposed target of 50 ms for
+a budget deny is met by neither evaluator on this rule. `probe-step-budget`
+is the measure: the "decision p50 ms" and "max ms" of the rows whose outcome
+is a budget deny.
+
 ## Earlier findings
 
 The first baseline, on the import commit, reported seven worst cases, and the
@@ -656,22 +913,25 @@ this commit, by measurement:
 | 3 | `historyLimit` was one limit for all keys, and permanent | **changed** | Limits are per key; a full key does not affect another. A key of these events stops recording at 86,591 (64 MiB, before the 100,000-event limit) and denies every request until events leave it, which without `max_horizon` is never (`probe-history-limit`). |
 | 4 | `like` took quadratic to cubic time | **partly fixed** | Steps are charged and a fixed pattern is linear in the input. A pathological pattern still costs 3.0 s for one decision inside the budget (`probe-like`). |
 | 5 | Deep nesting overflowed the stack | **fixed** for events, trace lines, schemas and operator chains; **open** for policy text | 8 of 40 cases overflow, all of them policy text (`probe-nesting`). |
-| 6 | Policy load time grew with the square of the number of actions | **open, and slower** | 12.5 s for 10,000 rules over 1,000 actions (2.8 s on the import commit), 1.9 s over 50 actions (`rules-wide-10k`, `rules-wide-10k-50actions`). |
+| 6 | Policy load time grew with the square of the number of actions | **open, and slower** | 12.5 s for 10,000 rules over 1,000 actions (2.8 s on the import commit), 1.9 s over 50 actions (`rules-wide-10k`, `rules-wide-10k-50actions`). It is proportional to rules times actions: [Open](#open), 3 (`probe-load-actions`). |
 | 7 | A decision's cost followed the history of every key: 417 ms on a small key among 10,000 | **fixed** | 0.22 ms (`keys-10kx100`). |
 | 8 | A short window did not bound the cost | **fixed** by the default evaluator | `history-short-*`: flat. Still true of the rescanning evaluator (105 ms at 1,000,000 events). |
 | 9 | Every Postgres decision read its key's whole window | **fixed** by the window cache | `postgres-latency-*`: flat. It remains with `cache: false` and for the first decision after another process wrote to the key. |
-| 10 | Scanning stored events became slower with the engine hardening | **not measured here** | It affects the rescanning evaluator only, and no committed command separates it. |
+| 10 | Scanning stored events became slower with the engine hardening | **open** | [Open](#open), 2 (`probe-rescan-read`, `bench/rescan-ab.ts`). It costs the rescanning evaluator only. |
 
-New in this run: the aggregation-heavy set's cost grows with the key though
-its conditions are planned as indexed (section 1); a decision that runs out
-of steps takes 99 to 262 ms (section 6); one key written to from several
-processes gets nothing from the Postgres window cache (section 8).
+Found by this suite since, and stated under [Open](#open): a count of
+distinct values costs what its window holds (1), and a decision that runs out
+of steps takes 99 to 262 ms, longer on a longer key (4). Also new: one key
+written to from several processes gets nothing from the Postgres window cache
+(section 8).
 
 ## The CI check
 
 `npm run bench:ci` runs the quick matrix and then the scaling-shape check
 (`bench/lib/shape.ts`); the `bench` job in `.github/workflows/ci.yml` runs
-exactly that. The Postgres scenarios report themselves as skipped there.
+exactly that, after the step every job with a pinned Node has, which checks
+the installed Node and npm by their content. The Postgres scenarios report
+themselves as skipped there.
 
 **What it checks.** Ratios between two figures of the same run, so that a
 slow or busy runner moves both sides together:
@@ -707,13 +967,13 @@ tens to a hundred times (below). If a ratio on GitHub's runners sits persistentl
 twice its recorded value, record the baseline again from runs made there
 rather than raising the tolerance.
 
-**It fails when it should.** Both on this machine, with
+**It fails when it should.** Each was run twice on this machine, with
 `node --expose-gc bench/run.ts --quick --only history-,rules-wide,keys- --shape bench/shape-baseline.json`:
 
 | Injected | Result | What failed |
 | --- | --- | --- |
-| `BENCH_INJECT_RESCAN=1`: every engine is built with `incremental: false`, as if the indexes had stopped being used | exit 1 in 156 s, no second attempt | `mixed-10k-over-100` at 80.3x against a limit of 3.32x; three more checks because the large scenarios no longer finished inside their budgets |
-| `BENCH_INJECT_QUADRATIC=1`: every decision also spins for 0.1 ns times the square of the events seen | exit 1 in 185 s, no second attempt | six checks, among them `mixed-10k-over-100` at 123x against 3.32x and `keys-100-over-1` at 120x against 4.05x |
+| `BENCH_INJECT_RESCAN=1`: every engine is built with `incremental: false`, as if the indexes had stopped being used | exit 1 in 156 s and in 196 s, no second attempt | the first time `mixed-10k-over-100` at 80.3x against a limit of 3.32x, and three more checks because the large scenarios no longer finished inside their budgets; the second, under more load, `short-10k-over-100` at 6.45x against 3.28x, and four checks for scenarios that did not finish |
+| `BENCH_INJECT_QUADRATIC=1`: every decision also spins for 0.1 ns times the square of the events seen | exit 1 in 185 s and in 183 s, no second attempt | six checks both times, among them `mixed-10k-over-100` at 123x and 109x against 3.32x and `keys-100-over-1` at 120x and 106x against 4.05x |
 | none | exit 0: 20 of 20 quick runs, and the full run | |
 
 **Reading the job's log.** The last table printed is the check: one row per
@@ -747,4 +1007,3 @@ It prints each ratio's median with the lowest and highest seen.
   one store.
 - **The wasm build at the pinned language version.** 1.2.0 is what npm has.
 - **A uniform slowdown in CI.** The shape check cannot see one.
-- **Finding 10** above.
