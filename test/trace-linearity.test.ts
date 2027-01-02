@@ -32,7 +32,9 @@ const FIRST = 10_000;           // characters in the first, small reading
 const FIRST_MS = 250;           // ... which may take this long: 25 microseconds a character
 const RATIO = 10;              // time at 4n over time at n: 4 when linear (up to 6 where the garbage collector changes regime), 16 when quadratic
 const FLOOR_MS = 2;             // a reading faster than this is compared as if it took this long
-const MICROSECONDS_A_CHARACTER = 2;
+// The ratio is what shows a reader is linear. This only catches one that is linear and far too slow: the slowest shape takes
+// 0.7 to 1.0 here on Node 22, 24 and 26, the same from 0.24 to 7.7 million characters, and took 2.3 on a slow CI runner.
+const MICROSECONDS_A_CHARACTER = 6;
 
 interface Measured { name: string; small: number; n: number; atN: number; at4N: number; ratio: number }
 function measure(name: string, make: (n: number) => string, n: number): Measured {

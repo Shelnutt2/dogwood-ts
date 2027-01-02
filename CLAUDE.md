@@ -72,6 +72,10 @@ binaries installed; no Docker):
   indexes; `engine.plan()` (docs/incremental.md). The index proposes timepoints, the evaluator
   checks every one; anything it cannot plan is left to `Monitor`
 - src/policy-index.ts: finds the policies whose scope can match a request
+- src/text-map.ts: `TextMap` and `TextSet`, for tables an event can fill with long keys (V8 in Node 22
+  and 24 hashes a string over 16,383 characters by its length alone)
+- bench/lib/long-values.ts, test/long-values.test.ts: a long value in every place an event can hold one,
+  under every operator, each decided within a bound on processor time
 - src/budget.ts: the step budget every part of a decision charges (`EngineLimitError`, `step-budget`);
   the charge table and the measured worst decision are in docs/incremental.md
 - src/schema.ts: the run-time view of the Cedar schema (derived from cedar-schema.ts) and Dogwood event schemas
@@ -189,6 +193,9 @@ binaries installed; no Docker):
 - Work a decision does is charged to its step budget in proportion to the time it takes (a step
   is well under a microsecond). New work gets a row in the charge table of docs/incremental.md and
   a worst case in `bench/lib/budget-worst.ts` (`node --expose-gc bench/run.ts --only probe-budget-worst`).
+  Anything proportional to a size the caller chose (a string, a set, parents, tags) is done once a decision
+  for each distinct value, or charged per unit of that size; a new operator, or a new place for a value, gets
+  a line in `bench/lib/long-values.ts`.
 - A verdict is the reference's verdict. A change to evaluation is checked with `npm run differential`
   (`--mode gen` and `--mode mutate`; again in assert mode, `node --import ./test/assert-incremental.ts test/differential/run.ts ...`), and a change to the
   generator with `--record`. A disagreement is fixed from the reference's source with a case in the
