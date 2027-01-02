@@ -55,8 +55,11 @@ binaries installed; no Docker):
 - src/internal/assert-incremental.ts: the assert-mode switch (every decision reached both ways);
   tests only, never exported, stubbed off in the package; test/assert-incremental.ts turns it on
   (`node --import ./test/assert-incremental.ts ...`). The engine reads no environment variable
-- src/snapshot.ts: the boundary: the caller's event is read once into a detached copy, payloads are
-  checked, and the reference's bounds on one event are applied
+- src/snapshot.ts: the boundary: the caller's event is read once into a detached copy
+  (`StoredEvent`, `StoredEntity`: instances of a bare class, never `{ __proto__: null }`), payloads
+  are checked, the reference's bounds on one event are applied, and its size is estimated once
+  (`estimateBytes`, an upper estimate of heap: the unit of every byte limit)
+- src/trace.ts: the `.log` trace reader: linear, and a line over 16,777,216 code units is refused
 - src/limits.ts: the reference's nesting limits (32; 64 in a Cedar schema), as ports of its text scans and tree measure
 - src/cedar.ts: Cedar expression evaluator
 - src/temporal.ts: past-time evaluation over one partition key's history array by rescanning
@@ -76,6 +79,8 @@ binaries installed; no Docker):
 - src/request-conformance.ts: what fails a decision closed before policies run (scope, request, supplied entities)
 - src/store.ts: the history store interface, partition keys, `MemoryStore` (the default). Time,
   eviction, limits and gaps are per partition key; quiet keys are pruned by `Engine.prune`
+- src/held-gaps.ts: the gaps an engine keeps itself, in memory, for a store that has no `openGap`
+  or whose `openGap` threw (docs/stores.md, the store author's contract)
 - src/keyed-queue.ts: per-partition-key serialization inside one process
 - src/postgres.ts: the `dogwood-ts/postgres` entry point, `PostgresEngine` (docs/stores.md)
 - src/postgres-store.ts, src/codec.ts: the Postgres store (one transaction per event, key lock,
@@ -100,6 +105,12 @@ binaries installed; no Docker):
 - test/store.test.ts, test/store-async.test.ts: the store interface, the in-memory store, `processAsync` ordering
 - test/hardening.test.ts, test/postgres/hardening.pgtest.ts: one regression test per engine, store and
   package finding of the security review, and the history-gap tests
+- test/heap-accounting.ts, test/heap-accounting.test.ts: counted bytes against measured heap (never
+  undercounted); test/trace-linearity.test.ts: the trace reader at n and 4n
+- scripts/check-repo-settings.mjs (`npm run check:settings`), scripts/check-release-path.mjs
+  (`npm run check:release-path`), scripts/check-agent-credential.mjs (`npm run check:agent-credential`):
+  read-only checks of the live repository settings, of the last commits to the release path, and of
+  whose credential a session holds (docs/repo-settings.md)
 - test/security/replay-findings.ts: replays the review's reproducers, one line per finding
   (needs `npm run build`, and `DOGWOOD_PG_URL` for the store findings)
 - test/fixtures/history-gap-differences.json: the corpus cases the default gap denial denies where the
@@ -177,6 +188,17 @@ binaries installed; no Docker):
 - Every parser and walk is linear and bounded: a change to lexer.ts, parser.ts, macros.ts,
   cedar-schema.ts, schema.ts or trace.ts is checked with `npm run fuzz`, and a finding becomes a
   fixture in test/fuzz/regressions/.
+- Sizes (`maxEventBytes`, `maxWindowBytes`, `MemoryStore.maxBytes`, the window cache's `maxBytes`,
+  Postgres `events.size`) are `estimateBytes`, computed once at the boundary. It may overcount and
+  must not undercount; a change to what a stored event holds is checked with
+  test/heap-accounting.test.ts, on every Node version CI runs.
+- A lost history event always leaves a gap that denies: in the store, or pending in the Postgres
+  engine until a confirmed commit settles it, or held by the engine when the store cannot record it.
+- The release path is `.github/workflows/release.yml`, `.github/CODEOWNERS` and
+  `scripts/release-shape.json`. GitHub does not hold back a pull request from the owner's account
+  that touches them (docs/repo-settings.md), so an agent session never merges one without the
+  owner's go-ahead for that pull request, and never creates a `v*` tag or approves the
+  `npm-publish` environment.
 - The core (everything `src/index.ts` reaches) imports nothing: no package and
   no Node built-in. Only `src/postgres.ts` and `src/postgres-store.ts` may use
   Node (`node:crypto`), and nothing may import `pg`: the caller hands in a pool.

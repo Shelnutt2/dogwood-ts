@@ -3,14 +3,14 @@
 Maintained by the orchestrator. Every number here was produced by running the
 command next to it; anything not run is listed under "Untested".
 
-Last updated: 2027-01-01, after pull request #15 and the security reviewer's second pass (build-out in progress).
+Last updated: 2027-01-02, after pull request #25: every fix for the security reviewer's second pass is merged and its third pass is under way.
 
 ## Conformance
 
 Reference pin: `dogwood-policy/dogwood` at `51a1647ba86f7d6235d7ec6a8dc417de015abbb6`
 (the pin has not moved). Every row below was rerun by the orchestrator from a
-clean clone, most recently of the benchmark branch merged with `main` at
-`6298498` (no `src/` change since; `main` is now `f09cbcc`), with
+clean clone, most recently of the branch merged as #25 (`main` at
+`1206a1b`), with
 `onHistoryGap: 'report'` (see the next section).
 
 `DOGWOOD_REPO=/path/to/dogwood npm run conformance`:
@@ -41,9 +41,9 @@ Checks that need the reference CLI built from source at the pin
 |---|---|---|
 | Validator accept or reject, ours against the reference | `node test/validator-parity.ts` | 12,890 policy sets, 0 disagreements; 1 difference in which finding is reported first (`must-reject/1135_array_predicate_arg`) |
 | Generated policy sets, accept or reject | `node test/validator-gen/run.ts --seed N --cases M` | seed 1 (3,000 cases) and seed 4242 (2,000 cases): 0 disagreements |
-| Fail-closed behaviour on each decision | `node test/reference-differential.ts` | 249 of 254 cases match, 5 differ by design (one wording; two history-gap cases; two timestamps at or beyond 2^53, refused here), 0 unexpected |
+| Fail-closed behaviour on each decision | `node test/reference-differential.ts` | 389 of 434 cases match, 45 differ by design: the 5 that follow, and 40 of 180 cases with `monotonicTime: false` (G-33, see "Decisions for Seth"); (one wording; two history-gap cases; two timestamps at or beyond 2^53, refused here), 0 unexpected |
 | Provider behaviour beyond the corpus | `node test/provider-differential.ts` | 9 of 10 match, 1 differs by design (see "Decisions for Seth") |
-| Generated policy sets, schemas and traces: every verdict | `npm run differential -- --seed N --cases M --mode gen\|mutate` | seeds 1 (5,000 cases), 777 (3,000), 778 (2,000 mutated corpus cases), 31337 (2,000) and 4711 (1,500): 120,967 decisions compared, 0 verdict disagreements, 0 accept/reject disagreements. Two cases were not compared: the reference did not answer within 20 s (below) |
+| Generated policy sets, schemas and traces: every verdict | `npm run differential -- --seed N --cases M --mode gen\|mutate` | seeds 1 (5,000 cases), 777 (3,000), 778 (2,000 mutated corpus cases), 31337 (2,000), 4711 (1,500), 1618 (2,000), 2236 (1,500) and 8128 (2,500): 182,608 decisions compared, 0 verdict disagreements, 0 accept/reject disagreements. Three cases were not compared: the reference did not answer within 20 s (below). One was the known difference with backwards timestamps (G-33) |
 
 The differential harness (#20) compares under `onHistoryGap: 'report'` and
 again with every option at its default, where only history-gap denials may
@@ -180,10 +180,10 @@ the author's.
 
 | Finding | Figure | Owner |
 |---|---|---|
-| A count of distinct values costs what its window holds, though the plan reports it indexed | 100,000-event key: 0.05 ms over a minute, 0.63 ms over an hour, 32.6 ms over a day | E (round 2) |
-| A budget deny takes longer on a longer history | 89 ms at 3,000 events, 242 ms at 30,000 | E (round 2) |
-| The rescanning evaluator reads every event of the key, and a stored event is slow to read since #11 | `incremental: false`, 100,000 events: 8 to 11 ms; ten-rule set 4.3 times its cost before #11 | I and E (round 2) |
-| Policy load time is proportional to rules times actions; half the samples are in the type checker | 10,000 rules: 1.0 s over 10 actions, 16.1 s over 1,000 | not assigned yet |
+| A count of distinct values costs what its window holds | 100,000-event key: 0.05 ms over a minute, 0.63 ms over an hour, 32.6 ms over a day | #25 reports it honestly (`enumerating`) and charges it; it is not made incremental. Open |
+| A budget deny takes longer on a longer history | 89 ms at 3,000 events, 242 ms at 30,000 | After #24 and #25 the author measures 33 to 54 ms; the worst decision found under defaults is about 170 ms. The 50 ms target is not met |
+| The rescanning evaluator had become slow since #11 (stored events slow to read) | `incremental: false`, ten-rule set, 100,000 events: 9.04 ms | Fixed by #24 (author: 1.03 ms). It still reads every event of the key once per decision |
+| Policy load time is proportional to rules times actions; half the samples are in the type checker | 10,000 rules: 1.0 s over 10 actions, 16.1 s over 1,000 | workstream K, in progress |
 | A hot key written from several processes gets nothing from the window cache | 233 events per second against 215 without | not assigned yet |
 
 ## Workstreams
@@ -194,11 +194,12 @@ the author's.
 | B | Information providers and provider corpora | merged (#3) |
 | C | Cedar type checking, validator parity, fail-closed checks | merged (#5) |
 | D | History store interface, in-memory store, Postgres store | merged (#7) |
-| E | Benchmark suite; incremental evaluation | incremental evaluation, policy index, Postgres window cache and the G-01 fix: merged (#14); benchmark suite and CI performance check: merged (#22); second-round fixes in progress |
+| E | Benchmark suite; incremental evaluation | merged (#14, #22, #25) |
 | F | Differential, property and fuzz testing; depth limits | merged (#20) |
-| G | Independent security review of CI and engine | two passes done; the second found 14 new findings in the fixes (1 high); their fixes are in progress (E, I, J) |
+| G | Independent security review of CI and engine | two passes done; every fix for the second pass is merged; the third pass (re-test, and the new code) is in progress |
 | H | Audit of every load-time diagnostic of the reference | merged (#13) |
-| I | Fixes for the review's engine, store and package findings | first round merged (#11); second round in progress |
+| I | Fixes for the review's engine, store and package findings | merged (#11, #24) |
+| K | Policy load time with many actions | in progress |
 | J | Fixes for the review's CI and release findings | merged (#9, #17, #21) |
 
 ## Independent security review (workstream G)
@@ -274,19 +275,19 @@ reproducers (G-26, G-29, G-39); all three reproduce.
 | | Severity | Finding | Fix owner |
 |---|---|---|---|
 | G-26 | high | The trace reader (`parseTrace`, `parseTraceLine`) is quadratic in a run of white space: one valid event with 20,000 spaces in a string took 5.5 s (orchestrator's run); the reference takes 0.01 s. It matters only where trace text comes from outside; events passed as objects are not affected. | I. Fixed by #20 (linear scan); the orchestrator reran the reviewer's reproducer; the reviewer has not re-tested. |
-| G-27 | medium | Postgres: when a refused history event's gap cannot be written (key lock timeout, pool full), no gap exists and the next request on that key is allowed. | I |
-| G-28 | medium | The in-memory byte limits count 2 to 15 times less than the heap holds, so default options can exhaust the heap; the abort loses all in-memory history. | I |
-| G-29 | medium | `in` against a principal with many parents, and `like`, are undercharged by the step budget: 20,000 scope policies against 15,000 parents took 39 s with no budget error (orchestrator's run). | E |
-| G-30 | low | Three inherited property names (`target`, `indexAt`, `sum`) turn denies into allows if something else in the process has polluted `Object.prototype`. | E |
-| G-31 | low | The Postgres byte limits count encoded text, so the two stores refuse different events. | I |
-| G-32 | low | Gap records are outside every limit and `prune` does not remove them; a gap can be dated before the lost event; with no pins a malformed history event opens no gap. | I |
-| G-33 | low | With `monotonicTime: false` and pins, `previous` and `since` give ALLOW where the reference gives DENY. The default refuses out-of-order events, so this needs the non-default option. | E |
-| G-34 | low | `MemoryStore.events(key)` returns the stored objects; changing one makes the indexed and rescanning evaluators disagree. | I |
+| G-27 | medium | Postgres: when a refused history event's gap cannot be written (key lock timeout, pool full), no gap exists and the next request on that key is allowed. | I. Fixed by #24; the orchestrator reran the reviewer's reproducer where one exists; the reviewer has not re-tested. |
+| G-28 | medium | The in-memory byte limits count 2 to 15 times less than the heap holds, so default options can exhaust the heap; the abort loses all in-memory history. | I. Fixed by #24; the orchestrator reran the reviewer's reproducer where one exists; the reviewer has not re-tested. |
+| G-29 | medium | `in` against a principal with many parents, and `like`, are undercharged by the step budget: 20,000 scope policies against 15,000 parents took 39 s with no budget error (orchestrator's run). | E. Fixed by #25; the orchestrator reran the reviewer's reproducer where one exists; the reviewer has not re-tested. |
+| G-30 | low | Three inherited property names (`target`, `indexAt`, `sum`) turn denies into allows if something else in the process has polluted `Object.prototype`. | E. Fixed by #25; the orchestrator reran the reviewer's reproducer where one exists; the reviewer has not re-tested. |
+| G-31 | low | The Postgres byte limits count encoded text, so the two stores refuse different events. | I. Fixed by #24; the orchestrator reran the reviewer's reproducer where one exists; the reviewer has not re-tested. |
+| G-32 | low | Gap records are outside every limit and `prune` does not remove them; a gap can be dated before the lost event; with no pins a malformed history event opens no gap. | I. Fixed by #24; the orchestrator reran the reviewer's reproducer where one exists; the reviewer has not re-tested. |
+| G-33 | low | With `monotonicTime: false` and pins, `previous` and `since` give ALLOW where the reference gives DENY. The default refuses out-of-order events, so this needs the non-default option. | E. Not changed: recorded by #25 as a difference by design, with 180 cases from the reference (40 differ). A decision for Seth. |
+| G-34 | low | `MemoryStore.events(key)` returns the stored objects; changing one makes the indexed and rescanning evaluators disagree. | I. Fixed by #24; the orchestrator reran the reviewer's reproducer where one exists; the reviewer has not re-tested. |
 | G-35 | low | zizmor and actionlint can be silenced from a pull request by adding their configuration files or inline ignore comments; nothing checks that a pinned action commit belongs to its repository. | J. Fixed by #17, not yet re-tested by the reviewer. |
 | G-36 | low | Node and npm in the release jobs are pinned by version, not by content. | J. Fixed by #17; the check printed the pinned digests on GitHub's runners for Node 24.24.0 and 22.0.0. |
 | G-37 | low | The release checklist has Seth `npm login` on the machine where agent sessions run. | J. Fixed by #17 (documentation). |
 | G-38 | informational | The publish job does not repeat the tip-of-`main` and version checks and can be re-run for 30 days. | J. Fixed by #17, not exercised: no release has run. |
-| G-39 | informational | The default step budget of 500,000 denies ordinary role-based sets: 5,000 `principal in` policies with a principal in 100 groups is denied (orchestrator's run). | E |
+| G-39 | informational | The default step budget of 500,000 denies ordinary role-based sets: 5,000 `principal in` policies with a principal in 100 groups is denied (orchestrator's run). | E. Fixed by #25; the orchestrator reran the reviewer's reproducer where one exists; the reviewer has not re-tested. |
 
 Costs of decisions already made, as the reviewer measured them (not findings):
 
@@ -405,6 +406,14 @@ them and adding a check for Seth to make in the browser before tagging.
   credentials, the pinned `setup-node`, the toolchain content check,
   `npm ci --ignore-scripts`, `npm run bench:ci`) and `bench` added to the
   jobs `CI passed` waits for. No secret, artifact or new action.
+- #25: `ci.yml`, one step: the recorded differential runs with
+  `node --import ./test/assert-incremental.ts` in place of the
+  `DOGWOOD_ASSERT_INCREMENTAL` environment variable.
+
+`CLAUDE.md` was changed by #20, #22 and #25 (layout lines and stricter
+rules, written by the agents) and by the orchestrator in #12 and #26. The
+orchestrator read every such line after the merges: none loosens a rule or
+grants anything.
 
 CodeQL failed #20 (14 warnings) and #22 (6 warnings), all in test and
 benchmark code: files under a predictable path in the temp directory, a check
@@ -414,6 +423,10 @@ and verified before merge; no alert was dismissed.
 CodeQL also flagged one line each in #11 (`scripts/build.mjs`, a check
 followed by a write) and #13 (a table-cell escaper in the audit renderer).
 Both were rewritten before merge; no alert was dismissed.
+#25 raised one more (a pattern in a test that anchored only its first
+alternative); the orchestrator split it into two assertions before merge.
+#24 failed one unit test on Node 24 only (an assertion on the heap limit
+Node reports); its author rewrote the test to assert on measured heap use.
 
 ## Decisions made by Seth
 
@@ -459,6 +472,21 @@ Both were rewritten before merge; no alert was dismissed.
    that account cannot create release tags, approve the release environment
    or change a ruleset. The orchestrator has not done and will not do any of
    those with the credential it holds.
+6. `monotonicTime: false` with pins (G-33). Under that non-default option,
+   `previous` and `since` over a key whose own timestamps go backwards allow
+   where the reference CLI denies (40 of 180 recorded cases). The reference's
+   proof assumes timestamps never go backwards and its live authorizer
+   refuses such input, so neither answer is defined behaviour. Proposed, and
+   the orchestrator's recommendation: deny a decision on such a key, with a
+   reason, when it evaluates `previous` or `since`. Not implemented.
+7. The comment inside `.github/CODEOWNERS` still says a pull request from the
+   owner's account cannot merge. Correcting it touches the release path, so
+   it waits for Seth's go-ahead for that pull request.
+8. The root disk of the build machine is full. This session holds about
+   5.4 GB of scratch data under `/tmp`; about 3.4 GB of it (the
+   orchestrator's old verification clones and the CI agent's finished
+   scratch) is safe to delete and waits for Seth's word. New scratch data
+   goes to an ignored folder on the NVMe disk.
 
 ## Cannot be done by the orchestrator
 
@@ -508,9 +536,11 @@ ordered checklist (steps A1 to A4, then one section per release).
 - The benchmark suite's full matrix has not been rerun by the orchestrator,
   and no figure was taken on an idle machine, on a durable or remote
   Postgres, or at an offered load below saturation.
-- The engine and store fixes for the second-pass findings (G-27 to G-34,
-  G-39, and the rest of G-29) are not merged, and the reviewer has re-tested
-  none of the second-pass fixes.
+- The reviewer has re-tested none of the second-pass fixes yet (third pass
+  in progress). Its review document is not in the repository yet.
+- Figures marked as the author's in #24 and #25 (heap peaks on three Node
+  versions, budget-deny times, the worst decision under defaults) were not
+  rerun by the orchestrator.
 - Postgres store: no real failover or network partition, no connection
   pooler, no PostgreSQL version other than 16. The window cache does not
   detect event rows edited behind the store's back.
