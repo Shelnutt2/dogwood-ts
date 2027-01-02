@@ -61,3 +61,12 @@ export const ROW_STEPS = 4;
 
 /** Characters of text compared, copied or hashed for one step. */
 export const TEXT_PER_STEP = 256;
+
+/**
+ * Characters of text quoted for one step, where the text is longer than
+ * `TEXT_PER_STEP`: an entity's uid is its type and its id as a JSON string,
+ * and a string's key is the string as one. Quoting looks at every character
+ * (2 to 3 ns each on Node 22), where a comparison or a copy passes over one
+ * in a small fraction of that.
+ */
+export const QUOTE_PER_STEP = 64;

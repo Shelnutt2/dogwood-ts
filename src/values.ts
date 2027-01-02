@@ -1,4 +1,5 @@
-import { TEXT_PER_STEP, type Budget } from './budget.ts';
+import { QUOTE_PER_STEP, TEXT_PER_STEP, type Budget } from './budget.ts';
+import { TextSet } from './text-map.ts';
 import { DogwoodError } from './lexer.ts';
 
 export type Value =
@@ -117,7 +118,7 @@ export function ipInRange(a: Value, b: Value): boolean {
 }
 
 /** Comparing two strings of the same length reads them; short ones are part of the step that compares them. */
-function sameText(a: string, b: string, budget: Budget | undefined): boolean {
+export function sameText(a: string, b: string, budget: Budget | undefined): boolean {
   if (a.length !== b.length) return false;
   if (budget && a.length > TEXT_PER_STEP) budget.charge(Math.floor(a.length / TEXT_PER_STEP));
   return a === b;
@@ -131,12 +132,14 @@ function sameText(a: string, b: string, budget: Budget | undefined): boolean {
 export function equals(a: Value, b: Value, budget?: Budget): boolean {
   if (typeof a !== 'object' || typeof b !== 'object') return typeof a === 'string' && typeof b === 'string' ? sameText(a, b, budget) : a === b;
   switch (a.k) {
-    case 'entity': return b.k === 'entity' && a.type === b.type && sameText(a.id, b.id, budget);
+    case 'entity': return b.k === 'entity' && sameText(a.type, b.type, budget) && sameText(a.id, b.id, budget);
     case 'set': return b.k === 'set' && sameMembers(a.items, b.items, budget);
     case 'record': {
       if (b.k !== 'record' || a.fields.size !== b.fields.size) return false;
       budget?.charge(a.fields.size);
       for (const [k, v] of a.fields) {
+        // Finding a field by its name reads the name.
+        if (budget && k.length > TEXT_PER_STEP) budget.charge(Math.floor(k.length / TEXT_PER_STEP));
         const w = b.fields.get(k);
         if (w === undefined || !equals(v, w, budget)) return false;
       }
@@ -156,9 +159,11 @@ function sameMembers(xs: readonly Value[], ys: readonly Value[], budget: Budget 
   if (xs.length <= SMALL_SET && ys.length <= SMALL_SET) {
     return xs.every((x) => ys.some((y) => equals(x, y, budget))) && ys.every((y) => xs.some((x) => equals(x, y, budget)));
   }
-  const a = memberKeys(xs, budget), b = memberKeys(ys, budget);
+  const keys: string[] = [], a = new TextSet();
+  for (const x of xs) { const k = memberKey(x, budget); keys.push(k); a.add(k); }
+  const b = memberKeys(ys, budget);
   if (a.size !== b.size) return false;
-  for (const k of a) if (!b.has(k)) return false;
+  for (const k of keys) if (!b.has(k)) return false;
   return true;
 }
 
@@ -181,24 +186,35 @@ function sorted(keys: string[], budget: Budget | undefined): string[] {
 /**
  * A text that two values share exactly when `equals` holds for them. Charges
  * one step per set member and record field, for long strings, and for the
- * sort that puts members and fields in one order.
+ * sort that puts members and fields in one order. A long string is charged
+ * as quoting it costs (`QUOTE_PER_STEP`): the key of a string is the string
+ * as JSON, which looks at every character, and whoever keeps the key in a
+ * table reads it once more to find it there.
  */
 export function valueKey(v: Value, budget?: Budget): string {
   if (typeof v !== 'object') {
-    if (budget && typeof v === 'string' && v.length > TEXT_PER_STEP) budget.charge(Math.floor(v.length / TEXT_PER_STEP));
+    if (budget && typeof v === 'string' && v.length > TEXT_PER_STEP) budget.charge(Math.floor(v.length / QUOTE_PER_STEP));
     return JSON.stringify(v);
   }
   switch (v.k) {
     case 'entity':
-      if (budget && v.id.length > TEXT_PER_STEP) budget.charge(Math.floor(v.id.length / TEXT_PER_STEP));
+      if (budget && v.type.length + v.id.length > TEXT_PER_STEP) budget.charge(Math.floor((v.type.length + v.id.length) / QUOTE_PER_STEP));
       return `e${v.type}::${JSON.stringify(v.id)}`;
     case 'set': {
       budget?.charge(v.items.length);
-      return `[${sorted([...new Set(v.items.map((x) => valueKey(x, budget)))], budget).join(',')}]`;
+      // Members that repeat are dropped once they are in order, where equal keys are neighbours.
+      const keys = sorted(v.items.map((x) => valueKey(x, budget)), budget);
+      let n = 0;
+      for (let i = 0; i < keys.length; i++) if (i === 0 || keys[i] !== keys[i - 1]) keys[n++] = keys[i]!;
+      keys.length = n;
+      return `[${keys.join(',')}]`;
     }
     case 'record': {
       budget?.charge(v.fields.size);
-      return `{${sorted([...v.fields].map(([k, x]) => `${JSON.stringify(k)}:${valueKey(x, budget)}`), budget).join(',')}}`;
+      return `{${sorted([...v.fields].map(([k, x]) => {
+        if (budget && k.length > TEXT_PER_STEP) budget.charge(Math.floor(k.length / QUOTE_PER_STEP));
+        return `${JSON.stringify(k)}:${valueKey(x, budget)}`;
+      }), budget).join(',')}}`;
     }
     case 'ip': return `i${v.bits}:${v.v}/${v.prefix}`;
     default: return `${v.k}${v.v}`;
@@ -212,8 +228,8 @@ export function memberKey(v: Value, budget?: Budget): string {
   return `s${v}`;
 }
 /** The keys of a list's members. The caller charges for the members themselves. */
-export function memberKeys(items: readonly Value[], budget?: Budget): Set<string> {
-  const keys = new Set<string>();
+export function memberKeys(items: readonly Value[], budget?: Budget): TextSet {
+  const keys = new TextSet();
   for (const x of items) keys.add(memberKey(x, budget));
   return keys;
 }
