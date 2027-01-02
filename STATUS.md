@@ -3,13 +3,13 @@
 Maintained by the orchestrator. Every number here was produced by running the
 command next to it; anything not run is listed under "Untested".
 
-Last updated: 2027-01-01, after pull request #11 (build-out in progress).
+Last updated: 2027-01-01, after pull request #14 (build-out in progress).
 
 ## Conformance
 
 Reference pin: `dogwood-policy/dogwood` at `51a1647ba86f7d6235d7ec6a8dc417de015abbb6`
 (the pin has not moved). Every row below was rerun by the orchestrator from a
-clean clone, most recently of `5d05168`, the branch merged as #11, with
+clean clone, most recently of `cd59b83`, the branch merged as #14, with
 `onHistoryGap: 'report'` (see the next section).
 
 `DOGWOOD_REPO=/path/to/dogwood npm run conformance`:
@@ -38,8 +38,9 @@ Checks that need the reference CLI built from source at the pin
 
 | Check | Command | Result |
 |---|---|---|
-| Validator accept or reject, ours against the reference | `node test/validator-parity.ts` | 9,095 policy sets, 0 disagreements; 1 difference in which finding is reported first (`must-reject/1135_array_predicate_arg`) |
-| Fail-closed behaviour on each decision | `node test/reference-differential.ts` | 189 of 194 cases match, 5 differ by design (one wording; two history-gap cases; two timestamps at or beyond 2^53, refused here), 0 unexpected |
+| Validator accept or reject, ours against the reference | `node test/validator-parity.ts` | 12,675 policy sets, 0 disagreements; 1 difference in which finding is reported first (`must-reject/1135_array_predicate_arg`) |
+| Generated policy sets, accept or reject | `node test/validator-gen/run.ts --seed N --cases M` | seed 1 (3,000 cases) and seed 4242 (2,000 cases): 0 disagreements |
+| Fail-closed behaviour on each decision | `node test/reference-differential.ts` | 244 of 249 cases match, 5 differ by design (one wording; two history-gap cases; two timestamps at or beyond 2^53, refused here), 0 unexpected |
 | Provider behaviour beyond the corpus | `node test/provider-differential.ts` | 9 of 10 match, 1 differs by design (see "Decisions for Seth") |
 
 Provider cases run the corpus's Rhai scripts through a test-only interpreter
@@ -59,8 +60,8 @@ reference CLI and are fixed on `main` (#5), each with a recorded case:
 - Schema names were not resolved as Cedar resolves them: eight bugs, two of
   them a wrong ALLOW.
 - The temporal validator lacked rules the reference applies. The rules found
-  by probing are ported; workstream H is auditing every load-time diagnostic
-  of the reference so that nothing rests on probing.
+  by probing were ported in #5; #13 then audited every load-time diagnostic
+  of the reference (see "Found and fixed outside the corpora since #5").
 
 ## Behaviour that differs from the reference by default
 
@@ -80,8 +81,6 @@ to the key is refused. The reference reports the refusal and carries on.
   grows or shrinks.
 - With no pins in the event schema, all history is one key, so one refused
   history event denies everything until it is cleared.
-- The recorded reference differential: 189 of 194 cases match, 5 differ by
-  design, 0 differ unexpectedly.
 - A refused request is denied but is not in history, so a policy that counts
   past attempts does not see it. This is not new in #11 for late requests and
   a full key; #11 adds the size bounds and the queue limit as causes. Whether
@@ -89,21 +88,60 @@ to the key is refused. The reference reports the refusal and carries on.
 
 ## Performance
 
-No benchmark result is committed on `main` yet. The benchmark suite exists on
-a branch; its agent is rebasing it onto `main`, re-measuring there and adding
-Postgres scenarios. Its first baseline was taken on the imported prototype,
-before the history stores, and has not been rerun by the orchestrator, so no
-figure from it is quoted here.
+Since #14 a decision does not rescan its window: temporal conditions are
+compiled to plans over per-key indexes, and the rescanning evaluator stays as
+the oracle. The committed benchmark suite (`bench/`, `docs/performance.md`,
+a CI check) is not merged yet; its agent is rebasing it onto #14.
+
+Measured by the orchestrator on a clean clone of `cd59b83` with
+`node --expose-gc test/incremental/measure.ts --quick`: one run, three
+repeats per row, shared 12-thread machine at load average 5. Milliseconds per
+decision, in memory, one key, four typical rules together (separation of duty,
+rate cap, spend cap, not revoked since granted):
+
+| Live events on the key | Indexed p50 | Indexed p99 | Rescan p50 | Rescan p99 |
+|---|---|---|---|---|
+| 100 | 0.025 | 0.055 | 0.248 | 0.745 |
+| 10,000 | 0.029 | 0.056 | 32.0 | 41.3 |
+| 100,000 | 0.032 | 0.052 | 314 | 315 |
+
+Rule sets, 2,000 events on the key:
+
+| Rules | Load | Indexed p50 | Indexed p99 | Rescan p50 |
+|---|---|---|---|---|
+| 10 | 5.8 ms | 0.012 | 0.025 | 0.014 |
+| 100 | 21 ms | 0.016 | 0.025 | 1.0 |
+| 1,000 | 129 ms | 0.032 | 0.067 | 8.7 |
+| 5,000 | 603 ms | 0.21 | 0.50 | 71 |
+| 10,000, event schema without a pin | 1.27 s | 0.40 | 1.03 | 80 |
+
+Many keys (20,000 keys, 10 events each): indexed p50 0.026 ms, p99 0.045 ms.
+
+Not measured by the orchestrator: 1,000,000 events on a key, and anything
+through Postgres. The author of #14 reports p50 0.033 ms at 1,000,000 events
+(p99 0.084, 0.23 and 3.2 ms in three runs on a loaded machine) and, through
+Postgres with the window cache, p50 0.6 to 0.9 ms on one key and p99 8.8 ms
+for 16 concurrent writers over 2,000 keys in one process.
+
+Incremental against rescan, run by the orchestrator: every corpus, 0
+differences; generated policies and traces, seed 1 and seed 90210, 50,000
+decisions each, 0 differences; the corpora through Postgres, 0 differences.
+CI runs the corpus and seed-1 comparisons on every pull request.
+
+A 10,000-rule set of temporal rules under the default (pinned) event schema
+does not load: `lowering exceeds the node budget of 1000000`. The reference
+refuses the same set (checked with the reference CLI: 5,000 rules validate,
+10,000 fail at rule 5,012, and 10,000 validate without the pin).
 
 The reference states no decision-latency target. Proposed targets, for Seth
-to confirm or change (proposals, not measurements):
+to confirm or change:
 
-| Scenario | Proposed target |
-|---|---|
-| In-memory store, typical rule set (up to 100 rules), 1,000,000 events on the key | p50 ≤ 0.2 ms, p99 ≤ 2 ms |
-| In-memory store, 10,000-rule set | p99 ≤ 10 ms; policy load ≤ 2 s |
-| Postgres store, local database, concurrent writers on many keys | p99 ≤ 25 ms |
-| Step budget exhausted (worst case) | deny returned in ≤ 50 ms |
+| Scenario | Proposed target | So far |
+|---|---|---|
+| In-memory store, typical rule set, 1,000,000 events on the key | p50 ≤ 0.2 ms, p99 ≤ 2 ms | author: met at p50; p99 met in 2 of 3 runs; not rerun |
+| In-memory store, 10,000-rule set | p99 ≤ 10 ms; policy load ≤ 2 s | orchestrator: p99 1.0 ms, load 1.27 s without a pin; 5,000 rules with the default schema, p99 0.5 ms, load 0.6 s; 10,000 with a pin is refused as in the reference |
+| Postgres store, local database, concurrent writers on many keys | p99 ≤ 25 ms | author: 8.8 ms with default cache bounds, one process; not rerun |
+| Step budget exhausted (worst case) | deny returned in ≤ 50 ms | not met: author measured 78 to 214 ms at the default budget of 500,000 steps |
 
 ## Workstreams
 
@@ -113,10 +151,10 @@ to confirm or change (proposals, not measurements):
 | B | Information providers and provider corpora | merged (#3) |
 | C | Cedar type checking, validator parity, fail-closed checks | merged (#5) |
 | D | History store interface, in-memory store, Postgres store | merged (#7) |
-| E | Benchmark suite; incremental evaluation | suite: rebasing and re-measuring; incremental evaluation and the G-01 fix: written, being rebased onto #11, then verified by the orchestrator |
-| F | Differential, property and fuzz testing; depth limits | in progress |
-| G | Independent security review of CI and engine | review done; fixes merged (#9, #11) except G-01; re-test by the reviewer to follow |
-| H | Audit of every load-time diagnostic of the reference | in progress |
+| E | Benchmark suite; incremental evaluation | incremental evaluation, policy index, Postgres window cache and the G-01 fix: merged (#14); benchmark suite and CI performance check: being rebased onto #14 |
+| F | Differential, property and fuzz testing; depth limits | written against the imported prototype; being ported onto `main`, where its campaigns have not run yet |
+| G | Independent security review of CI and engine | review done; fixes merged (#9, #11, #14); the reviewer is re-testing each finding on `main` and reviewing the fixes |
+| H | Audit of every load-time diagnostic of the reference | merged (#13) |
 | I | Fixes for the review's engine, store and package findings | merged (#11) |
 | J | Fixes for the review's CI and release findings | merged (#9) |
 
@@ -136,8 +174,11 @@ with the fixes, after the reviewer has re-tested each one. On `main` today:
   of the reviewer's original reproducers at it: G-03, G-04 and G-07 show the
   fixed behaviour. `node test/security/replay-findings.ts` replays eighteen
   reproducers; all eighteen show the fixed behaviour.
-- Open: G-01 (the step budget). Its fix is written with the incremental
-  evaluator and has not merged.
+- Fixed by #14: G-01 (the step budget). The orchestrator ran the reviewer's
+  original reproducer at full size: the reviewer measured 466 s ending in
+  ALLOW with no budget error; it is now DENY, budget exceeded, in 0.2 s.
+  `replay-findings.ts` now replays nineteen reproducers, all fixed.
+- Open: G-23 (nesting-depth limits), with workstream F.
 - Not re-tested by the reviewer yet: everything above.
 - Unchanged: the name on npm (G-18) is unreserved until Seth reserves it, and
   the agent-session credential (G-05) is the same.
@@ -215,6 +256,14 @@ required.
   CodeQL flagged five warnings in two new release scripts on the first run
   (package names encoded into URLs by single replacement); one strict name
   check replaced them before merge. No alert was dismissed.
+- #14: `ci.yml`, 26 lines added, no new job, permission or action: two steps
+  in `test` (incremental against rescan on the corpora and on a fixed seed)
+  and two in `postgres` (the store tests again with the window cache off; the
+  corpora through Postgres against the rescan).
+
+CodeQL also flagged one line each in #11 (`scripts/build.mjs`, a check
+followed by a write) and #13 (a table-cell escaper in the audit renderer).
+Both were rewritten before merge; no alert was dismissed.
 
 ## Decisions made by Seth
 
@@ -228,7 +277,12 @@ required.
 
 ## Decisions for Seth
 
-1. Confirm or change the proposed latency targets above.
+1. Confirm or change the proposed latency targets above. Two need a ruling:
+   the 10,000-rule target (the reference refuses 10,000 temporal rules under
+   a pinned event schema; the orchestrator proposes "10,000 rules where the
+   reference admits them"), and the budget-exhausted target (not met; either
+   accept about 0.25 s or lower the default step budget, which would deny
+   more legitimate rescans).
 2. Absent provider argument paths. When `context.input.note` is absent, the
    reference interpreter passes a top-level `context.note` if there is one;
    its Lean specification passes "absent". `main` follows the specification,
@@ -261,17 +315,36 @@ ordered checklist (steps A1 to A4, then one section per release).
 - For each release: approve the `npm-publish` environment on GitHub, then
   approve the staged version on npmjs.com.
 
+## Found and fixed outside the corpora since #5
+
+- #13: a `//` comment ended only at a line feed, so a `forbid` after a comment
+  ending in a bare carriage return was dropped: a wrong ALLOW. The
+  orchestrator ran the case by hand: the reference denies by rule 1, `main`
+  before #13 allowed, `main` now denies.
+- #13: events with a `Boolean` field, or an entity type written without its
+  namespace, were denied where the reference decides them. Fixed, with 55
+  replay cases recorded from the reference. In the same change, a field whose
+  declared type is neither a built-in nor an entity type now admits any
+  value, as in the reference; this is looser than before.
+- #13: 157 load-time differences from the reference closed
+  (`docs/validator-audit.md`, 688 rows); 12 remain open, all nesting depth.
+
 ## Untested
 
 - The release workflow has never run: the two builds agreeing on a runner,
   the artifact hand-off, the OIDC exchange, provenance, the environment gate
   and staged publishing are unexercised, as is everything on npmjs.com.
-- No benchmark result is committed.
-- Incremental evaluation, differential and fuzz testing, the validator audit
-  and the security fixes have not landed.
+- No benchmark suite is committed; 1,000,000 events on a key and every
+  Postgres figure are the author's, not rerun by the orchestrator.
+- The differential and fuzz campaigns have not run against `main`.
+- The reviewer has not yet re-tested the fixes; the incremental evaluator,
+  the window cache and history gaps have had no independent review.
 - The reference refuses expression nesting deeper than 32; dogwood-ts does not
   apply that limit yet (workstream F).
 - Postgres store: no real failover or network partition, no connection
-  pooler, no PostgreSQL version other than 16.
+  pooler, no PostgreSQL version other than 16. The window cache does not
+  detect event rows edited behind the store's back.
 - Entity tags and `null` attributes in supplied entities have no case checked
   against the reference.
+- One unit test is skipped in CI's `npm test` step for want of the reference
+  checkout (it names the reason); the conformance step covers the same cases.
