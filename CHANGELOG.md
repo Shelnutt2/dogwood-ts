@@ -36,15 +36,18 @@ Nothing has been published to npm yet.
   itself exactly) and checks where `package-lock.json` takes each package
   from, alongside zizmor, actionlint, CodeQL, OpenSSF Scorecard and dependency
   review.
-- Release hardening after a second independent review: the owner's review of
-  the release workflow is required by GitHub (a narrow `CODEOWNERS`); every
+- Release hardening after a second independent review: the release workflow
+  has a code owner, whose review GitHub requires of pull requests by other
+  authors (not of the owner's own: `docs/repo-settings.md`); every
   action must be the commit recorded for it in the checker; the Node binary
   and npm are compared by content with committed digests in every pinned job;
   the `publish` job checks again, when it stages, that it is the first
   attempt, that the tag is still the tip of `main` and that the registry has
   nothing newer; and no linter configuration or suppression comment is
   accepted anywhere in the repository. `npm run check:agent-credential` says
-  whether agent sessions hold the owner's GitHub credential.
+  whether agent sessions hold the owner's GitHub credential, and
+  `npm run check:release-path` prints the history of the three files that
+  decide what the publishing job runs.
 - A reproducible tarball: `npm run repro:check` builds it in two clean clones
   and compares, and CI does the same in two jobs on every pull request.
 - `scripts/verify-published.mjs`, which checks a published version's bytes

@@ -83,9 +83,10 @@ jobs:
 
       # A notice in the log, as an annotation and in the job summary: which
       # files this pull request touches that CODEOWNERS gives to the owner
-      # (it cannot merge without his review: that is the ruleset on main, not
-      # this step), and whether it touches the checker or this workflow, which
-      # are not owned. It is not a check: whatever it finds, it does not fail.
+      # (the owner reads those himself; GitHub requires his review only of a
+      # pull request by another author), and whether it touches the checker or
+      # this workflow, which are not owned. It is not a check: whatever it
+      # finds, it does not fail.
       - name: Say so if owned files or the checks changed
         run: node scripts/check-workflows.mjs --changed-since 'HEAD^1'
 

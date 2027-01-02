@@ -51,13 +51,15 @@
 // None of this is a control against someone who can merge: the checker that
 // runs on a pull request is the pull request's own copy. What it does is put
 // every security-relevant change into this file or scripts/release-shape.json,
-// where the owner reads it. The control for the release path is GitHub's:
-// `.github/CODEOWNERS` gives release.yml, release-shape.json and itself to the
-// owner (the `codeowners` rule keeps it so), and the ruleset on `main`
-// requires a code owner's approving review. `--changed-since` prints a notice
-// when a pull request touches an owned file, and a reminder when it touches
-// this checker or workflow-lint.yml, which are not owned. Neither line is a
-// gate. docs/repo-settings.md says what the owned set does not cover.
+// where the owner reads it. `.github/CODEOWNERS` gives release.yml,
+// release-shape.json and itself to the owner (the `codeowners` rule keeps it
+// so), and the ruleset on `main` requires a code owner's review. GitHub
+// applies that only to a pull request whose author is not the code owner, and
+// today every pull request is authored by the owner's account: for those it
+// holds nothing back (docs/repo-settings.md, "The release path is owned").
+// `--changed-since` prints a notice when a pull request touches an owned
+// file, and a reminder when it touches this checker or workflow-lint.yml,
+// which are not owned. Neither line is a gate.
 //
 // The checker has no YAML library, so it parses a strict subset of YAML and
 // rejects everything else (anchors, aliases, tags, flow mappings, folded and
@@ -386,9 +388,13 @@ const CODE_SUPPRESSIONS = [
 /**
  * The release path: the files that decide what the one job with `id-token:
  * write` runs. `.github/CODEOWNERS` must give each of them to OWNER and to
- * nobody else, and the ruleset on `main` requires a code owner's review, so a
- * pull request that touches one cannot merge without the owner's approval.
- * That rule is GitHub's; nothing in a pull request can switch it off.
+ * nobody else, and the ruleset on `main` requires a code owner's review. That
+ * binds a pull request by another author (Dependabot, and an agent account
+ * when there is one). It does not bind a pull request authored by the owner's
+ * account: GitHub asks no review of a pull request whose author is the code
+ * owner (measured on pull request #18, 2027-01-01). So for those the notice
+ * below is a request to the owner to read the diff, and nothing holds the
+ * merge back.
  *
  * Why these three are all of it: the `publish` job checks nothing out, uses
  * two actions pinned to commits, and otherwise runs scripts written in
@@ -399,7 +405,7 @@ const CODE_SUPPRESSIONS = [
  */
 export const OWNED_PATHS = ['.github/workflows/release.yml', '.github/CODEOWNERS', 'scripts/release-shape.json'];
 export const OWNER = '@Shelnutt2';
-export const OWNED_NOTICE = "owned files changed: this pull request cannot merge without the owner's approving review";
+export const OWNED_NOTICE = 'release path changed: the owner reads this diff himself before it merges; nothing on GitHub holds it back';
 
 /**
  * Files that are not owned (see .github/CODEOWNERS for why the owned set is
@@ -1679,14 +1685,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       process.exit(0);
     }
     const capital = (/** @type {string} */ text) => `${text[0]?.toUpperCase()}${text.slice(1)}`;
-    const OWNED_WHY = 'CODEOWNERS gives these files to the owner, and the ruleset on main requires a code owner\'s approving review. GitHub enforces that, whatever the checks of this pull request say. This line is a notice; the ruleset is the control.';
+    const OWNED_WHY = 'These files decide what the job that can obtain the npm identity runs. CODEOWNERS gives them to the owner and the ruleset on main requires a code owner\'s review, but GitHub asks none of a pull request whose author is the code owner, and agent sessions open pull requests as the owner\'s account. The procedure: this pull request is merged only on the owner\'s explicit go-ahead for it. This line is a notice and not a control.';
     const GUARD_WHY = 'These files decide what the checks accept and are not owned, so this pull request is checked by its own copy of them. This line is a reminder and not a control: nothing here blocks the merge.';
     const bar = '='.repeat(78);
     /** @type {string[]} */
     const log = [bar];
     /** @type {string[]} */
     const summary = [];
-    for (const [files, notice, why, title] of /** @type {[string[], string, string, string][]} */ ([[owned, OWNED_NOTICE, OWNED_WHY, 'Owned files changed'], [guards, GUARD_NOTICE, GUARD_WHY, 'Checks changed']])) {
+    for (const [files, notice, why, title] of /** @type {[string[], string, string, string][]} */ ([[owned, OWNED_NOTICE, OWNED_WHY, 'Release path changed'], [guards, GUARD_NOTICE, GUARD_WHY, 'Checks changed']])) {
       if (files.length === 0) continue;
       log.push(notice.toUpperCase(), ...files.map((path) => `  ${path}`), why, bar);
       if (process.env['GITHUB_ACTIONS'] === 'true') log.push(`::warning title=${title}::${notice} (${files.join(', ')})`);

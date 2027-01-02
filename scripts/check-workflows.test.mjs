@@ -839,11 +839,14 @@ test('the notice names the owned files and the checks a pull request changed, an
     const loud = cli('--changed-since', 'HEAD^1');
     assert.equal(loud.status, 0, 'a notice, not a check');
     assert.ok(loud.stdout.includes(OWNED_NOTICE.toUpperCase()));
-    assert.ok(loud.stdout.includes(`::warning title=Owned files changed::${OWNED_NOTICE} (.github/workflows/release.yml, scripts/release-shape.json)`));
-    assert.match(loud.stdout, /This line is a notice; the ruleset is the control\./);
+    assert.ok(loud.stdout.includes(`::warning title=Release path changed::${OWNED_NOTICE} (.github/workflows/release.yml, scripts/release-shape.json)`));
+    // The notice may not claim a control that does not exist: GitHub does not hold back a pull request authored by the code owner.
+    assert.match(loud.stdout, /GitHub asks none of a pull request whose author is the code owner/);
+    assert.match(loud.stdout, /This line is a notice and not a control\./);
+    assert.doesNotMatch(`${OWNED_NOTICE} ${loud.stdout}`, /cannot merge|GitHub enforces|the ruleset is the control/i);
     assert.ok(!loud.stdout.includes(GUARD_NOTICE.toUpperCase()));
     const summary = readFileSync(join(root, 'summary.md'), 'utf8');
-    assert.ok(summary.includes("### Owned files changed: this pull request cannot merge without the owner's approving review") && summary.includes('- `scripts/release-shape.json`'));
+    assert.ok(summary.includes('### Release path changed: the owner reads this diff himself before it merges; nothing on GitHub holds it back') && summary.includes('- `scripts/release-shape.json`'));
 
     // The checks themselves: not owned, so a reminder and nothing more.
     write('scripts/check-workflows.mjs', 'two\n');
@@ -886,10 +889,11 @@ test('the notice names the owned files and the checks a pull request changed, an
   }
 });
 
-test('new-02: a pull request that edits release.yml and regenerates the shape is a consistent edit; the owner\'s review stops it, not the checker', () => {
-  // The shape rule compares release.yml with a file the same pull request can rewrite, so it passes. What stops the
-  // merge is GitHub: both files are owned (OWNED_PATHS, .github/CODEOWNERS) and the ruleset on main requires the
-  // owner's review. The notice says so in the pull request's own checks; it is not the control.
+test('new-02: a pull request that edits release.yml and regenerates the shape is a consistent edit; the checker does not stop it', () => {
+  // The shape rule compares release.yml with a file the same pull request can rewrite, so it passes. Both files are
+  // owned (OWNED_PATHS, .github/CODEOWNERS), and the ruleset on main then requires the owner's review of a pull
+  // request by another author. One authored by the owner's account GitHub does not hold back (pull request #18):
+  // the notice asks the owner to read it, and nothing here or on GitHub is a control for that case.
   const edited = `${RELEASE}      - run: echo "a step added to the job that holds id-token"\n`;
   assert.deepEqual(rules('release.yml', edited), ['release-shape']);
   assert.deepEqual(checkWorkflow('release.yml', edited, { releaseShape: shapeOf(parseYaml(edited)) }), []);

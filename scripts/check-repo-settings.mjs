@@ -90,7 +90,7 @@ export function expectedSettings(owner) {
     },
     {
       path: 'ruleset:main: pull requests only, no force-push',
-      what: 'main: pull requests only (squash), a code owner must approve changes to the release path, no force-push, no deletion, linear history, seven required checks, no bypass',
+      what: 'main: pull requests only (squash), code-owner review required (it binds only a pull request whose author is not the code owner), no force-push, no deletion, linear history, seven required checks, no bypass',
       pick: pickRuleset,
       expected: {
         target: 'branch', enforcement: 'active', include: ['~DEFAULT_BRANCH'], exclude: [], bypass_actors: [],
@@ -98,8 +98,9 @@ export function expectedSettings(owner) {
           deletion: null,
           non_fast_forward: null,
           pull_request: {
-            // No approval is required in general (the owner's decision), and a code owner's approving review is
-            // required for the files .github/CODEOWNERS lists: the release path (docs/repo-settings.md).
+            // No approval is required in general (the owner's decision). A code owner's approving review is required
+            // for the files .github/CODEOWNERS lists, the release path, and GitHub applies that only to a pull
+            // request whose author is not the code owner (docs/repo-settings.md, "The release path is owned").
             required_approving_review_count: 0, dismiss_stale_reviews_on_push: true, require_code_owner_review: true,
             require_last_push_approval: false, required_review_thread_resolution: false, allowed_merge_methods: ['squash'],
           },
