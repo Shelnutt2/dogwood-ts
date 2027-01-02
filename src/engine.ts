@@ -960,7 +960,7 @@ export class Engine {
   }
 
   /**
-   * Clear every open gap in one call: the operator's statement, about all of
+   * Clear every open gap in one call: the operator's word, about all of
    * them at once, that the missing facts do not matter or have been dealt
    * with. With a `filter`, only the gaps it names (`{ cause }`: those whose
    * latest cause begins with that text). The store-wide gap and the gaps

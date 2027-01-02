@@ -423,13 +423,16 @@ export class PostgresEngine {
   }
 
   /**
-   * Clear every open gap in the store with one statement: the operator's
-   * statement, about all of them at once, that the missing facts do not
-   * matter or have been dealt with. With a `filter`, only the gaps it names
+   * Clear every open gap in the store in one call: the operator's word,
+   * about all of them at once, that the missing facts do not matter or have
+   * been dealt with. With a `filter`, only the gaps it names
    * (`{ cause }`: those whose latest cause begins with that text). The
    * store-wide gap is included, and so is what this engine still has
    * pending. Resolves with how many were cleared; rejects if the database
-   * cannot be reached. Everything `acknowledgeGap` warns of applies to every
+   * cannot be reached, or if a key that was busy could not be locked in time
+   * (the rest are then cleared: call it again). Very many gaps take seconds
+   * (docs/stores.md): give the pool a `statement_timeout` that allows it.
+   * Everything `acknowledgeGap` warns of applies to every
    * gap this clears. Another engine's pending gaps are its own: it writes
    * them when it can, and they open again.
    */

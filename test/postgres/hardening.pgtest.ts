@@ -705,7 +705,7 @@ test('G-42: acknowledgeGaps with the background retry in flight: what the retry 
     const { pool, state } = switchable();
     const { engine, prefix, hooks } = await fresh(options, { pool });
     const other = attach(options, prefix);
-    // With a row for the key already there, the acknowledgement waits for the retry's row lock; without one it cannot see the retry's row.
+    // With a row for the key already there, the acknowledgement passes it over and then waits for its lock; without one it cannot see the retry's row.
     if (had) assert.equal((await engine.process(malformed('a'))).gap!.count, 1);
     state.down = true;
     assert.equal((await engine.process(approved(0, 'a'))).gapError!.pending, true);
@@ -757,6 +757,31 @@ test('G-42: a loss kept store-wide that is then filed under its own key takes no
   }
 });
 
+test('G-42: acknowledgeGaps clears every idle key without waiting for a busy one, then the busy one when its transaction ends', async () => {
+  const { engine, prefix, hooks } = await fresh(options);
+  const other = attach(options, prefix, {}, { lockTimeoutMs: 50, gapLockTimeoutMs: 200 });
+  for (const who of ['a', 'b', 'c']) await engine.process(malformed(who));
+  let release!: () => void, reached!: () => void;
+  let gate = new Promise<void>((r) => { release = r; }), there = new Promise<void>((r) => { reached = r; });
+  hooks.at = async (p) => { if (p === 'stamped') { reached(); await gate; } };
+  let busy = engine.process(pay(0, 'b', 1));
+  await there;
+  // Not had in time: says so, with the idle keys cleared and the busy one not.
+  await assert.rejects(other.acknowledgeGaps(), /lock timeout/);
+  assert.deepEqual((await other.gaps()).map((g) => g.key), [keyOf('b')]);
+  release();
+  assert.equal((await busy).decision!.code, 'history-gap', 'it had read the gap');
+  gate = new Promise<void>((r) => { release = r; }); there = new Promise<void>((r) => { reached = r; });
+  busy = engine.process(pay(0, 'b', 1));
+  await there;
+  const ack = engine.acknowledgeGaps({ cause: 'field ' });
+  setTimeout(release, 100);
+  assert.equal(await ack, 1);
+  assert.equal((await busy).decision!.code, 'history-gap');
+  hooks.at = undefined as never;
+  assert.deepEqual((await engine.process(pay(0, 'b', 1))).decision, ALLOW);
+});
+
 test('G-42: acknowledgeGaps, decisions, losses and prune at once: no deadlock, and every loss after the last acknowledgement denies', async () => {
   const { engine, prefix } = await fresh(options, { maxPendingGaps: 1 });
   const other = attach(options, prefix, {}, { maxPendingGaps: 1 });
@@ -764,12 +789,12 @@ test('G-42: acknowledgeGaps, decisions, losses and prune at once: no deadlock, a
   const r = rng(42);
   const errors: string[] = [];
   const note = (o: Outcome) => { for (const t of [o.reason, o.gapError?.error]) if (t !== undefined && !/^field requestId has the wrong type$/.test(t)) errors.push(t); };
-  await Promise.all(Array.from({ length: 12 }, async (_, w) => {
-    for (let i = 0; i < 40; i++) {
+  await Promise.all(Array.from({ length: 16 }, async (_, w) => {
+    for (let i = 0; i < 100; i++) {
       const e = r.pick([engine, other]), k = r.pick(who);
       try {
-        if (w === 0) await e.acknowledgeGaps();
-        else if (w === 1) await e.prune({ dropEmptyKeys: true });
+        if (w < 2) await e.acknowledgeGaps();
+        else if (w === 2) await e.prune({ dropEmptyKeys: true });
         else note(await e.process(r.int(3) === 0 ? malformed(k) : pay(0, k, 1)));
       } catch (err) { errors.push(String(err)); }
     }

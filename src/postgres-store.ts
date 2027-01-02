@@ -1174,9 +1174,16 @@ export class PostgresStore implements AsyncHistoryStore {
 
   /**
    * Clear every gap `filter` names (all of them, the store-wide one
-   * included, without a filter), in one statement. Resolves with how many
-   * were cleared. What this process had pending when this was called is
-   * cleared with them, and counted (a key with both counts twice).
+   * included, without a filter). Resolves with how many were cleared. What
+   * this process had pending when this was called is cleared with them, and
+   * counted (a key with both counts twice).
+   *
+   * One statement clears every key that no transaction is writing to at that
+   * moment. It waits for nobody: it holds many rows at once, and waiting for
+   * one while holding others could deadlock with a decision. The keys it
+   * passed over (at most one or two a transaction in progress) are then
+   * cleared one at a time, each under its own lock. If one of those cannot be
+   * had in time this rejects, with the others cleared; call it again.
    *
    * Nothing refused after the call is cleared from the pending list: a loss
    * that arrives while this runs stays pending, and denies. Nor is a pending
@@ -1184,40 +1191,45 @@ export class PostgresStore implements AsyncHistoryStore {
    * background retry may have begun) is writing at this moment: it commits
    * after this, and its key has a gap again. Look at `gaps()` and
    * `pendingGaps()` afterwards.
-   *
-   * No key's lock is taken: the statement locks the rows it clears, each key's
-   * before the store-wide one, which is the order every other writer takes
-   * them in. A decision in flight on a key either read the gap before this
-   * committed (and is denied) or reads the row after; a history event refused
-   * while this runs opens its gap again afterwards.
    */
   async acknowledgeGaps(filter?: GapFilter): Promise<number> {
     const prefix = causeFilter(filter);
     // What is acknowledged of the pending list is what is on it now, before the database is asked.
     const acknowledged = [...this.pending].filter(([, entry]) => entry.cause.startsWith(prefix ?? '')).map(([key, entry]): Wrote => ({ key, entry, upTo: entry.total }));
     const { keys } = this.t;
+    const named = 'gap_at IS NOT NULL AND ($1::text IS NULL OR left(gap_cause, char_length($1::text)) = $1::text)';
+    const none = 'gap_at = NULL, gap_count = 0, gap_cause = NULL';
     this.acknowledging++;
     try {
-      const cleared = await this.transaction(async (client) => {
+      const busy: string[] = [];
+      let cleared = await this.transaction(async (client) => {
+        busy.length = 0;
         this.checkBinding(one(await client.query(`SELECT ${this.bound}`, []), 'binding'));
         const r = await client.query(
-          `WITH old AS (SELECT key_id FROM ${keys}
-                         WHERE gap_at IS NOT NULL AND ($1::text IS NULL OR left(gap_cause, char_length($1::text)) = $1::text)
-                         ORDER BY (key = '${STORE_WIDE}'), key_id FOR UPDATE),
-                cleared AS (UPDATE ${keys} k SET gap_at = NULL, gap_count = 0, gap_cause = NULL FROM old WHERE k.key_id = old.key_id RETURNING 1)
-           SELECT count(*)::text AS n FROM cleared`,
+          `WITH free AS MATERIALIZED (SELECT key_id FROM ${keys} WHERE ${named} FOR NO KEY UPDATE SKIP LOCKED),
+                cleared AS (UPDATE ${keys} k SET ${none} FROM free WHERE k.key_id = free.key_id RETURNING 1)
+           SELECT (SELECT count(*) FROM cleared)::text AS n, b.key FROM (SELECT 1) AS one
+             LEFT JOIN (SELECT key FROM ${keys} k WHERE ${named} AND NOT EXISTS (SELECT 1 FROM free WHERE free.key_id = k.key_id)) b ON true`,
           [prefix ?? null],
         );
-        return int(one(r, 'acknowledge gaps')['n'], 'gaps cleared');
+        if (r.rows.length === 0) throw new DogwoodError('acknowledge gaps: the database returned nothing');
+        for (const row of r.rows) if (row['key'] !== null && row['key'] !== undefined) busy.push(text(row['key'], 'key'));
+        return int(r.rows[0]!['n'], 'gaps cleared');
       });
-      let pending = 0;
       for (const { key, entry, upTo } of acknowledged) {
         // Written by another transaction since: it is in the database, and was cleared there or stands.
         if (this.pending.get(key) !== entry || upTo <= entry.written) continue;
         this.dealtWith(key, entry, upTo);
-        pending++;
+        cleared++;
       }
-      return cleared + pending;
+      for (const key of busy) {
+        cleared += await this.transaction(async (client) => {
+          await this.lock(client, this.lockId(key), this.gapLockTimeout);
+          this.checkBinding(one(await client.query(`SELECT ${this.bound}`, []), 'binding'));
+          return affected(await client.query(`UPDATE ${keys} SET ${none} WHERE key_hash = $2::bigint AND key = $3::text AND ${named}`, [prefix ?? null, this.keyHash(key), key]), 'acknowledge gaps');
+        });
+      }
+      return cleared;
     } finally {
       this.acknowledging--;
       // Whatever is still pending is the retry's again.
