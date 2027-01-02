@@ -22,6 +22,8 @@ import { P, POLICY_SHAPES, cedar, nest, temporal } from './depth-shapes.ts';
 const DEEP = 100_000;
 /** Generous: the point is "not a hang", and CI machines are slow. Each of these takes a few milliseconds. */
 const PROMPT_MS = 5_000;
+/** Processor time of this process so far: what a bound is set on, since a busy machine stretches the time on the clock. */
+const cpuMs = (): number => { const u = process.cpuUsage(); return (u.user + u.system) / 1000; };
 
 const schema = `
 namespace Ops {
@@ -32,13 +34,13 @@ namespace Ops {
 }`;
 /** Run `f`; it must throw a DogwoodError matching `pattern`, within the time bound. */
 function refused(f: () => unknown, pattern: RegExp, what: string): void {
-  const start = performance.now();
+  const start = cpuMs();
   assert.throws(f, (e: unknown) => {
     assert.ok(e instanceof DogwoodError, `${what}: expected a DogwoodError, got ${(e as Error)?.constructor?.name}: ${(e as Error)?.message}`);
     assert.match(e.message, pattern, what);
     return true;
   }, what);
-  const ms = performance.now() - start;
+  const ms = cpuMs() - start;
   assert.ok(ms < PROMPT_MS, `${what}: took ${ms.toFixed(0)} ms`);
 }
 const load = (policies: string, extra: Partial<Options> = {}) => new Engine({ policies, schema, ...extra });
@@ -91,11 +93,11 @@ test('nested macro calls parse and expand in linear time', () => {
   // A call argument is tried as a condition, then as a term: without memoization each level doubled the work
   // (20 levels took 9 seconds to parse, and as long again to expand).
   const def = 'def temporal f(?p) { formerly within 1h ?p };';
-  const start = performance.now();
+  const start = cpuMs();
   const src = `${def}\n${temporal(nest('f(', P, ')', 28))}`;
   parse(src);
   load(src);
-  const ms = performance.now() - start;
+  const ms = cpuMs() - start;
   assert.ok(ms < PROMPT_MS, `28 nested calls took ${ms.toFixed(0)} ms`);
   const eventSchema = 'decision event <A>::request { ...inputs(A) }';
   const e = new Engine({ policies: `${def}\n${temporal(nest('f(', P, ')', 3))}`, schema, eventSchema });
@@ -150,7 +152,7 @@ test('a common type that is recursive is refused; one that fans out is shared, n
   // forty (copying each use took 2^n steps: 18 lines took five seconds, 40 ran out of memory).
   let fanout = 'type T0 = Long;\n';
   for (let i = 1; i <= 40; i++) fanout += `type T${i} = { a: T${i - 1}, b: T${i - 1} };\n`;
-  const start = performance.now();
+  const start = cpuMs();
   parseSchema(fanout + uses('T40'));
   // What an event schema spreads is bounded, as in the reference (`derive::MAX_RECORD_NODES`).
   refused(() => engineOver(fanout + uses('T40')), /expands to more than 10000 fields/, 'exponential fan-out in a context');
@@ -170,7 +172,7 @@ test('a common type that is recursive is refused; one that fans out is shared, n
   let twin = 'type A0 = { a: Long, b: Long };\ntype B0 = { a: Long, b: Long };\n';
   for (let i = 1; i <= 40; i++) twin += `type A${i} = { a: A${i - 1}, b: A${i - 1} };\ntype B${i} = { a: B${i - 1}, b: B${i - 1} };\n`;
   engineOver(`${twin}entity E { v: A40, w: B40 }; action "a" appliesTo { principal: [E], resource: [E] };`, { policies: 'permit (principal, action, resource) when { principal.v == principal.w };' });
-  assert.ok(performance.now() - start < PROMPT_MS, `${(performance.now() - start).toFixed(0)} ms`);
+  assert.ok(cpuMs() - start < PROMPT_MS, `${(cpuMs() - start).toFixed(0)} ms`);
 });
 
 test('a type deep only through common types is bounded, and a chain of aliases is followed to any length', () => {
@@ -182,10 +184,10 @@ test('a type deep only through common types is bounded, and a chain of aliases i
   refused(() => engineOver(sets(DEEP) + uses(`T${DEEP}`)), /type nesting is too deep/, `${DEEP} sets through common types`);
   // An alias adds no level: 100,000 of them resolve to the type at the end, and are never mistaken for an entity type.
   const aliases = (n: number) => { let text = 'type T0 = Long;\n'; for (let i = 1; i <= n; i++) text += `type T${i} = T${i - 1};\n`; return text; };
-  const start = performance.now();
+  const start = cpuMs();
   const s = parseSchema(aliases(DEEP) + uses(`T${DEEP}`));
   assert.deepEqual(s.types.get(`T${DEEP}`), { k: 'prim', name: 'Long' });
-  assert.ok(performance.now() - start < PROMPT_MS, `${(performance.now() - start).toFixed(0)} ms`);
+  assert.ok(cpuMs() - start < PROMPT_MS, `${(cpuMs() - start).toFixed(0)} ms`);
   // What an event schema spreads may alias through 64 common types, as in the reference (`derive::MAX_RECORD_DEPTH`).
   const inContext = (n: number) => `${aliases(n)}entity E; action "a" appliesTo { principal: [E], resource: [E], context: { input: { v: T${n} } } };`;
   engineOver(inContext(62));
@@ -207,9 +209,9 @@ test('schema names that are properties of Object.prototype are just names', () =
 
 test('hostile schema text is read in linear time', () => {
   for (const hostile of ['"'.repeat(DEEP), '"\\'.repeat(DEEP), '?'.repeat(DEEP), '? '.repeat(DEEP), '//'.repeat(DEEP), `entity E { a${'?'.repeat(DEEP)}: Long };`]) {
-    const start = performance.now();
+    const start = cpuMs();
     try { parseSchema(hostile); } catch (e) { assert.ok(e instanceof DogwoodError, `${(e as Error).constructor.name}: ${(e as Error).message}`); }
-    const ms = performance.now() - start;
+    const ms = cpuMs() - start;
     assert.ok(ms < PROMPT_MS, `${JSON.stringify(hostile.slice(0, 12))}...: ${ms.toFixed(0)} ms`);
   }
 });
@@ -224,19 +226,19 @@ test('a chain of 20,000 action groups, and an action in 50,000 groups, are follo
     'permit (principal, action in [Action::"a0"], resource) when { context.input.n == 1 };',
     `permit (principal, action in [Action::"a0"], resource) when temporal { !(previous within 1h Action::"a${N}"::request{ input.n: 2 }) };`,
   ]) {
-    const start = performance.now();
+    const start = cpuMs();
     const out = new Engine({ schema: chain, policies }).process(line(`a${N}`));
     assert.deepEqual([out.decision?.allowed, out.decision?.errors], [true, []], policies);
-    assert.ok(performance.now() - start < PROMPT_MS * 2, `${(performance.now() - start).toFixed(0)} ms`);
+    assert.ok(cpuMs() - start < PROMPT_MS * 2, `${(cpuMs() - start).toFixed(0)} ms`);
   }
   const M = 50_000;
   let wide = 'entity E;\n';
   for (let i = 0; i < M; i++) wide += `action "g${i}";\n`;
   wide += `action "c" in [${Array.from({ length: M }, (_, i) => `"g${i}"`).join(', ')}] ${tail};`;
-  const start = performance.now();
+  const start = cpuMs();
   const e = new Engine({ schema: wide, policies: `permit (principal, action in [Action::"g${M - 1}"], resource);` });
   assert.equal(e.process(line('c')).decision?.allowed, true);
-  assert.ok(performance.now() - start < PROMPT_MS * 2, `${(performance.now() - start).toFixed(0)} ms`);
+  assert.ok(cpuMs() - start < PROMPT_MS * 2, `${(cpuMs() - start).toFixed(0)} ms`);
 });
 
 test(`an event schema nested ${DEEP} deep raises a DogwoodError`, () => {
@@ -268,9 +270,9 @@ test(`provider declarations nested ${DEEP} deep raise a DogwoodError where they 
     ['nested objects under a key nothing reads', decl(`,"x":${nest('{"a":', '1', '}', DEEP)}`)],
     ['nested arrays under an unknown top-level key', `{"zz":${nest('[', '1', ']', DEEP)}}`],
   ] as const) {
-    const start = performance.now();
+    const start = cpuMs();
     try { engine(text); } catch (e) { assert.ok(e instanceof DogwoodError, `${what}: ${(e as Error)?.constructor?.name}: ${(e as Error)?.message}`); }
-    assert.ok(performance.now() - start < PROMPT_MS, `${what}: took ${(performance.now() - start).toFixed(0)} ms`);
+    assert.ok(cpuMs() - start < PROMPT_MS, `${what}: took ${(cpuMs() - start).toFixed(0)} ms`);
   }
   // The same declarations handed in as an object, built without recursion.
   let deepType: unknown = { paramType: 'string' };
@@ -298,9 +300,9 @@ test('many pins on one event are handled in linear time', () => {
   es += 'z: String }';
   // A temporal rule: the pins are counted into its leaf.
   const policies = 'permit (principal, action, resource) when temporal { formerly within 1h Ops::Action::"Pay"::request{ input.invoice: context.input.invoice } };';
-  const start = process.cpuUsage();
+  const start = cpuMs();
   load(policies, { eventSchema: es });
-  const used = process.cpuUsage(start), ms = (used.user + used.system) / 1000;
+  const ms = cpuMs() - start;
   assert.ok(ms < PROMPT_MS, `${PINS} pins took ${ms.toFixed(0)} ms`);
 });
 
@@ -329,9 +331,9 @@ test('an event built in code with a deeply nested value is refused, not recursed
   for (const [what, make] of [['logged', (ev: Event) => ev.logged.set('extra', deep(DEEP))], ['logged record', (ev: Event) => ev.logged.set('extra', record(DEEP))], ['context', (ev: Event) => ev.context.set('input', record(DEEP))]] as const) {
     const ev: Event = { ...base, logged: new Map(base.logged), context: new Map(base.context) };
     make(ev);
-    const start = performance.now();
+    const start = cpuMs();
     const out = e.process(ev);
-    assert.ok(performance.now() - start < PROMPT_MS, what);
+    assert.ok(cpuMs() - start < PROMPT_MS, what);
     assert.equal(out.recorded, false, what);
     assert.equal(out.decision?.allowed, false, what);
     assert.match(out.reason ?? out.decision?.errors[0] ?? '', /nested deeper than the limit of 128/, what);
@@ -388,17 +390,17 @@ test('like is linear in pattern and input', () => {
     ['*' + 'ab'.repeat(500) + 'c*', 'ab'.repeat(n / 2), false],
   ];
   for (const [pattern, input, want] of cases) {
-    const start = performance.now();
+    const start = cpuMs();
     assert.equal(likeMatcher(pattern, [])(input), want, pattern.slice(0, 20));
-    const ms = performance.now() - start;
+    const ms = cpuMs() - start;
     assert.ok(ms < 1000, `${pattern.slice(0, 20)}...: ${ms.toFixed(0)} ms`);
   }
   // Through the parser and evaluator too.
   const e = load(cedar(`principal.name like "${'*a'.repeat(500)}*b"`), { eventSchema: 'decision event <A>::request { ...inputs(A) }', onPolicyError: 'skip' });
   const ev = parseTraceLine(`@1 scope(principal: Ops::Agent::"a", resource: Ops::Gateway::"g") entities(Ops::Agent::"a": { level: 1, name: "${'a'.repeat(50_000)}", tags: [] }) request_context(input: { invoice: "i", amount: 1 }) Ops::Action::"Pay"::request(input: { invoice: "i", amount: 1 })`);
-  const start = performance.now();
+  const start = cpuMs();
   assert.equal(e.process(ev).decision?.allowed, false);
-  assert.ok(performance.now() - start < 1000);
+  assert.ok(cpuMs() - start < 1000);
 });
 
 test('set equality and containment do not go quadratic, and agree with pairwise comparison', () => {
@@ -406,10 +408,10 @@ test('set equality and containment do not go quadratic, and agree with pairwise 
   const a: Value = { k: 'set', items: Array.from({ length: n }, (_, i) => long(BigInt(i))) };
   const b: Value = { k: 'set', items: Array.from({ length: n }, (_, i) => long(BigInt(n - 1 - i))) };
   const c: Value = { k: 'set', items: [...(b as { items: Value[] }).items.slice(1), long(-1n)] };
-  const start = performance.now();
+  const start = cpuMs();
   assert.equal(equals(a, b), true);
   assert.equal(equals(a, c), false);
-  assert.ok(performance.now() - start < 1000, 'pairwise comparison of 20,000 members is 400 million steps');
+  assert.ok(cpuMs() - start < 1000, 'pairwise comparison of 20,000 members is 400 million steps');
 
   // valueKey is equality: every pair from a pool of awkward values.
   const e = (id: string): Value => ({ k: 'entity', type: 'T', id });
